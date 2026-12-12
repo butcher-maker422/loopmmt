@@ -42,7 +42,7 @@
 // the schema + quoting discipline compose into a page or a test with no disk at all.
 //
 // Zero dependencies. Node stdlib only (fs/path/crypto for the CLI; the pure core uses
-// none). MIT. Strip provenance: the internal Switchboard tool (AGPL) — the pure schema +
+// none). MIT. Strip provenance: the house's internal comms tool (AGPL) — the pure schema +
 // send/read/orphan path, with the git transport and the internal credential gate cut.
 
 'use strict';
@@ -497,5 +497,5 @@ if (typeof module !== 'undefined' && module.exports) {
 }
 
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
-  process.exit(main(process.argv.slice(2)));
+  process.exitCode = main(process.argv.slice(2));   // exitCode, never exit(): a pipe drains first
 }

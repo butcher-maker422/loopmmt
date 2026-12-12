@@ -16,7 +16,7 @@ only on the heights and the water: route the drops in any order and the result i
 WHAT IT IS (and is not)
     Integer in, integer out. Stocks are whole units and conserve exactly: water in = lake stock + out, always (checked
     on every run). A waterline is the exact rational level whose storage equals the stock (storage(h) = sum over the
-    lake's cells of max(0, h - ground)) — never a float. Four-neighbour grid; the grid's edge cells are its outlets
+    lake's cells of max(0, h - ground)) — never a float. Four-neighbour grid (eight on request, v6); the edge cells are its outlets
     (water on an edge cell leaves). Water runs to the lowest lower neighbour. Where there are equally low ways out it
     is dealt round-robin (Plumb v3, The Plat tie rule): each tie keeps a pointer over its ways in (height, row, column)
     order and each unit takes the pointed way, so over n units a k-way tie gives way i (0-based) (n + k - 1 - i) // k.
@@ -39,12 +39,21 @@ OUTLETS (Plumb v5)
     spills into it. A sea is the usual case: name its cells and every river that reaches it leaves the land. Without
     `outlets` (or with an empty list) the answer is v4's, byte for byte, save its version.
 
+EIGHT NEIGHBOURS (Plumb v6)
+    Pass `neighbours` = 8 and every cell has eight neighbours instead of four: the diagonals count as ways down, as rim
+    cells and as touching water, so a lake is an eight-connected body. A roof needs it: a hip roof's valley runs on the
+    diagonal, and with four neighbours its points have no lower neighbour and read as a pond that is not there. Terrain
+    keeps four: with eight, water slips diagonally between two cells of a wall that touch only at a corner, so a garden
+    wall or a dam one block thick would leak. Only 4 and 8 are accepted. Without `neighbours` (or with 4) the answer is
+    v5's, byte for byte, save its version.
+
 USAGE
     water-oracle.py settle CASE.json        the settled state as canonical JSON (exit 0; 2 a malformed case)
     water-oracle.py --selftest              the built-in battery (exit 0 all pass)
     CASE.json: {"heights": [[int, ...], ...], "water": [[int >= 0, ...], ...]}  (same rectangular shape)
                optional "pointers": {"cell r,c|w;w": int, "lake r,c|s;s": int, ...}  (v4: carried pointers)
                optional "outlets": [[row, column], ...]  (v5: interior cells that drain like the edge)
+               optional "neighbours": 4 | 8  (v6: eight for a roof; four, the default, for terrain)
 
 THE PRINTED EDGE
     water-oracle says where still water comes to rest on a grid of heights; it does not model flow over time, rain
@@ -60,8 +69,10 @@ from fractions import Fraction
 PRINTED_EDGE = ("water-oracle says where still water comes to rest on a grid of heights; it does not model flow over "
                 "time, rain rates, soaking into the ground, evaporation or ice, and it does not say how fast anything "
                 "happens — only where the water ends up once everything has run.")
-VERSION = "v5"
+VERSION = "v6"
 EDGE = "edge"
+STEPS = {4: ((-1, 0), (0, -1), (0, 1), (1, 0)),                                  # row-major, as v5 read them
+         8: ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))}  # v6: the diagonals too
 STEP_BUDGET = 8          # parcel steps per cell per unit (+1): measured worst 0.074 over 3,000 grids — a guard, not a proof
 
 
@@ -120,9 +131,10 @@ class _Rotor(dict):
 
 
 class _Settle:
-    def __init__(self, heights, outlets=frozenset()):
+    def __init__(self, heights, outlets=frozenset(), neighbours=4):
         self.h = heights
         self.outlets = outlets   # v5: interior cells that drain like the grid's edge (a sea, a sink); empty by default
+        self.dirs = STEPS[neighbours]    # v6: four by default; eight for a roof
         self.R, self.C = len(heights), len(heights[0])
         self.owner = {}          # cell -> lake id (cells under a lake's water or draining into it)
         self.lakes = {}          # id -> {"region": set, "stock": int, "brim": int | None, "spills": [cell] | None}
@@ -145,7 +157,7 @@ class _Settle:
 
     def nbrs(self, c):
         r, k = c
-        for dr, dk in ((-1, 0), (0, -1), (0, 1), (1, 0)):
+        for dr, dk in self.dirs:
             if 0 <= r + dr < self.R and 0 <= k + dk < self.C:
                 yield (r + dr, k + dk)
 
@@ -392,16 +404,28 @@ def _outlets(heights, outlets):
     return frozenset(out)
 
 
-def settle(heights, water, order=None, parcels=None, pointers=None, outlets=None):
+def _neighbours(neighbours):
+    """v6: 4 (the default, for None) or 8, as a whole number. The type decides, as it does for the passing switch: 8.0
+    compares equal to 8 and True to 1, so a float or a bool is refused however it compares."""
+    if neighbours is None:
+        return 4
+    if type(neighbours) is not int or neighbours not in (4, 8):
+        raise CaseError("neighbours is 4 or 8")
+    return neighbours
+
+
+def settle(heights, water, order=None, parcels=None, pointers=None, outlets=None, neighbours=None):
     """-> the settled state (a dict of plain JSON types). `order` (a permutation of the cells) and `parcels` (a list of
     (row, column, units) whose units sum to each cell's water) are for the battery's order- and batching-independence
     checks; the answer must depend on neither. `pointers` (v4) carries the tie pointers in from the last lot-day: the
     answer then also carries them out (`pointers`), by the tie note v1.3's statement; without it the answer is v3's.
     `outlets` (v5) names interior cells that drain like the grid's edge: water reaching one leaves, and a lake that
-    meets one at its rim spills into it. Without it (or with []) the answer is v4's."""
+    meets one at its rim spills into it. Without it (or with []) the answer is v4's. `neighbours` (v6) is 4 or 8;
+    without it (or with 4) the answer is v5's."""
     _check(heights, water)
     outs = _outlets(heights, outlets)
-    s = _Settle(heights, outs)
+    nb = _neighbours(neighbours)
+    s = _Settle(heights, outs, nb)
     cells = [(r, c) for r in range(s.R) for c in range(s.C)]
     if parcels is None:
         parcels = [(r, c, water[r][c]) for r, c in (order or cells)]
@@ -423,7 +447,7 @@ def settle(heights, water, order=None, parcels=None, pointers=None, outlets=None
     # The carry (v4, the tie note v1.3): route the day's water again, parcel by parcel in key order, through the network
     # this settle ended with — every merge it made fixed from the start — from the pointers carried in. The pointers
     # that pass leaves at every tie that DECIDES on that network are the day's carried pointers.
-    t = _Settle(heights, outs)
+    t = _Settle(heights, outs, nb)
     t.rotor = _Rotor(_rotor_in(pointers))
     t.seed()
     for lid in sorted(s.lakes):                          # the network the settle ended with: every wet lake at its
@@ -582,7 +606,8 @@ def main(argv=None):
         ptr = case.get("pointers")
         if ptr is not None and not isinstance(ptr, dict):
             raise CaseError("pointers is a JSON object of carried tie pointers")
-        print(canonical(settle(case.get("heights"), case.get("water"), pointers=ptr, outlets=case.get("outlets"))))
+        print(canonical(settle(case.get("heights"), case.get("water"), pointers=ptr, outlets=case.get("outlets"),
+                               neighbours=case.get("neighbours"))))
     except (OSError, ValueError, CaseError, AttributeError) as e:
         print(f"water-oracle: {e}", file=sys.stderr)
         return 2

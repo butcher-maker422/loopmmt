@@ -1,1407 +1,1245 @@
-# Loop MMT — corpus shard 89/99
+# Loop MMT — corpus shard 89/116
 
-> Bundle 89 of 99 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 89 of 116 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 4 (/gifts/schema-filter/, /gifts/scrub/, /gifts/seance/, /gifts/search/)
-
----
-
-# schema-filter — a Loop MMT gift
-https://loopmmt.com/gifts/schema-filter/
-[coverage: optional · branch: gifts]
-
-Keep Only the Records That Match Your Shape filter ← all gifts
-
-schema-filter
-
-schema-filter reads a JSONL object stream and emits, verbatim and in input order, exactly the records that match a declared JSON shape — a subset filter you drop into a pipe as a shape-checking gate. Declare --field NAME TYPE (required) or --optional NAME TYPE over a closed set of seven JSON types (string, number, integer, boolean, object, array, null); constraints AND together, no constraints is the identity filter. The pure core has zero dependencies and runs unchanged in Node or a browser, and the same stream and shape yield byte-identical survivors every run.
-
-The honest edge
-
-A SUBSET filter over a DECLARED shape: it filters on the fields and types YOU name — it does not infer a schema from the data, reshape, sort, or de-duplicate. It tests a value's TYPE, never its truth: a record matching every declared type passes even if its values are wrong. The string "5" is not the number 5 (no coercion); 3.5 is a number but not an integer; a required field's absence DROPS the record while an optional field's absence passes; an unknown type is a startup error, so a typo'd shape is loud, not a silently-empty result.
-
-Run it
-
-cat data.jsonl | node schema-filter.js --field name string --field age integer
-test_schema-filter.js (75/75, independent from-spec oracle) + Plumb conformance GREEN (15/15, signed 2026-09-12, clock-independent, mutation-bite non-vacuous)
-Node / browser, no dependencies
-
-The code — every file that ships
-
-schema-filter.js 245 lines on GitHub →
-#!/usr/bin/env node
-/* schema-filter.js — pass only the JSONL records that match a declared JSON shape.
-Dependency-free, deterministic, one pass, order-stable. Runs in Node or a browser. MIT.
-
-WHAT IT IS. Give it a stream of records — one JSON object per line (JSONL) — and a
-SHAPE you declare as a set of typed fields, and it emits, verbatim and in input
-order, exactly the records that match EVERY declared field. Everything else is
-dropped. It is a SUBSET filter: the output is a subset of the input, byte-for-byte
-per surviving record, so `schema-filter` in a pipe never invents or reshapes a
-record — it only decides which ones pass.
-
-A FIELD CONSTRAINT names one field and the JSON TYPE it must hold:
-
---field NAME TYPE require NAME present AND of TYPE (fail-closed if absent)
---optional NAME TYPE if NAME is present it must be TYPE; if absent, it passes
-
-TYPE is one of a documented, closed set of seven JSON types:
-
-string a JSON string
-number a finite JSON number (integer or fractional)
-integer a finite JSON number with no fractional part
-boolean true or false
-object a JSON object (not an array, not null)
-array a JSON array
-null the JSON literal null
-
-Declare more than one field and they AND together: a record survives only if it
-matches all of them. Declare none and every well-formed record passes (the identity
-filter) — a deliberate, documented default, not an error.
-
-THE MISSING-FIELD POLICY (the whole honesty story). A `--field` constraint is a
-claim the record must satisfy, and a record that LACKS that field cannot be shown to
-satisfy it, so it is DROPPED. This is fail-closed — absence is not a match. Use
-`--optional` for the "if this field is present it must be a date, otherwise leave the
-record alone" shape: an optional field that is absent passes; an optional field that
-is present but the WRONG type still fails. The choice is per field, declared once, so
-a stream is filtered under one explicit shape.
-
-TYPE, NOT VALUE. schema-filter tests a value's TYPE, never its meaning. A record with
-the right types passes even if the values are nonsense: `{"age": -999}` matches
-`--field age integer`. It does not coerce (the string "5" does NOT match `number`),
-does not infer a schema from the data, does not reshape, sort, or de-duplicate
-surviving records. `number` excludes non-finite values by construction (valid JSON
-cannot carry NaN or Infinity, so this only ever matters for a hostile embedder).
-`integer` is a type test (no fractional part), never a rounding.
-
-DETERMINISM. Records are tested and emitted in input order; a surviving record is
-written back byte-for-byte as it arrived (the original line, trailing \r trimmed), so
-the same stream and the same shape yield byte-identical output on every machine and
-every run.
-
-STRICTNESS. A filter is only trustworthy if it refuses to guess:
-- Every non-blank line must be a JSON OBJECT. A line that is not valid JSON, or is
-valid JSON but not an object (a number, string, array, null), is a HARD ERROR
-(exit 2) naming the line — never a silent skip.
-- An unknown TYPE token in a `--field`/`--optional` declaration is a hard error
-(exit 2) at startup, before any record is read — a shape you cannot express is a
-bug in the caller's declaration, surfaced loudly, not an empty result.
-
-USAGE
-cat people.jsonl | node schema-filter.js --field name string --field age integer
-node schema-filter.js --field id string --optional email string in.jsonl
-node schema-filter.js --field tags array < items.jsonl
-node schema-filter.js --help
-
-Each non-blank line is one JSON object. Blank lines are skipped. A trailing \r
-(CRLF files) is trimmed. Surviving records are emitted one per line, verbatim.
-
-Exit codes: 0 success (with or without survivors) · 2 input error (missing file, a
-directory, a malformed constraint, an unknown type, or a line that is not a JSON
-object). Always a clean one-line message on stderr, never a stack trace.
-
-Released under MIT. Its edge is printed in the README: this is a SUBSET filter over a
-DECLARED shape. It filters on the fields and types YOU name — it does not infer a
-schema, does not reshape or reformat surviving records, does not sort, and does not
-de-duplicate. A record matching every declared type passes even if its values are
-wrong: the constraint tests a value's TYPE, never its truth.
-*/
-"use strict";
-
-/* ---- the pure core ------------------------------------------------ */
-
-// The closed set of declarable JSON types. A shape you cannot express is refused.
-var TYPES = {
-string: 1, number: 1, integer: 1, boolean: 1, object: 1, array: 1, "null": 1
-};
-
-// Does one JSON value match one declared type? Total over the seven types;
-// an out-of-set type never matches (the CLI refuses those before this runs).
-function matchType(val, type) {
-switch (type) {
-case "string": return typeof val === "string";
-case "number": return typeof val === "number" && isFinite(val);
-case "integer": return typeof val === "number" && isFinite(val) && Math.floor(val) === val;
-case "boolean": return typeof val === "boolean";
-case "object": return val!== null && typeof val === "object" &&!Array.isArray(val);
-case "array": return Array.isArray(val);
-case "null": return val === null;
-}
-return false;
-}
-
-// A parsed constraint: { field, type, optional}. Does one record satisfy it?
-function satisfies(rec, c) {
-var has = Object.prototype.hasOwnProperty.call(rec, c.field);
-if (!has) return!!c.optional; // missing: required -> fail, optional -> pass
-return matchType(rec[c.field], c.type); // present: must match the declared type
-}
-
-// The public filter: JSONL text + parsed constraints -> the surviving records,
-// in input order, each as { line, record}.
-// constraints: [ {field, type, optional},...]
-// Throws a clean, line-named Error on a line that is not a JSON object.
-function filter(text, constraints) {
-var lines = String(text).split("\n");
-var out = [];
-var i, line, rec;
-
-for (i = 0; i < lines.length; i++) {
-line = lines[i];
-if (line.charCodeAt(line.length - 1) === 0x0d) line = line.slice(0, -1); // trim \r
-if (line.length === 0) continue; // blank line is not a record
-
-try { rec = JSON.parse(line);}
-catch (e) {
-throw new Error("line " + (i + 1) + " is not valid JSON: " +
-JSON.stringify(line.slice(0, 40)));
-}
-if (rec === null || typeof rec!== "object" || Array.isArray(rec)) {
-throw new Error("line " + (i + 1) + " is not a JSON object (got " +
-(rec === null? "null": Array.isArray(rec)? "array": typeof rec) + "): " +
-JSON.stringify(line.slice(0, 40)));
-}
-
-var pass = true;
-for (var k = 0; k < constraints.length; k++) {
-if (!satisfies(rec, constraints[k])) { pass = false; break;}
-}
-if (pass) out.push({ line: line, record: rec});
-}
-return out;
-}
-
-/* ---- exports (browser + Node) ------------------------------------ */
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.schemaFilter = filter;
-window.ForestGifts.schemaFilterMatchType = matchType;
-}
-if (typeof module!== "undefined" && module.exports) {
-module.exports = { filter: filter, satisfies: satisfies, matchType: matchType};
-}
-
-/* ---- CLI (runs only when invoked directly, never on require) ------ */
-
-// Parse argv into { constraints, files}. Throws a clean Error on a bad declaration.
-function parseArgs(args) {
-var constraints = [];
-var files = [];
-var i = 0;
-while (i < args.length) {
-var a = args[i];
-if (a === "--field" || a === "--optional") {
-var optional = a === "--optional";
-var field = args[i + 1], type = args[i + 2];
-if (field === undefined || type === undefined || field.charAt(0) === "-") {
-throw new Error(a + " requires FIELD TYPE (e.g. " + a + " age integer)");
-}
-if (!Object.prototype.hasOwnProperty.call(TYPES, type)) {
-throw new Error(a + " " + field + ": unknown type " + JSON.stringify(type) +
-" (declare one of: string number integer boolean object array null)");
-}
-constraints.push({ field: field, type: type, optional: optional});
-i += 3;
-} else if (a.charAt(0) === "-") {
-throw new Error("unknown option " + a);
-} else {
-files.push(a); i += 1;
-}
-}
-return { constraints: constraints, files: files};
-}
-
-function run(text, constraints) {
-var survivors = filter(text, constraints);
-var s = "";
-for (var i = 0; i < survivors.length; i++) s += survivors[i].line + "\n";
-return s;
-}
-
-function main(argv) {
-var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
-process.stdout.write(
-"schema-filter.js — pass only the JSONL records that match a declared JSON shape.\n\n" +
-" cat people.jsonl | node schema-filter.js --field name string --field age integer\n" +
-" node schema-filter.js --field id string --optional email string in.jsonl\n" +
-" node schema-filter.js --field tags array < items.jsonl\n" +
-" node schema-filter.js --help\n\n" +
-" --field NAME TYPE require NAME present AND of TYPE (fail-closed if absent)\n" +
-" --optional NAME TYPE if NAME is present it must be TYPE; if absent, it passes\n\n" +
-"TYPE is one of: string number integer boolean object array null\n" +
-"Multiple fields AND together. No fields = every well-formed record passes.\n" +
-"Surviving records are emitted VERBATIM, in input order.\n\n" +
-"Edge: this is a SUBSET filter over a DECLARED shape. It tests a value's TYPE,\n" +
-"never its meaning; it does not coerce, infer a schema, reshape, sort, or\n" +
-"de-duplicate. Absence fails a --field and passes an --optional. A non-object\n" +
-"line or an unknown type is a hard error (exit 2).\n"
-);
-return 0;
-}
-
-var parsed;
-try { parsed = parseArgs(args);}
-catch (e) { process.stderr.write("schema-filter: " + e.message + "\n"); return 2;}
-
-function emit(text) {
-try { process.stdout.write(run(text, parsed.constraints)); return 0;}
-catch (e) { process.stderr.write("schema-filter: " + e.message + "\n"); return 2;}
-}
-
-if (parsed.files.length > 0) {
-var fs = require("fs");
-var text;
-try { text = fs.readFileSync(parsed.files[0], "utf8");}
-catch (e) {
-process.stderr.write("schema-filter: cannot read " + parsed.files[0] +
-" (" + (e.code === "EISDIR"? "is a directory": (e.code || "read error")) + ")\n");
-return 2;
-}
-return emit(text);
-}
-
-// stdin
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-process.exitCode = emit(Buffer.concat(chunks).toString("utf8"));
-});
-return 0;
-}
-
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
-}
-
-test_schema-filter.js 170 lines on GitHub →
-#!/usr/bin/env node
-/* test_schema-filter.js — out-of-band battery for the schema-filter gift.
-
-Exercises the exported pure core (filter / satisfies / matchType) against an
-INDEPENDENTLY authored oracle — a second, from-spec type checker written with a
-different route (a typeof/predicate map, not the gift's switch) — plus hand goldens
-and every documented edge. Node only; no dependencies. Exit 0 all-pass / 1 fail.
-*/
-"use strict";
-var sf = require("./schema-filter.js");
-
-var pass = 0, fail = 0;
-function check(name, cond) {
-if (cond) { pass++;}
-else { fail++; console.log(" FAIL " + name);}
-}
-function J(v) { return JSON.stringify(v);}
-
-/* ---- independent oracle: a second, from-spec type checker ---------------- */
-// Different route than the gift's switch: an explicit predicate table.
-var ORACLE = {
-string: function (v) { return typeof v === "string";},
-number: function (v) { return typeof v === "number" && v === v && v!== Infinity && v!== -Infinity;},
-integer: function (v) { return typeof v === "number" && v === v && v!== Infinity && v!== -Infinity && parseInt(v, 10) === v && v % 1 === 0;},
-boolean: function (v) { return v === true || v === false;},
-object: function (v) { return typeof v === "object" && v!== null &&!(v instanceof Array);},
-array: function (v) { return v instanceof Array;},
-"null": function (v) { return v === null;}
-};
-function oracleSatisfies(rec, c) {
-var has = Object.prototype.hasOwnProperty.call(rec, c.field);
-if (!has) return!!c.optional;
-return ORACLE[c.type](rec[c.field]);
-}
-function oracleSurvivors(recs, constraints) {
-return recs.filter(function (r) {
-return constraints.every(function (c) { return oracleSatisfies(r, c);});
-}).map(function (r) { return JSON.stringify(r);});
-}
-// Drive the gift's pure filter over a JSONL rendering of the records.
-function giftSurvivors(recs, constraints) {
-var text = recs.map(function (r) { return JSON.stringify(r);}).join("\n") + "\n";
-return sf.filter(text, constraints).map(function (s) { return s.line;});
-}
-
-/* ---- matchType: every type, positive + negative ------------------------- */
-var typeVectors = [
-["string", "hi", true], ["string", 5, false], ["string", null, false],
-["number", 5, true], ["number", 5.5, true], ["number", "5", false], ["number", true, false],
-["integer", 5, true], ["integer", 5.0, true], ["integer", 5.5, false], ["integer", "5", false],
-["boolean", true, true], ["boolean", false, true], ["boolean", 0, false], ["boolean", "true", false],
-["object", {}, true], ["object", { a: 1}, true], ["object", [], false], ["object", null, false],
-["array", [], true], ["array", [1, 2], true], ["array", {}, false], ["array", "x", false],
-["null", null, true], ["null", 0, false], ["null", "", false], ["null", {}, false]
-];
-typeVectors.forEach(function (v) {
-check("matchType(" + J(v[1]) + ", " + v[0] + ") === " + v[2], sf.matchType(v[1], v[0]) === v[2]);
-// cross-check against the independent oracle
-check("matchType == oracle [" + v[0] + ", " + J(v[1]) + "]", sf.matchType(v[1], v[0]) === ORACLE[v[0]](v[1]));
-});
-
-/* ---- the integer/number honesty distinction (the gift's sharp edge) ------ */
-check("3.5 is number, NOT integer", sf.matchType(3.5, "number") === true && sf.matchType(3.5, "integer") === false);
-check("3.0 IS integer (no fractional part)", sf.matchType(3.0, "integer") === true);
-check("string \"3\" is NEITHER number nor integer (no coercion)",
-sf.matchType("3", "number") === false && sf.matchType("3", "integer") === false);
-
-/* ---- scenario battery: gift filter == independent oracle ----------------- */
-var scenarios = [
-{
-name: "single --field integer",
-recs: [{ n: 1}, { n: 2.5}, { n: "3"}, { n: 4}],
-constraints: [{ field: "n", type: "integer", optional: false}]
-},
-{
-name: "two --field AND (name string + age integer)",
-recs: [
-{ name: "a", age: 30}, { name: "b", age: 30.5}, { name: 5, age: 30},
-{ name: "c"}, { age: 40}, { name: "d", age: 40}
-],
-constraints: [
-{ field: "name", type: "string", optional: false},
-{ field: "age", type: "integer", optional: false}
-]
-},
-{
-name: "--field required missing DROPS",
-recs: [{ id: "has", x: "y"}, { id: "missing"}],
-constraints: [{ field: "x", type: "string", optional: false}]
-},
-{
-name: "--optional absent PASSES, present-wrong FAILS",
-recs: [{ id: "absent"}, { id: "ok", email: "e"}, { id: "wrong", email: 5}],
-constraints: [{ field: "email", type: "string", optional: true}]
-},
-{
-name: "array + object + boolean + null types",
-recs: [
-{ tags: [], meta: {}, active: true, deleted: null},
-{ tags: {}, meta: {}, active: true, deleted: null},
-{ tags: [], meta: [], active: true, deleted: null},
-{ tags: [], meta: {}, active: 1, deleted: null},
-{ tags: [], meta: {}, active: true, deleted: 0}
-],
-constraints: [
-{ field: "tags", type: "array", optional: false},
-{ field: "meta", type: "object", optional: false},
-{ field: "active", type: "boolean", optional: false},
-{ field: "deleted", type: "null", optional: false}
-]
-},
-{
-name: "no constraints = identity",
-recs: [{ a: 1}, { b: 2}, { c: 3}],
-constraints: []
-}
-];
-scenarios.forEach(function (s) {
-check("gift == oracle [" + s.name + "]", J(giftSurvivors(s.recs, s.constraints)) === J(oracleSurvivors(s.recs, s.constraints)));
-});
-
-/* ---- hand goldens (independent of the oracle) ---------------------------- */
-check("golden: integer keeps [1,4], drops 2.5 and \"3\"",
-J(giftSurvivors([{ n: 1}, { n: 2.5}, { n: "3"}, { n: 4}], [{ field: "n", type: "integer", optional: false}]))
-=== J([JSON.stringify({ n: 1}), JSON.stringify({ n: 4})]));
-check("golden: optional absent kept, wrong-type dropped",
-J(giftSurvivors([{ id: "absent"}, { id: "wrong", email: 5}], [{ field: "email", type: "string", optional: true}]))
-=== J([JSON.stringify({ id: "absent"})]));
-
-/* ---- verbatim passthrough + order-stability ------------------------------ */
-(function () {
-var text = '{"z":1,"a":2}\n{"b":3}\n'; // key order preserved verbatim, not re-serialized
-var got = sf.filter(text, [{ field: "z", type: "integer", optional: false}]).map(function (s) { return s.line;});
-check("verbatim: original line returned (key order preserved)", J(got) === J(['{"z":1,"a":2}']));
-})();
-(function () {
-var recs = [{ n: 5}, { n: 1}, { n: 9}, { n: 2}];
-var got = giftSurvivors(recs, [{ field: "n", type: "integer", optional: false}]);
-check("order-stable (5,1,9,2 preserved)",
-J(got) === J([JSON.stringify({ n: 5}), JSON.stringify({ n: 1}), JSON.stringify({ n: 9}), JSON.stringify({ n: 2})]));
-})();
-
-/* ---- CRLF + blank lines -------------------------------------------------- */
-(function () {
-var text = '{"n":1}\r\n\r\n{"n":2}\r\n';
-var got = sf.filter(text, [{ field: "n", type: "integer", optional: false}]).map(function (s) { return s.line;});
-check("CRLF trimmed, blank lines skipped", J(got) === J(['{"n":1}', '{"n":2}']));
-})();
-
-/* ---- strictness: non-object lines throw --------------------------------- */
-function throws(text, constraints) {
-try { sf.filter(text, constraints); return false;} catch (e) { return true;}
-}
-check("bare number line throws", throws("42\n", []));
-check("array line throws", throws("[1,2]\n", []));
-check("string line throws", throws('"hi"\n', []));
-check("null line throws", throws("null\n", []));
-check("malformed JSON throws", throws("{bad\n", []));
-check("well-formed object does NOT throw",!throws('{"a":1}\n', []));
-
-/* ---- determinism: two runs identical ------------------------------------ */
-(function () {
-var recs = scenarios[1].recs, cs = scenarios[1].constraints;
-check("deterministic across two filter() calls", J(giftSurvivors(recs, cs)) === J(giftSurvivors(recs, cs)));
-})();
-
-console.log("");
-var verdict = fail === 0? "PASS": "FAIL";
-console.log(verdict + ": " + pass + " checks passed, " + fail + " failed [test_schema-filter]");
-process.exit(fail === 0? 0: 1);
-
-Take the whole folder →
-MIT
-Node / browser, no dependencies
+Nodes in this shard: 2 (/gifts/massing-store/, /gifts/matroska-header/)
 
 ---
 
-# Scrub — a Loop MMT gift
-https://loopmmt.com/gifts/scrub/
+# Massing Store — a Loop MMT gift
+https://loopmmt.com/gifts/massing-store/
 [coverage: optional · branch: gifts]
 
-Catch a Secret Before It Ships filter ← all gifts
+Start With a Box. ← all gifts
 
-Scrub
+Massing Store
 
-scrub reads text and finds the things that should never have been in it — a GitHub token, an AWS key, a PEM private-key block, a Slack token, a JWT, a password in a URL — by matching them on SHAPE, not luck. It can report them (masked preview, never the value), redact them (a fixed per-kind placeholder, idempotent), or refuse — a non-zero exit the moment a known secret shape appears, so it drops straight into a pre-commit hook or a CI gate. A single line opts out with an explicit, line-scoped scrub-allow marker; you cannot silence it globally. Zero dependencies, deterministic, runs identically in Node or a browser, and never echoes a secret it found.
+A building made off-site: start with a box, add space (a wing, a bump-out, a dormer) and take space away (a porch cut-in, a courtyard), and it gives back exactly what the building fills in its own frame, as merged column runs in the lattice gift's order. An edit that changes nothing, empties the building, splits it in two, lifts it off its ground or makes it too big is refused by name and index; a lot's store of buildings is bounded too. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-scrub matches KNOWN secret shapes. A clean result means no known shape was found here — it is NOT proof the text is secret-free: a novel token format, a secret split across lines, or a home-rolled scheme passes clean. It is a smoke alarm, not a vault — a hit is real, a clean scan is the absence of a known shape, never a certificate. Because it matches shapes it also flags EXAMPLE secrets (a documented token, its own fixtures) — the honest ceiling working, not a bug; vouch for a line you know is safe with scrub-allow.
+massing-store holds a building's shape in its own frame; it does NOT place it in a lot, judge what holds it up, decide its faces, roof or features, or draw it.
 
 Run it
 
-node scrub.js --check FILE # exit 1 if any known secret shape is present, 0 if clean (the gate)
-test_scrub.js (16 assertions) + --selftest (45 checks: every shape live against its own fixtures, golden known-bad/known-clean corpus (a generated key among the clean), one finding per token, no-echo, scrub idempotence, scrub-allow carve-out, determinism; every declared check proven to have run)
-Node / browser, no dependencies
+node massing-store.js fold house.json # the building's runs, cells, footprint and height
+test_massing-store.js (34/34: a reader and a serializer that run no caller code, a box, a wing, a dormer merged into its columns, a porch cut-in, a courtyard, a gap in one column, a basement, splits by a corner, by a height and by a cut, empty, do-nothing edits, off-ground, the box first and only first, every refusal by name and index, the frame and the cell bounds at their edges, the store by id with its bounds, purity, run order, the CLI's exit codes, the refusal order, a hole in a box, decimal spellings); conformance 31/31 against a voxel-set oracle; fuzz 3,000 SAME; kill sheet 20/20 (two declared equivalents)
+JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-scrub.js 356 lines on GitHub →
+massing-store.js 331 lines on GitHub →
 #!/usr/bin/env node
-/* SPDX-License-Identifier: MIT */
-/* scrub.js — catch a secret before it ships, from SHAPES not luck.
-*
-* A tiny, dependency-free scanner that reads text and finds the things that
-* should never have been in it: a GitHub token, an AWS key, a PEM private-key
-* block, a Slack token, a JWT, a bearer password in a URL. It can REPORT them
-* (scan), REPLACE them with a fixed placeholder (scrub), or REFUSE (check —
-* a non-zero exit if any secret is present, so it drops into a pre-commit hook
-* or a CI gate). Runs identically in Node and in a browser (no DOM, no deps).
-*
-* text ──▶ scan(text) ──▶ [ {kind, line, col, preview},...]
-* text ──▶ scrub(text) ──▶ text with every secret span replaced
-* text ──▶ check(text) ──▶ true iff a secret was found (the gate)
-*
-* WHY SHAPES, AND THE LINE IT WILL NOT CROSS (the honest ceiling — printed).
-* Secrets are matched by SHAPE: a github_pat_ prefix, an AKIA… access-key id,
-* a -----BEGIN … PRIVATE KEY----- header, the three-part dot form of a JWT.
-* A shape catches the known, published forms cheaply and deterministically.
-* It does NOT — and this is stated on the tool itself, every run — prove the
-* text is secret-free. A novel token format, a secret split across lines, a
-* home-rolled scheme, or a value with no distinguishing shape will pass clean.
-* scrub is a SMOKE ALARM, not a vault: a hit is real; a clean scan is the
-* absence of a known shape, never a certificate. (This is the same honesty the
-* `grain` gift prints as "a smell, not a proof" and `plumb` as "evidence
-* exists, not evidence correct".) Treat a clean result as "no KNOWN secret
-* shape found here", and keep your other controls.
-*
-* TWO STRUCTURAL PROMISES (so the tool cannot betray its own purpose):
-* 1. It never echoes a secret. A finding carries the secret's KIND, its line
-* and column, and a masked PREVIEW (first few chars + …) — never the value.
-* scrub() replaces the whole matched span; the redaction cannot leak what
-* it redacted. A secret-scanner that printed the secret to warn you about
-* it would be broken.
-* 2. scrub() is idempotent and pure: scrub(scrub(t)) === scrub(t), and the
-* output of scrub() always passes check() clean (no secret survives).
-* --selftest proves both.
-*
-* THE ALLOW MARKER (the carve-out, kept honest). A single line may opt out by
-* carrying the marker `scrub-allow` (in a comment, anywhere on the line). That
-* line is skipped — for a README that documents a token shape, or a test
-* fixture that must contain a planted example. The carve-out is LINE-scoped and
-* EXPLICIT: you cannot silence the scanner globally, only annotate the one line
-* you vouched for. (Stripped from the band-gate's `band-allow` convention.)
-*/
-
+// SPDX-License-Identifier: MIT
+// massing-store — a building made off-site: a box, then space added and space taken away, folded to the solid it
+// fills in its own frame; and a lot's store of such buildings, each bounded and the store bounded too.
+//
+// The Plat's workshop (plan §3.5): a new building starts as a box. The player edits by adding space (a bump-out, a
+// wing, a dormer) and removing space (a porch cut-in, a courtyard). Unanchored, a building stands on flat ground at
+// height zero in its own frame; anchoring it into a lot is another block. This gift holds the frame and the edits and
+// answers what the building fills, as column runs [r, c, lo, hi] in the same order the lattice gift keeps its solids,
+// so an anchor can translate them without reshaping them.
+//
+// A building: {"v": 1, "id", "use", "frame": {"side", "z": [zMin, zMax]}, "edits": [{"op": "box"|"add"|"cut",
+// "box": [r0, c0, z0, r1, c1, z1]},...]}. A box is half-open: rows [r0, r1), columns [c0, c1), heights [z0, z1).
+// The edits are an act: they land whole or the first that breaks a law is named. An edit that changes nothing is
+// refused (an intent that does nothing is a mistake the player should hear about), and so is one that leaves the
+// building empty, in two pieces, off its ground, or over its size.
+//
+// node massing-store.js fold BUILDING.json the building's solid in its frame
+// node massing-store.js store STORE.json a lot's store: every building folded, the store's totals
+// node massing-store.js --help
+//
+// massing-store holds a building's shape in its own frame; it does NOT place it in a lot, judge what holds it up,
+// decide its faces, roof or features, or draw it.
+//
+// MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-/* The closed set of secret SHAPES. Each: a stable `kind`, a `re` (global,
-* applied per line), and whether it is `heuristic` (higher false-positive rate —
-* a generic "secret-looking assignment", a bare 40-hex that is as often a git
-* commit id, a URL whose password may be a ${PLACEHOLDER}). The list is
-* documented, not open: a shape a real secret needs and this set lacks is a gap
-* to name in the printed ceiling, not a reason to pretend coverage.
-*
-* The block below is RENDERED from a shape register (one list of what a secret
-* looks like, shared with the scanners that guard Loop's own repository), so the
-* gift and those scanners cannot drift apart. Each kind's `re` is the union of
-* every definition registered for it. FIXTURES are fake examples, kept split
-* into parts so this file's own bytes carry no secret shape. */
-/* >>> SHAPES rendered from the shape register. Do not hand-edit: the register is
-* re-rendered into this block. Each kind's re is the union of every definition registered for it.
-* FIXTURES are fake examples, split into parts and joined at run time. */
-var SHAPES = [
-{ kind: "github-pat", heuristic: false, re: new RegExp("(?:github_pat_[A-Za-z0-9_]{20,})|(?:\\bgithub_pat_[A-Za-z0-9_]{20,}\\b)", "g")},
-{ kind: "github-token", heuristic: false, re: new RegExp("(?:\\bghp_[A-Za-z0-9]{30,})|(?:\\bgh[ous]_[A-Za-z0-9]{30,})|(?:\\bgh[posru]_[A-Za-z0-9]{36,}\\b)|(?:\\bgh[posu]_[A-Za-z0-9]{20,})", "g")},
-{ kind: "gitlab-pat", heuristic: false, re: new RegExp("\\bglpat-[A-Za-z0-9_\\-]{20,}", "g")},
-{ kind: "aws-access-key-id", heuristic: false, re: new RegExp("\\bAKIA[0-9A-Z]{16}\\b", "g")},
-{ kind: "google-api-key", heuristic: false, re: new RegExp("\\bAIza[0-9A-Za-z_\\-]{35}\\b", "g")},
-{ kind: "slack-token", heuristic: false, re: new RegExp("(?:\\bxox[baprs]-[A-Za-z0-9-]{10,})|(?:\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b)", "g")},
-{ kind: "stripe-key", heuristic: false, re: new RegExp("\\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\\b", "g")},
-{ kind: "openai-key", heuristic: false, re: new RegExp("\\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\\b", "g")},
-{ kind: "jwt", heuristic: false, re: new RegExp("\\beyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\b", "g")},
-{ kind: "private-key-block", heuristic: false, re: new RegExp("(?:-----BEGIN [A-Z]*PRIVATE KEY-----)|(?:-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED)?PRIVATE KEY-----)", "g")},
-{ kind: "basic-auth-url", heuristic: true, re: new RegExp("\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s:@]+@", "g")},
-{ kind: "assigned-hex-40", heuristic: false, re: new RegExp("(?:TOKEN|PAT|SECRET)\\s*[:=]\\s*[0-9a-f]{40}\\b", "g")},
-{ kind: "hex-40-token", heuristic: true, re: new RegExp("\\b[0-9a-f]{40}\\b", "g")},
-{ kind: "secret-assignment", heuristic: true, re: new RegExp("\\b(?:secret|token|api[_-]?key|access[_-]?key|password|passwd|pwd|auth)\\b\\s*[:=]\\s*(?:['\\\"][A-Za-z0-9/+_.=-]{16,}|[A-Za-z0-9/+_.=-]{16,}(?![A-Za-z0-9/+_.=-]|\\s*\\())", "gi")},
-{ kind: "basic-auth-url-literal", heuristic: false, re: new RegExp("\\b[a-z][a-z0-9+.-]*://[^/\\s:@$%{}<>\\[\\]()*\\\\'\"`]+:[^/\\s:@$%{}<>\\[\\]()*\\\\'\"`]+@", "g")},
-];
-var FIXTURES = [
-["github-pat", ["github", "_pat_", "AAAAAAAAAAAA", "BBBBBBBBBBBBBB"]],
-["github-token", ["gh", "p_", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAA"]],
-["github-token", ["gh", "s_", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAA"]],
-["gitlab-pat", ["glp", "at-", "AAAAAAAAAAAA", "CCCCCCCC"]],
-["aws-access-key-id", ["AK", "IA", "EXAMPLE", "000000000"]],
-["google-api-key", ["AI", "za", "Sy", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "CCCCCCCCC"]],
-["slack-token", ["xo", "xb-", "1111-", "AAAAAAAAAAAA"]],
-["stripe-key", ["sk", "_live_", "AAAAAAAAAAAA", "DDDDDDDD"]],
-["openai-key", ["sk", "-proj-", "AAAAAAAAAAAA", "AAAAAAAAAAAA"]],
-["jwt", ["ey", "JhbGciOi", ".", "eyJzdWIi", ".", "c2lnbmF0dXJl"]],
-["private-key-block", ["-----BEGIN ", "RSA PRIVATE", " KEY-----"]],
-["private-key-block", ["-----BEGIN ", "PRIVATE", " KEY-----"]],
-["basic-auth-url", ["https://", "demo:", "hunter2hunter2", "@example.invalid/"]],
-["assigned-hex-40", ["TOK", "EN=", "0123456789abcdef0123", "456789abcdef01234567"]],
-["hex-40-token", ["0123456789abcdef0123", "456789abcdef01234567"]],
-["secret-assignment", ["pass", "word: ", "\"", "correcthorse", "batterystaple42", "\""]],
-["basic-auth-url-literal", ["https://", "demo:", "hunter2hunter2", "@example.invalid/"]],
-["basic-auth-url-literal", ["file://", "x-access-", "token:T0KEN", "@host/"]],
-];
-/* <<< SHAPES */
+const VERSION = 'v1.2';
+const EDGE = 'massing-store holds a building\'s shape in its own frame; it does NOT place it in a lot, judge what holds '
++ 'it up, decide its faces, roof or features, or draw it.';
+const SIDE_MAX = 128; // a building's frame, blocks a side (32 stories' worth of footprint at 4 a story)
+const Z_LOW = -32; // eight stories of basement at most
+const Z_HIGH = 128; // thirty-two stories at most
+const EDITS_MAX = 64;
+const CELLS_MAX = 65536; // per building
+const STORE_MAX = 64; // buildings per lot
+const STORE_CELLS_MAX = 1048576; // per lot
+const USES = ['barn', 'civic', 'factory', 'office', 'residence', 'store'];
+const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const B_KEYS = ['edits', 'frame', 'id', 'use', 'v'];
+const F_KEYS = ['side', 'z'];
+const E_KEYS = ['box', 'op'];
+const S_KEYS = ['buildings', 'v'];
 
-var ALLOW_MARKER = 'scrub-allow';
-var PLACEHOLDER = function (kind) { return '\u2039redacted:' + kind + '\u203a';};
-
-function _mask(s) {
-s = String(s);
-if (s.length <= 4) return '\u2026';
-return s.slice(0, 4) + '\u2026(' + s.length + ')';
+function no(reason, at) { return { ok: false, reason, at: at === undefined? null: at};}
+const isInt = (x) => Number.isSafeInteger(x);
+// ---- the caller's value, read without running its code: the house's caller-reader, stamped from its one source ----
+/* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
+its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
+asked for, enumerable or not, and a symbol key is no key; keys come back in UTF-16 code-unit order; a list's length
+must be a safe whole number and the list is read index by index (a hole is no list). A Proxy is outside the promise:
+its traps are the caller's own code and reflection must call them, so whatever they answer is judged like any value,
+and a trap that throws (or a revoked Proxy) is no value, refused at its place by the caller, never thrown.
+Callers walk a map key by key: keys(o), then own(o, k) for each key after its key law holds, so an earlier broken
+law always wins over a later value. Joins: palette-binding (where it was first written, after that Gift's first
+outside read), style-check (whose first outside read hardened it), lattice-lookup. */
+const isList = (v) => { try { return Array.isArray(v);} catch (e) { return null;}}; // a revoked Proxy throws: neither
+const isObj = (v) => v!== null && typeof v === 'object' && isList(v) === false;
+const ABSENT = Symbol('absent');
+// A Proxy's traps are the caller's own code, and reflection must call them, so a Proxy is outside the promise that no
+// caller code runs: whatever its traps answer is judged like any value, and a trap that throws (or a revoked Proxy)
+// is no value, refused at its place, never thrown. For plain objects and arrays no caller code ever runs.
+function own(o, k) { // kills: reader-getter (the descriptor, never o[k])
+let d;
+try { d = Reflect.getOwnPropertyDescriptor(o, k);} catch (e) { return ABSENT;}
+return d!== undefined && 'value' in d? d.value: ABSENT;
 }
-
-function _activeShapes(opts) {
-opts = opts || {};
-var wantHeuristic = opts.heuristic!== false; // heuristic ON by default
-return SHAPES.filter(function (s) { return wantHeuristic ||!s.heuristic;});
+// the own string keys of o, enumerable or not, in UTF-16 code-unit order; null when o has a symbol key or cannot be read
+function keys(o) {
+let k;
+try { k = Reflect.ownKeys(o);} catch (e) { return null;} // kills: reader-own-keys (every own key, not Object.keys)
+if (k.some((x) => typeof x!== 'string')) return null;
+return k.slice().sort();
 }
-
-/* One OCCURRENCE per token: every match of every active shape on a line, with
-* overlapping matches merged into one span (one token seen by two definitions
-* is one secret, not two). The span keeps the kind of its best match: a decided
-* (non-heuristic) shape beats a heuristic one, then the longer match, then the
-* earlier shape in SHAPES. Deterministic. */
-function _occurrences(line, shapes) {
-var spans = [];
-for (var si = 0; si < shapes.length; si++) {
-var re = new RegExp(shapes[si].re.source, shapes[si].re.flags);
-var m;
-while ((m = re.exec(line))!== null) {
-if (m[0].length) spans.push({ start: m.index, end: m.index + m[0].length, order: si,
-kind: shapes[si].kind, heuristic: shapes[si].heuristic, text: m[0]});
-if (m.index === re.lastIndex) re.lastIndex++; // zero-width guard
-}
-}
-spans.sort(function (a, b) { return a.start - b.start || b.end - a.end || a.order - b.order;});
-var groups = [], cur = null;
-for (var i = 0; i < spans.length; i++) {
-var sp = spans[i];
-if (cur && sp.start < cur.end) { cur.members.push(sp); if (sp.end > cur.end) cur.end = sp.end;}
-else { cur = { start: sp.start, end: sp.end, members: [sp]}; groups.push(cur);}
-}
-return groups.map(function (g) {
-var best = g.members.slice().sort(function (a, b) {
-return (a.heuristic - b.heuristic) || ((b.end - b.start) - (a.end - a.start)) || (a.order - b.order);
-})[0];
-return { start: g.start, end: g.end, kind: best.kind, text: best.text};
-});
-}
-
-/* scan(text, opts) -> array of findings, each { kind, line, col, preview}.
-* One finding per occurrence, in (line, col) order. A line carrying the allow
-* marker contributes no findings. Never includes the secret value. */
-function scan(text, opts) {
-text = String(text == null? '': text);
-var shapes = _activeShapes(opts);
-var out = [];
-var lines = text.split('\n');
-for (var li = 0; li < lines.length; li++) {
-if (lines[li].indexOf(ALLOW_MARKER)!== -1) continue; // vouched-for line
-var occ = _occurrences(lines[li], shapes);
-for (var oi = 0; oi < occ.length; oi++) {
-out.push({ kind: occ[oi].kind, line: li + 1, col: occ[oi].start + 1, preview: _mask(occ[oi].text)});
-}
-}
-out.sort(function (a, b) { return a.line - b.line || a.col - b.col || (a.kind < b.kind? -1: 1);});
+// a record: own keys exactly ks, each a plain value; else null
+function record(o, ks) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null || k.length!== ks.length ||!k.every((x, i) => x === ks[i])) return null;
+const out = {};
+for (const x of ks) { const v = own(o, x); if (v === ABSENT) return null; out[x] = v;}
 return out;
 }
+// a list of lo..hi entries, its length a safe whole number, read by index; a hole or a getter at an index is no list;
+// other own keys are never read
+function list(a, lo, hi) {
+if (!isList(a)) return null;
+const n = own(a, 'length');
+if (!Number.isSafeInteger(n) || n < lo || n > hi) return null; // kills: reader-length (NaN passes both bounds)
+const out = [];
+for (let i = 0; i < n; i++) { const v = own(a, String(i)); if (v === ABSENT) return null; out.push(v);}
+return out;
+}
+/* <<< gift-block caller-reader <<< */
+// a record's own string keys are exactly ks (sorted, as keys() returns them); a symbol or hidden key fails
+const keysAre = (o, ks) => { const k = keys(o); return k!== null && k.length === ks.length && k.every((x, i) => x === ks[i]);};
 
-/* scrub(text, opts) -> text with every occurrence's whole span replaced by a
-* fixed per-kind placeholder. Pure and idempotent. Allow-marked lines pass. */
-function scrub(text, opts) {
-text = String(text == null? '': text);
-var shapes = _activeShapes(opts);
-var lines = text.split('\n');
-for (var li = 0; li < lines.length; li++) {
-if (lines[li].indexOf(ALLOW_MARKER)!== -1) continue;
-var occ = _occurrences(lines[li], shapes);
-for (var oi = occ.length - 1; oi >= 0; oi--) {
-lines[li] = lines[li].slice(0, occ[oi].start) + PLACEHOLDER(occ[oi].kind) + lines[li].slice(occ[oi].end);
+// ---- runs: per column a sorted list of disjoint, non-touching [lo, hi) --------------------------------------------
+function union(runs, lo, hi) {
+const out = [];
+let i = 0;
+while (i < runs.length && runs[i][1] < lo) out.push(runs[i++]);
+while (i < runs.length && runs[i][0] <= hi) { lo = Math.min(lo, runs[i][0]); hi = Math.max(hi, runs[i][1]); i++;}
+out.push([lo, hi]);
+while (i < runs.length) out.push(runs[i++]);
+return out;
+}
+function subtract(runs, lo, hi) {
+const out = [];
+for (const [a, b] of runs) {
+if (b <= lo || a >= hi) { out.push([a, b]); continue;}
+if (a < lo) out.push([a, lo]);
+if (b > hi) out.push([hi, b]);
+}
+return out;
+}
+const filled = (runs, lo, hi) => runs.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, hi) - Math.max(a, lo)), 0);
+
+// ---- the building ---------------------------------------------------------------------------------------------------
+function readFrame(f) {
+if (!isObj(f) ||!keysAre(f, F_KEYS)) return no('frame-bad');
+const side = own(f, 'side');
+if (!isInt(side) || side < 1 || side > SIDE_MAX) return no('frame-bad', 'side');
+const z = list(own(f, 'z'), 2, 2); // a hole or a getter at an index is no list: frame-bad at z, as before
+if (z === null ||!isInt(z[0]) ||!isInt(z[1]) || z[0] < Z_LOW || z[0] > 0 || z[1] <= 0 || z[1] > Z_HIGH) {
+return no('frame-bad', 'z');
+}
+return { ok: true, side, zMin: z[0], zMax: z[1]};
+}
+
+// a box's shape: six safe integers read index by index (a hole in a sparse array is undefined, and refused: read 1
+// F3), each extent positive. Containment in the frame is a later law (read 1 F1), so a well-formed box outside the
+// frame is still named box-outside after the order law.
+// v1.2: the judged six are returned as a snapshot (or null), so nothing later reads the caller's list or its iterator
+function boxShaped(b) {
+const x = list(b, 6, 6);
+if (x === null) return null;
+for (let i = 0; i < 6; i++) if (!isInt(x[i])) return null;
+return x[0] < x[3] && x[1] < x[4] && x[2] < x[5]? x: null;
+}
+function boxInside(b, F) {
+const [r0, c0, z0, r1, c1, z1] = b;
+return r0 >= 0 && c0 >= 0 && r1 <= F.side && c1 <= F.side && z0 >= F.zMin && z1 <= F.zMax;
+}
+
+// one face-connected piece? breadth-first over runs: same column never touch (runs are merged), so only the four
+// neighbour columns carry, where heights overlap
+function pieces(cols, side) {
+const nodes = [], at = new Map();
+for (const k of [...cols.keys()].sort((a, b) => a - b)) {
+const ids = [];
+for (const [lo, hi] of cols.get(k)) { ids.push(nodes.length); nodes.push([Math.floor(k / side), k % side, lo, hi]);}
+at.set(k, ids);
+}
+if (!nodes.length) return 0;
+const seen = new Uint8Array(nodes.length);
+let count = 0;
+for (let s = 0; s < nodes.length; s++) {
+if (seen[s]) continue;
+count++;
+seen[s] = 1;
+const q = [s];
+for (let h = 0; h < q.length; h++) {
+const [r, c, lo, hi] = nodes[q[h]];
+for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+const rr = r + dr, cc = c + dc;
+if (rr < 0 || cc < 0 || rr >= side || cc >= side) continue;
+for (const j of at.get(rr * side + cc) || []) {
+if (nodes[j][2] >= hi) break;
+if (nodes[j][3] > lo &&!seen[j]) { seen[j] = 1; q.push(j);}
 }
 }
-return lines.join('\n');
+}
+}
+return count;
 }
 
-/* check(text, opts) -> boolean. true iff at least one secret shape is present.
-* The gate: `if (check(diff)) process.exit(1)`. */
-function check(text, opts) { return scan(text, opts).length > 0;}
+// fold(building) -> {ok: true, id, use, frame, runs, cells, footprint, z} or a refusal (at: the field, or the edit
+// index; a refusal that judges the result rather than one edit names the edit that made it)
+function fold(B) {
+// every value is read once, by descriptor, at its own law (caller-reader): a getter is no value and fails that law
+if (!isObj(B) ||!keysAre(B, B_KEYS)) return no('building-bad');
+if (own(B, 'v')!== 1) return no('building-version');
+const id = own(B, 'id');
+if (typeof id!== 'string' ||!ID.test(id) || id === 'ground') return no('id-bad');
+const use = own(B, 'use');
+if (typeof use!== 'string' ||!USES.includes(use)) return no('use-bad');
+const F = readFrame(own(B, 'frame'));
+if (!F.ok) return F;
+const E = own(B, 'edits');
+const n = isList(E) === true? own(E, 'length'): null;
+if (!Number.isSafeInteger(n) || n < 1 || n > EDITS_MAX) return no('edits-bad');
+const cols = new Map();
+let cells = 0;
+for (let i = 0; i < n; i++) {
+const e = own(E, String(i));
+// the contract's order: the edit's shape, then its place in the list, then the frame (read 1 F1)
+const op = isObj(e) && keysAre(e, E_KEYS)? own(e, 'op'): null;
+const bx = typeof op === 'string' && ['box', 'add', 'cut'].includes(op)? boxShaped(own(e, 'box')): null;
+if (bx === null) return no('edit-bad', i);
+if ((i === 0)!== (op === 'box')) return no(i === 0? 'first-not-box': 'box-not-first', i);
+if (!boxInside(bx, F)) return no('box-outside', i);
+const [r0, c0, z0, r1, c1, z1] = bx;
+const vol = (r1 - r0) * (c1 - c0) * (z1 - z0);
+let had = 0;
+for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) had += filled(cols.get(r * F.side + c) || [], z0, z1);
+if (op === 'cut' && had === 0) return no('cut-nothing', i);
+if (op === 'add' && had === vol) return no('add-nothing', i);
+const next = op === 'cut'? cells - had: cells + vol - had;
+if (next > CELLS_MAX) return no('cells-over', i);
+for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) {
+const k = r * F.side + c;
+const runs = op === 'cut'? subtract(cols.get(k) || [], z0, z1): union(cols.get(k) || [], z0, z1);
+if (runs.length) cols.set(k, runs); else cols.delete(k);
+}
+cells = next;
+if (cells === 0) return no('empty', i);
+if (pieces(cols, F.side)!== 1) return no('split', i);
+}
+const runs = [];
+let rMin = Infinity, cMin = Infinity, rMax = -1, cMax = -1, zLo = Infinity, zHi = -Infinity;
+for (const k of [...cols.keys()].sort((a, b) => a - b)) {
+const r = Math.floor(k / F.side), c = k % F.side;
+for (const [lo, hi] of cols.get(k)) {
+runs.push([r, c, lo, hi]);
+rMin = Math.min(rMin, r); cMin = Math.min(cMin, c); rMax = Math.max(rMax, r); cMax = Math.max(cMax, c);
+zLo = Math.min(zLo, lo); zHi = Math.max(zHi, hi);
+}
+}
+// off-site, a building stands on its frame's flat ground at height zero: its lowest block is at 0 or below
+if (zLo > 0) return no('off-ground', n - 1);
+return {
+ok: true, id, use, frame: { side: F.side, z: [F.zMin, F.zMax]}, runs, cells,
+footprint: [rMin, cMin, rMax + 1, cMax + 1], z: [zLo, zHi],
+};
+}
 
-var CEILING =
-'scrub matches KNOWN secret shapes. A clean result means no known shape was ' +
-'found here \u2014 it is NOT proof the text is secret-free: a novel token ' +
-'format, a secret split across lines, or a home-rolled scheme passes clean. ' +
-'It is a smoke alarm, not a vault \u2014 a hit is real, a clean scan is the ' +
-'absence of a known shape, never a certificate. Because it matches shapes ' +
-'it also flags EXAMPLE secrets (a documented token, its own fixtures) ' +
-'\u2014 the honest ceiling working, not a bug; vouch for a line you know is ' +
-'safe with scrub-allow.';
+// store(S) -> {ok: true, buildings: [folded, by id], count, cells} or a refusal (at: [index] or [index, inner at])
+function store(S) {
+// every shape law before the version (read 1 F2)
+const L = isObj(S) && keysAre(S, S_KEYS)? own(S, 'buildings'): null;
+const n = isList(L) === true? own(L, 'length'): null;
+if (!Number.isSafeInteger(n) || n < 0) return no('store-bad');
+if (own(S, 'v')!== 1) return no('store-version');
+if (n > STORE_MAX) return no('store-over');
+const out = [], ids = new Set();
+let cells = 0;
+for (let i = 0; i < n; i++) {
+const f = fold(own(L, String(i)));
+if (!f.ok) return no(f.reason, f.at === null? [i]: [i, f.at]);
+if (ids.has(f.id)) return no('id-duplicate', [i]);
+ids.add(f.id);
+cells += f.cells;
+if (cells > STORE_CELLS_MAX) return no('store-cells-over', [i]);
+out.push(f);
+}
+out.sort((a, b) => (a.id < b.id? -1: 1));
+return { ok: true, buildings: out, count: out.length, cells};
+}
 
-var api = { scan: scan, scrub: scrub, check: check, SHAPES: SHAPES, FIXTURES: FIXTURES, CEILING: CEILING, selftest: selftest};
+// ---- the answer's canonical form: the house's plain-canonical, stamped from its one source ------------------------
+/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
+block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
+record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
+index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
+hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
+null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
+roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
+map method and species). */
+function canonical(v) { return plainCanon(v, 0);}
+function plainCanon(v, depth) {
+if (depth > 256) return null;
+if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+if (typeof v === 'number') return Number.isFinite(v)? JSON.stringify(v): null;
+if (isList(v) === true) {
+const n = own(v, 'length');
+if (!Number.isSafeInteger(n) || n < 0) return null;
+const parts = [];
+for (let i = 0; i < n; i++) {
+const x = own(v, String(i));
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(s);
+}
+return '[' + parts.join(',') + ']';
+}
+if (isObj(v)) {
+const k = keys(v);
+if (k === null) return null;
+const parts = [];
+for (const key of k) {
+const x = own(v, key);
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(JSON.stringify(key) + ':' + s);
+}
+return '{' + parts.join(',') + '}';
+}
+return null;
+}
+/* <<< gift-block plain-canonical <<< */
+
+const LIMITS = { SIDE_MAX, Z_LOW, Z_HIGH, EDITS_MAX, CELLS_MAX, STORE_MAX, STORE_CELLS_MAX, USES};
+const api = { fold, store, canonical, LIMITS, VERSION, EDGE};
 if (typeof module!== 'undefined' && module.exports) module.exports = api;
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['massing-store'] = api;}
 
-/* ---- selftest: the golden corpus + the two structural promises ---- */
-function selftest() {
-var fails = [], ran = 0;
-function ck(name, cond) { ran++; if (!cond) fails.push(name);}
-
-// Every fixture below is assembled from parts at run time, so THIS file's own
-// source bytes carry no secret shape (a scanner's fixtures must not trip the
-// scanner or its siblings, and a live credential must never land in a source
-// file). The runtime string is the real shape; the source is inert. Every
-// value is a FAKE example (AKIA...EXAMPLE is AWS's own documentation key).
-function j() { return Array.prototype.join.call(arguments, '');}
-var GHPAT = j('github', '_pat_');
-var GHTOK = j('gh', 'p_');
-
-// KNOWN-BAD half (hand-written): each MUST trip its kind.
-var bad = [
-['github-pat', j('token = ', GHPAT, '11ABCDEFG0abcdefghij_KLMNOPqrstuvwxyz012345')],
-['github-token', j(GHTOK, '0123456789abcdefghijklmnopqrstuvwxyz')],
-['aws-access-key-id', j('AK', 'IAIOSFODNN7EXAMPLE')],
-['google-api-key', j('AI', 'zaSyA1234567890abcdefghijklmnopqrstuv')],
-['slack-token', j('xo', 'xb-2411-abcdefghijklmnop')],
-['stripe-key', j('sk', '_live_0123456789abcdefghijkl')],
-['jwt', j('ey', 'JhbGciOi.', 'ey', 'JzdWIiOiIx.SflKxwRJSMe')],
-['private-key-block', j('-----BEGIN RSA ', 'PRIVATE KEY-----')],
-['basic-auth-url-literal', j('clone https://user:', 'hunter2@example.com/x.git')],
-['basic-auth-url', j('clone https://ci:', '${CI_TOKEN}@example.com/x.git')],
-['hex-40-token', j('HEXKEY=', 'deadbeef', 'deadbeef', 'deadbeef', 'deadbeef', 'deadbeef')],
-['secret-assignment', j('password: "correcthorse', 'batterystaple42"')]
-];
-for (var i = 0; i < bad.length; i++) {
-var kinds = scan(bad[i][1]).map(function (f) { return f.kind;});
-ck('bad-trips:' + bad[i][0], kinds.indexOf(bad[i][0])!== -1);
+// ---- CLI ---------------------------------------------------------------------------------------------------------
+function cli() {
+const HELP = [
+'massing-store ' + VERSION,
+' node massing-store.js fold BUILDING.json the building\'s solid in its own frame (runs [r, c, lo, hi])',
+' node massing-store.js store STORE.json every building in a lot\'s store, folded, and the totals',
+' exit 0 folded · 3 refused (one JSON line on stderr: a reason and where) · 2 usage',
+' ' + EDGE,
+].join('\n');
+const argv = process.argv.slice(2);
+if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') { process.stdout.write(HELP + '\n'); process.exitCode = argv[0]? 0: 2; return;}
+if (!['fold', 'store'].includes(argv[0]) || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
+let doc;
+try { doc = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) {
+process.stderr.write(JSON.stringify(no('unreadable')) + '\n'); process.exitCode = 3; return;
 }
-
-// REGISTER LIVENESS: every rendered fixture is caught by its own kind's re in
-// this build (tested per kind: a decided kind may rightly win the finding on
-// the same token, but the heuristic kind must still be alive).
-for (var fi = 0; fi < FIXTURES.length; fi++) {
-var own = SHAPES.filter(function (s) { return s.kind === FIXTURES[fi][0];})[0];
-ck('fixture-trips:' + FIXTURES[fi][0] + '#' + fi,
-!!own && new RegExp(own.re.source, own.re.flags.replace('g', '')).test(FIXTURES[fi][1].join('')));
+const r = argv[0] === 'fold'? fold(doc): store(doc);
+if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
+process.stdout.write(canonical(r) + '\n');
+process.exitCode = 0;
 }
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
 
-// KNOWN-CLEAN half: must NOT trip (guards against a trigger-happy scanner).
-var clean = [
-'the quick brown fox jumps over the lazy dog',
-'commit 908ec0b2218aae65912f2e43c79f341 was fine', // short hex, not 40
-'see the docs at https://example.com/guide for setup',
-'let total = subtotal + tax; // no secrets here',
-'AKIA is a prefix but AKIA alone is not a key',
-j('const secret = crypto.', 'randomBytes(32);') // a key GENERATED at run time: a call, not a value
-];
-for (var c = 0; c < clean.length; c++) ck('clean-quiet:' + c, scan(clean[c]).length === 0);
+test_massing-store.js 257 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// test_massing-store.js — the battery: the workshop's edits (box, wing, bump-out, dormer, porch cut-in, courtyard,
+// basement), every refusal by name and place, the bounds, the store, and the CLI.
+'use strict';
+const assert = require('assert');
+const path = require('path');
+const { spawnSync} = require('child_process');
+const M = require(path.join(__dirname, 'massing-store.js'));
 
-// ONE TOKEN, ONE FINDING: a token two definitions see is one occurrence, and
-// the decided kind wins over the heuristic one.
-var one = scan(bad[0][1]);
-ck('one-finding-per-token', one.length === 1 && one[0].kind === 'github-pat');
-ck('placeholder-url-is-heuristic-only', scan(bad[9][1], { heuristic: false}).length === 0);
-
-// PROMISE 1 — never echoes the secret; preview is masked.
-var f = scan('x = ' + GHPAT + '11ABCDEFG0abcdefghij_KLMNOPqrstuvwxyz012345')[0];
-ck('no-echo', f && f.preview.indexOf('KLMNOP') === -1 && f.preview.indexOf('\u2026')!== -1);
-
-// PROMISE 2 — scrub removes every secret; idempotent; output passes check clean.
-var dirty = bad.map(function (b) { return b[1];}).join('\n');
-var s1 = scrub(dirty);
-ck('scrub-clears', check(s1) === false);
-ck('scrub-idempotent', scrub(s1) === s1);
-ck('scrub-kept-shape', s1.split('\n').length === dirty.split('\n').length);
-
-// ALLOW MARKER — a vouched-for line is skipped.
-ck('allow-skips', scan(GHTOK + '0123456789abcdefghijklmnopqrstuvwxyz // scrub-allow example').length === 0);
-
-// DETERMINISM — scan twice, identical.
-ck('scan-deterministic', JSON.stringify(scan(dirty)) === JSON.stringify(scan(dirty)));
-
-// HEURISTIC toggle — dropping heuristics silences secret-assignment only.
-ck('heuristic-off', scan(bad[11][1], { heuristic: false}).length === 0);
-
-// Every declared check must have RUN: a loop that silently stops running is a failure, not a pass.
-var declared = bad.length + FIXTURES.length + clean.length + 9;
-if (ran!== declared) fails.push('ran ' + ran + ' of ' + declared + ' declared checks');
-if (fails.length) {
-console.error('RED: ' + fails.length + ' failed [scrub]\n ' + fails.join('\n '));
-return false;
+let pass = 0, fail = 0;
+function t(name, fn) {
+try { fn(); pass++;} catch (e) { fail++; process.stdout.write('FAIL ' + name + '\n ' + (e && e.message) + '\n');}
 }
-console.log('GREEN: ' + ran + ' checks passed, 0 failed [scrub]');
-return true;
-}
+const B = (edits, over) => Object.assign({ v: 1, id: 'house', use: 'residence', frame: { side: 16, z: [-4, 24]}, edits}, over || {});
+const box = (b) => ({ op: 'box', box: b});
+const add = (b) => ({ op: 'add', box: b});
+const cut = (b) => ({ op: 'cut', box: b});
+const refused = (r, reason, at) => { assert.strictEqual(r.ok, false, JSON.stringify(r)); assert.deepStrictEqual([r.reason, r.at], [reason, at]);};
 
-/* ---- CLI ---- */
-function _readInput(argPath, cb) {
-if (argPath) {
-var fs = require('fs');
-var _text;
+t('a box folds to one run a column, the order the lattice keeps', () => {
+const r = M.fold(B([box([2, 3, 0, 4, 5, 8])]));
+assert.ok(r.ok);
+assert.deepStrictEqual(r.runs, [[2, 3, 0, 8], [2, 4, 0, 8], [3, 3, 0, 8], [3, 4, 0, 8]]);
+assert.deepStrictEqual([r.cells, r.footprint, r.z], [32, [2, 3, 4, 5], [0, 8]]);
+assert.deepStrictEqual(r.frame, { side: 16, z: [-4, 24]});
+});
+t('a wing added beside the box joins it by a face', () => {
+const r = M.fold(B([box([0, 0, 0, 4, 4, 8]), add([4, 0, 0, 8, 2, 4])]));
+assert.deepStrictEqual([r.cells, r.footprint], [128 + 32, [0, 0, 8, 4]]);
+});
+t('a dormer on the roof merges into the columns below it: one run, not two touching', () => {
+const r = M.fold(B([box([0, 0, 0, 4, 4, 8]), add([1, 1, 8, 3, 2, 10])]));
+assert.deepStrictEqual(r.runs.filter(([rr, cc]) => rr === 1 && cc === 1), [[1, 1, 0, 10]]);
+assert.strictEqual(r.z[1], 10);
+});
+t('a porch cut-in takes a bite out of a corner', () => {
+const r = M.fold(B([box([0, 0, 0, 4, 4, 8]), cut([3, 0, 0, 4, 2, 4])]));
+assert.deepStrictEqual(r.runs.filter(([rr, cc]) => rr === 3 && cc === 0), [[3, 0, 4, 8]]);
+assert.strictEqual(r.cells, 128 - 8);
+});
+t('a courtyard cut through the middle leaves one piece around it', () => {
+const r = M.fold(B([box([0, 0, 0, 5, 5, 4]), cut([1, 1, 0, 4, 4, 4])]));
+assert.ok(r.ok);
+assert.strictEqual(r.cells, 100 - 36);
+});
+t('a cut through the middle of a column leaves two runs in that column', () => {
+const r = M.fold(B([box([0, 0, 0, 2, 1, 9]), cut([0, 0, 3, 1, 1, 5])]));
+assert.deepStrictEqual(r.runs, [[0, 0, 0, 3], [0, 0, 5, 9], [1, 0, 0, 9]]);
+});
+t('a basement goes below height zero', () => {
+const r = M.fold(B([box([0, 0, -4, 4, 4, 8])]));
+assert.deepStrictEqual(r.z, [-4, 8]);
+});
+t('a bump-out meeting the box only at an edge is a second piece: split', () => {
+refused(M.fold(B([box([0, 0, 0, 2, 2, 4]), add([2, 2, 0, 3, 3, 4])])), 'split', 1);
+});
+t('a bump-out meeting the box only at a height (stacked across a gap of none) is a second piece', () => {
+// the add sits on top of nothing: column (2, 0) beside the box at [4, 6) touches the box's [0, 4) only at z = 4
+refused(M.fold(B([box([0, 0, 0, 2, 2, 4]), add([2, 0, 4, 3, 1, 6])])), 'split', 1);
+});
+t('a cut that severs a wing is a split, named at the cut', () => {
+refused(M.fold(B([box([0, 0, 0, 1, 5, 2]), cut([0, 2, 0, 1, 3, 2])])), 'split', 1);
+});
+t('a cut that takes everything leaves the building empty', () => {
+refused(M.fold(B([box([0, 0, 0, 2, 2, 2]), cut([0, 0, 0, 2, 2, 2])])), 'empty', 1);
+});
+t('edits that change nothing are refused: an add inside, a cut outside', () => {
+refused(M.fold(B([box([0, 0, 0, 4, 4, 4]), add([1, 1, 1, 2, 2, 2])])), 'add-nothing', 1);
+refused(M.fold(B([box([0, 0, 0, 4, 4, 4]), cut([5, 5, 0, 6, 6, 1])])), 'cut-nothing', 1);
+});
+t('an add that is partly new lands', () => {
+assert.ok(M.fold(B([box([0, 0, 0, 4, 4, 4]), add([3, 3, 0, 5, 5, 4])])).ok);
+});
+t('off-site, the lowest block stands at zero or below: off-ground, named at the last edit', () => {
+refused(M.fold(B([box([0, 0, 1, 2, 2, 4])])), 'off-ground', 0);
+refused(M.fold(B([box([0, 0, 0, 2, 2, 4]), add([0, 0, 4, 2, 2, 6]), cut([0, 0, 0, 2, 2, 1])])), 'off-ground', 2);
+assert.ok(M.fold(B([box([0, 0, -1, 2, 2, 0])])).ok);
+});
+t('the first edit is the box, and only the first', () => {
+refused(M.fold(B([add([0, 0, 0, 1, 1, 1])])), 'first-not-box', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1]), box([0, 0, 0, 2, 2, 2])])), 'box-not-first', 1);
+});
+t('boxes are half-open, non-empty, whole numbers, inside the frame', () => {
+refused(M.fold(B([box([0, 0, 0, 0, 1, 1])])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1.5])])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1])])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 17, 1, 1])])), 'box-outside', 0);
+refused(M.fold(B([box([0, 0, -5, 1, 1, 1])])), 'box-outside', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 25])])), 'box-outside', 0);
+assert.ok(M.fold(B([box([0, 0, -4, 16, 16, 24])])).ok);
+});
+t('an edit is exactly {op, box} with a known op', () => {
+refused(M.fold(B([{ op: 'box', box: [0, 0, 0, 1, 1, 1], why: 1}])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1]), { op: 'grow', box: [0, 0, 0, 2, 2, 2]}])), 'edit-bad', 1);
+});
+t('the building\'s fields: closed keys, version, id, use, frame, edits', () => {
+refused(M.fold(Object.assign(B([box([0, 0, 0, 1, 1, 1])]), { roof: 'gable'})), 'building-bad', null);
+refused(M.fold(null), 'building-bad', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { v: 2})), 'building-version', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { id: 'ground'})), 'id-bad', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { id: 'House'})), 'id-bad', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { use: 'castle'})), 'use-bad', null);
+refused(M.fold(B([], {})), 'edits-bad', null);
+refused(M.fold(B(new Array(65).fill(box([0, 0, 0, 1, 1, 1])))), 'edits-bad', null);
+});
+t('the frame: side 1 to 128, z from at most 0 down to -32, up to 1 to 128', () => {
+const f = (frame) => M.fold(B([box([0, 0, 0, 1, 1, 1])], { frame}));
+refused(f({ side: 0, z: [0, 4]}), 'frame-bad', 'side');
+refused(f({ side: 129, z: [0, 4]}), 'frame-bad', 'side');
+refused(f({ side: 4, z: [1, 4]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [-33, 4]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [0, 0]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [0, 129]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [0, 4], x: 1}), 'frame-bad', null);
+assert.ok(f({ side: 128, z: [-32, 128]}).ok);
+});
+t('cells are bounded per building: 65,536 lands, one more is refused at the edit that crosses', () => {
+const big = { side: 128, z: [0, 128]};
+assert.strictEqual(M.fold(B([box([0, 0, 0, 64, 64, 16])], { frame: big})).cells, 65536);
+refused(M.fold(B([box([0, 0, 0, 64, 64, 16]), add([64, 0, 0, 65, 1, 1])], { frame: big})), 'cells-over', 1);
+refused(M.fold(B([box([0, 0, 0, 64, 64, 17])], { frame: big})), 'cells-over', 0);
+});
+t('the cell count after a cut is the cells left, so a cut can bring a big building back under', () => {
+const big = { side: 128, z: [0, 128]};
+const r = M.fold(B([box([0, 0, 0, 64, 64, 16]), cut([0, 0, 15, 64, 64, 16]), add([64, 0, 0, 65, 1, 1])], { frame: big}));
+assert.strictEqual(r.cells, 65536 - 4096 + 1);
+});
+const S = (buildings) => ({ v: 1, buildings});
+const H = (id, b) => B([box(b || [0, 0, 0, 2, 2, 2])], { id});
+t('a store folds every building and lists them by id, with the totals', () => {
+const r = M.store(S([H('shed', [0, 0, 0, 1, 1, 1]), H('barn.1')]));
+assert.deepStrictEqual(r.buildings.map((b) => b.id), ['barn.1', 'shed']);
+assert.deepStrictEqual([r.count, r.cells], [2, 9]);
+assert.deepStrictEqual(M.store(S([])), { ok: true, buildings: [], count: 0, cells: 0});
+});
+t('a store names a bad building by its index, and the edit inside it', () => {
+refused(M.store(S([H('a'), B([box([0, 0, 0, 1, 1, 1]), add([0, 0, 0, 1, 1, 1])], { id: 'b'})])), 'add-nothing', [1, 1]);
+refused(M.store(S([H('a'), B([box([0, 0, 0, 1, 1, 1])], { use: 'x', id: 'b'})])), 'use-bad', [1]);
+refused(M.store(S([H('a'), H('a')])), 'id-duplicate', [1]);
+});
+t('a store is bounded: 64 buildings, 1,048,576 cells', () => {
+refused(M.store(S(Array.from({ length: 65}, (_, i) => H('h' + i)))), 'store-over', null);
+assert.strictEqual(M.store(S(Array.from({ length: 64}, (_, i) => H('h' + i)))).count, 64);
+const big = (id) => B([box([0, 0, 0, 64, 64, 16])], { id, frame: { side: 128, z: [0, 128]}});
+assert.strictEqual(M.store(S(Array.from({ length: 16}, (_, i) => big('b' + i)))).cells, 1048576);
+refused(M.store(S(Array.from({ length: 16}, (_, i) => big('b' + i)).concat([H('x', [0, 0, 0, 1, 1, 1])]))), 'store-cells-over', [16]);
+refused(M.store({ v: 1, buildings: [], x: 1}), 'store-bad', null);
+refused(M.store({ v: 2, buildings: []}), 'store-version', null);
+refused(M.store({ v: 1, buildings: {}}), 'store-bad', null);
+});
+t('fold is pure: the same building twice gives the same canonical answer, and the input is not changed', () => {
+const b = B([box([0, 0, 0, 4, 4, 8]), cut([1, 1, 0, 3, 3, 2])]);
+const before = JSON.stringify(b);
+assert.strictEqual(M.canonical(M.fold(b)), M.canonical(M.fold(JSON.parse(before))));
+assert.strictEqual(JSON.stringify(b), before);
+});
+t('the runs it gives are what the lattice gift calls solids, less the owner: disjoint, never touching, in order', () => {
+const r = M.fold(B([box([0, 0, 0, 6, 6, 6]), cut([2, 2, 2, 4, 4, 4]), add([0, 0, 6, 1, 6, 9]), cut([5, 0, 1, 6, 6, 3])]));
+for (let i = 1; i < r.runs.length; i++) {
+const [a, b] = [r.runs[i - 1], r.runs[i]];
+const ka = a[0] * 16 + a[1], kb = b[0] * 16 + b[1];
+assert.ok(ka < kb || (ka === kb && a[3] < b[2]), JSON.stringify([a, b]));
+}
+});
+// ---- Outside Read the-plat-massing-store/1 (Codex, 20 Nov 2026): each finding's case, held ----
+const B1 = () => ({ v: 1, id: 'a', use: 'barn', frame: { side: 1, z: [0, 1]}, edits: [box([0, 0, 0, 1, 1, 1])]});
+// kills: the edit's place in the list judged before its shape, so a malformed box is refused as first-not-box
+t('read 1 #1: an edit\'s shape comes before its place in the list, and its place before the frame', () => {
+const b = B1(); b.edits = [add([])];
+refused(M.fold(b), 'edit-bad', 0);
+const c = B1(); c.edits.push(box([])); refused(M.fold(c), 'edit-bad', 1);
+const d = B1(); d.edits.push(box([0, 0, 0, 1, 1, 0.5])); refused(M.fold(d), 'edit-bad', 1);
+const e = B1(); e.edits = [add([0, 0, 0, 2, 2, 2])]; refused(M.fold(e), 'first-not-box', 0);
+const f = B1(); f.edits.push(box([0, 0, 0, 2, 2, 2])); refused(M.fold(f), 'box-not-first', 1);
+});
+// kills: the store's version judged before its shape, so a store with no building list is refused as store-version
+t('read 1 #2: a store\'s shape comes before its version', () => {
+refused(M.store({ v: 2, buildings: null}), 'store-bad', null);
+refused(M.store({ v: 2, buildings: []}), 'store-version', null);
+});
+// kills: a box read with a hole-skipping every(), so a sparse box folds to NaN cells
+t('read 1 #3: a hole in a box is a missing number, refused, never a NaN answer', () => {
+const b = B1(); delete b.edits[0].box[5];
+refused(M.fold(b), 'edit-bad', 0);
+refused(M.store({ v: 1, buildings: [b]}), 'edit-bad', [0, 0]);
+});
+t('read 1 #4: a whole number spelled 1.0 or 1e0 in JSON is the same number', () => {
+const r = M.fold(JSON.parse('{"v":1.0,"id":"a","use":"barn","frame":{"side":1.0,"z":[0,1]},"edits":[{"op":"box","box":[0,0,0,1,1,1e0]}]}'));
+assert.deepStrictEqual([r.ok, r.cells], [true, 1]);
+});
+
+function cli(args, file, doc) {
+if (file) require('fs').writeFileSync(file, typeof doc === 'string'? doc: JSON.stringify(doc));
+return spawnSync(process.execPath, [path.join(__dirname, 'massing-store.js'),...args], { encoding: 'utf8'});
+}
+t('the reader runs no caller code: a getter at any judged place fails that place\'s own law, in the same order', () => {
+let ran = 0;
+const get = (v) => ({ get() { ran++; return v;}, enumerable: true});
+const base = () => B([box([0, 0, 0, 2, 2, 2])]);
+const at = (o, k, v) => { Object.defineProperty(o, k, get(v)); return o;};
+refused(M.fold(at(base(), 'v', 1)), 'building-version', null);
+refused(M.fold(at(base(), 'id', 'house')), 'id-bad', null);
+refused(M.fold(at(base(), 'use', 'residence')), 'use-bad', null);
+refused(M.fold(at(base(), 'frame', { side: 16, z: [-4, 24]})), 'frame-bad', null);
+let b = base(); at(b.frame, 'side', 16); refused(M.fold(b), 'frame-bad', 'side');
+b = base(); at(b.frame.z, '1', 24); refused(M.fold(b), 'frame-bad', 'z');
+refused(M.fold(at(base(), 'edits', [box([0, 0, 0, 2, 2, 2])])), 'edits-bad', null);
+b = base(); at(b.edits, '0', box([0, 0, 0, 2, 2, 2])); refused(M.fold(b), 'edit-bad', 0);
+b = base(); at(b.edits[0], 'op', 'box'); refused(M.fold(b), 'edit-bad', 0);
+b = base(); at(b.edits[0].box, '5', 2); refused(M.fold(b), 'edit-bad', 0);
+const hidden = base(); Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false});
+refused(M.fold(hidden), 'building-bad', null);
+const sym = base(); sym[Symbol('s')] = 1; refused(M.fold(sym), 'building-bad', null);
+refused(M.store(at({ v: 1}, 'buildings', [base()])), 'store-bad', null);
+const L = [base()]; at(L, '0', base()); refused(M.store({ v: 1, buildings: L}), 'building-bad', [0]);
+const it = [0, 0, 0, 2, 2, 2]; it[Symbol.iterator] = function* () { ran++; yield* [0, 0, 0, 9, 9, 9];};
+const r = M.fold(B([{ op: 'box', box: it}]));
+assert.strictEqual(r.ok, true); assert.strictEqual(r.cells, 8);
+assert.strictEqual(ran, 0);
+assert.strictEqual(M.fold(base()).ok, true);
+});
+t('canonical serializes a plain value without running the caller\'s code, and answers null for anything else', () => {
+let ran = 0;
+assert.strictEqual(M.canonical({ get x() { ran++; return 7;}}), null);
+const a = [1]; a.map = () => ['99'];
+assert.strictEqual(M.canonical(a), '[1]');
+assert.strictEqual(M.canonical({ get x() { throw new Error('boom');}}), null);
+assert.strictEqual(M.canonical([1,, 3]), null);
+assert.strictEqual(M.canonical({ b: [1, 'two', null, true], a: { y: 0.5}}), '{"a":{"y":0.5},"b":[1,"two",null,true]}');
+assert.strictEqual(ran, 0);
+});
+t('CLI: fold and store print canonical JSON, exit 0; a refusal is one line on stderr, exit 3; usage exit 2', () => {
+const os = require('os');
+const f = path.join(os.tmpdir(), 'massing-store-test-' + process.pid + '.json');
 try {
-_text = fs.readFileSync(argPath, 'utf8');
-} catch (e) {
-var _why = e && e.code === 'ENOENT'? 'no such file'
-: e && e.code === 'EISDIR'? 'is a directory'
-: e && e.code === 'EACCES'? 'permission denied'
-: (e && e.message) || 'cannot read';
-process.stderr.write('scrub: cannot read ' + JSON.stringify(argPath) + ': ' + _why + '\n');
-process.exit(2);
-}
-cb(_text);
-return;
-}
-var buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', function (d) { buf += d;});
-process.stdin.on('end', function () { cb(buf);});
+let r = cli(['fold', f], f, B([box([0, 0, 0, 1, 1, 1])]));
+assert.strictEqual(r.status, 0);
+assert.strictEqual(r.stdout, M.canonical(M.fold(B([box([0, 0, 0, 1, 1, 1])]))) + '\n');
+r = cli(['store', f], f, S([H('a')]));
+assert.strictEqual(r.status, 0);
+r = cli(['fold', f], f, B([add([0, 0, 0, 1, 1, 1])]));
+assert.deepStrictEqual([r.status, JSON.parse(r.stderr).reason], [3, 'first-not-box']);
+r = cli(['fold', f], f, '{not json');
+assert.deepStrictEqual([r.status, JSON.parse(r.stderr).reason], [3, 'unreadable']);
+assert.strictEqual(cli(['grow', f]).status, 2);
+assert.strictEqual(cli(['fold']).status, 2);
+assert.strictEqual(cli([]).status, 2);
+assert.strictEqual(cli(['--help']).status, 0);
+} finally { try { require('fs').unlinkSync(f);} catch (e) { /* gone */}}
+});
+t('the edge says what it does not do', () => {
+assert.ok(/does NOT place it in a lot/.test(M.EDGE));
+});
+
+process.stdout.write('test_massing-store: ' + pass + ' passed, ' + fail + ' failed\n');
+process.exitCode = fail? 1: 0;
+
+Take the whole folder →
+MIT
+JavaScript, zero dependencies, deterministic
+
+---
+
+# Matroska Header — a Loop MMT gift
+https://loopmmt.com/gifts/matroska-header/
+[coverage: optional · branch: gifts]
+
+What Is In This Film File? read ← all gifts
+
+Matroska Header
+
+Read a Matroska or WebM file's header — running time, every track with its codec and language, the forced, default, original, hearing-impaired, visual-impaired and audio-description flags, and editions of ordered chapters — with no dependencies, in Node or the browser. readMatroskaHeader(bytes) walks the EBML tree over the bytes you hand it (the whole file, or just its head and tail), never decodes a frame, and names any header element it could not reach rather than guessing. Like its exif-parser sibling it checks the structure before it trusts it, throwing on anything malformed.
+
+The honest edge
+
+It reads the container's header, never the media: no frame is decoded, nothing checks that a stream matches what its header says, and Tags (titles, artists, ratings) and Attachments (cover art, fonts) are not read. It reads only the windows it is handed and names every header element it could not reach whole, never guessing. The running time is the header's Duration, which a muxer can write wrong: it is read, not measured.
+
+Run it
+
+node matroska-header.js film.mkv
+test_matroska-header.js (30/30: hand-built EBML vectors, bounded windows and the SeekHead, six refusal cases, 64-bit UIDs; ffprobe as the oracle when installed; kill sheet 22/22)
+Node / browser, no dependencies
+
+The code — every file that ships
+
+matroska-header.js 281 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// matroska-header.js — read a Matroska or WebM file's header (running time, tracks with codec, language and the six
+// flags, editions with ordered chapters) without decoding a frame. No dependencies; Node or the browser.
+//
+// readMatroskaHeader(bytes) one window at offset 0 (a Uint8Array or Buffer)
+// readMatroskaHeader([{offset, bytes},...]) several windows of one file (say its head and its tail)
+//
+// It walks the EBML tree over the windows it is handed and nothing else. A header element it cannot read whole from
+// those windows is named in `unreached`, never guessed. Untrusted bytes are checked before they are trusted: the EBML
+// magic, the doc type, every variable-length integer, every child against its parent, and a nesting bound. Anything
+// malformed throws MatroskaError. Clusters (the frames) are skipped by their size and never read.
+// Element IDs: RFC 9559 (Matroska), witnessed against ffprobe in test_matroska-header.js.
+'use strict';
+
+class MatroskaError extends Error {
+constructor(message) { super(message); this.name = 'MatroskaError';}
 }
 
-if (typeof require!== 'undefined' && require.main === module) {
-var argv = process.argv.slice(2);
-var mode = '--scan';
-var file = null;
-var noHeuristic = false;
-for (var a = 0; a < argv.length; a++) {
-if (argv[a] === '--selftest') { process.exit(selftest()? 0: 1);}
-else if (argv[a] === '--list') {
-SHAPES.forEach(function (s) { console.log((s.heuristic? '~ ': ' ') + s.kind);});
-console.error('\n' + CEILING);
-process.exit(0);
+const ID = {
+EBML: 0x1A45DFA3, DocType: 0x4282, DocTypeVersion: 0x4287, Segment: 0x18538067,
+SeekHead: 0x114D9B74, Seek: 0x4DBB, SeekID: 0x53AB, SeekPosition: 0x53AC,
+Info: 0x1549A966, TimestampScale: 0x2AD7B1, Duration: 0x4489, Title: 0x7BA9,
+Tracks: 0x1654AE6B, TrackEntry: 0xAE, TrackNumber: 0xD7, TrackUID: 0x73C5, TrackType: 0x83,
+FlagDefault: 0x88, FlagForced: 0x55AA, FlagHearingImpaired: 0x55AB, FlagVisualImpaired: 0x55AC,
+FlagTextDescriptions: 0x55AD, FlagOriginal: 0x55AE, Name: 0x536E, Language: 0x22B59C, LanguageBCP47: 0x22B59D,
+CodecID: 0x86, Video: 0xE0, PixelWidth: 0xB0, PixelHeight: 0xBA, Audio: 0xE1, SamplingFrequency: 0xB5, Channels: 0x9F,
+Chapters: 0x1043A770, EditionEntry: 0x45B9, EditionUID: 0x45BC, EditionFlagHidden: 0x45BD,
+EditionFlagDefault: 0x45DB, EditionFlagOrdered: 0x45DD, ChapterAtom: 0xB6, ChapterUID: 0x73C4,
+ChapterTimeStart: 0x91, ChapterTimeEnd: 0x92, ChapterFlagHidden: 0x98, ChapterFlagEnabled: 0x4598,
+ChapterDisplay: 0x80, ChapString: 0x85, ChapLanguage: 0x437C, ChapLanguageBCP47: 0x437D,
+Cluster: 0x1F43B675, Cues: 0x1C53BB6B, Tags: 0x1254C367, Attachments: 0x1941A469,
+};
+const HEADER_PARTS = { [ID.Info]: 'Info', [ID.Tracks]: 'Tracks', [ID.Chapters]: 'Chapters'};
+const TRACK_KIND = { 1: 'video', 2: 'audio', 3: 'complex', 0x10: 'logo', 0x11: 'subtitle', 0x12: 'buttons', 0x20: 'control', 0x21: 'metadata'};
+const MAX_DEPTH = 32; // the deepest real header (chapters within chapters) is far shallower
+const MAX_STRING = 65536; // a codec id, a language, a title: never this long in a real file
+const MAX_ELEMENTS = 200000; // a bound on work for one call
+const UNKNOWN = -1; // an element of unknown size (only a Segment or a Cluster may be one)
+
+// ---- windows: the bytes of one file at known offsets ----
+function toWindows(input) {
+const list = Array.isArray(input)? input: [{ offset: 0, bytes: input}];
+return list.map((w) => {
+if (!w ||!(w.bytes instanceof Uint8Array) ||!Number.isSafeInteger(w.offset) || w.offset < 0) {
+throw new MatroskaError('each window needs a whole-number offset and a Uint8Array of bytes');
 }
-else if (argv[a] === '--scan' || argv[a] === '--scrub' || argv[a] === '--check') mode = argv[a];
-else if (argv[a] === '--no-heuristic') noHeuristic = true;
-else if (argv[a] === '-h' || argv[a] === '--help') {
-console.log('usage: scrub.js [--scan|--scrub|--check|--list|--selftest] [--no-heuristic] [FILE]');
-console.log(' --scan report findings (kind:line:col, masked preview) [default]');
-console.log(' --scrub emit the text with secrets replaced');
-console.log(' --check exit 1 if any secret is present, 0 if clean (the gate)');
-console.log(' exit 2 input could not be read (missing file, directory, permission)');
-console.error('\n' + CEILING);
-process.exit(0);
+return { start: w.offset, end: w.offset + w.bytes.length, bytes: w.bytes};
+}).sort((a, b) => a.start - b.start);
 }
-else if (argv[a][0]!== '-') file = argv[a];
+function windowAt(ws, pos) { for (const w of ws) if (pos >= w.start && pos < w.end) return w; return null;}
+function have(ws, start, end) { const w = windowAt(ws, start); return w!== null && end <= w.end;}
+function byteAt(ws, pos) { const w = windowAt(ws, pos); return w === null? null: w.bytes[pos - w.start];}
+
+// ---- variable-length integers ----
+function readVint(ws, pos, isId) {
+const first = byteAt(ws, pos);
+if (first === null) return null; // out of every window: not readable here
+if (first === 0) throw new MatroskaError(`invalid variable-length integer at byte ${pos}`);
+let len = 1; while (!(first & (0x80 >> (len - 1)))) len++;
+if (len > (isId? 4: 8)) throw new MatroskaError(`variable-length integer too long at byte ${pos}`);
+if (!have(ws, pos, pos + len)) return null;
+let value = isId? first: first & (0xFF >> len); let allOnes = value === (0xFF >> len);
+for (let i = 1; i < len; i++) {
+const b = byteAt(ws, pos + i); value = value * 256 + b; if (b!== 0xFF) allOnes = false;
 }
-_readInput(file, function (text) {
-var opts = { heuristic:!noHeuristic};
-if (mode === '--check') {
-var hits = scan(text, opts);
-if (hits.length) { console.error('scrub: ' + hits.length + ' secret(s) found \u2014 refusing.'); process.exit(1);}
-process.exit(0);
-} else if (mode === '--scrub') {
-process.stdout.write(scrub(text, opts));
-} else {
-var found = scan(text, opts);
-found.forEach(function (f) { console.log(f.kind + ':' + f.line + ':' + f.col + ' ' + f.preview);});
-console.error('\n' + CEILING);
-process.exit(found.length? 1: 0);
+if (!isId && allOnes) return { value: UNKNOWN, len};
+if (!Number.isSafeInteger(value)) throw new MatroskaError(`size too large at byte ${pos}`);
+return { value, len};
 }
+function readHeader(ws, pos) {
+const id = readVint(ws, pos, true); if (id === null) return null;
+const size = readVint(ws, pos + id.len, false); if (size === null) return null;
+return { id: id.value, start: pos, data: pos + id.len + size.len, size: size.value};
+}
+
+// ---- leaf values ----
+function bytesOf(ws, e) {
+const w = windowAt(ws, e.data);
+return w.bytes.subarray(e.data - w.start, e.data - w.start + e.size);
+}
+function uint(ws, e) {
+if (e.size > 8) throw new MatroskaError(`unsigned integer of ${e.size} bytes at byte ${e.start}`);
+let v = 0; for (const b of bytesOf(ws, e)) v = v * 256 + b;
+if (!Number.isSafeInteger(v)) throw new MatroskaError(`unsigned integer too large at byte ${e.start}`);
+return v;
+}
+function float(ws, e) {
+if (e.size === 0) return 0;
+if (e.size!== 4 && e.size!== 8) throw new MatroskaError(`float of ${e.size} bytes at byte ${e.start}`);
+const b = bytesOf(ws, e); const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+return e.size === 4? dv.getFloat32(0): dv.getFloat64(0);
+}
+function text(ws, e) {
+if (e.size > MAX_STRING) throw new MatroskaError(`string of ${e.size} bytes at byte ${e.start}`);
+let b = bytesOf(ws, e); const nul = b.indexOf(0); if (nul >= 0) b = b.subarray(0, nul);
+return new TextDecoder('utf-8').decode(b);
+}
+const flag = (ws, e) => uint(ws, e)!== 0;
+function uid(ws, e) { // a UID is any 64-bit value: kept whole, as a decimal string
+if (e.size > 8) throw new MatroskaError(`UID of ${e.size} bytes at byte ${e.start}`);
+let v = BigInt(0); for (const b of bytesOf(ws, e)) v = v * BigInt(256) + BigInt(b);
+return v.toString();
+}
+
+// ---- the walk ----
+function children(ws, parent, depth, budget) {
+if (depth > MAX_DEPTH) throw new MatroskaError(`nesting deeper than ${MAX_DEPTH} at byte ${parent.start}`);
+const out = []; let pos = parent.data; const end = parent.data + parent.size;
+while (pos < end) {
+if (++budget.n > MAX_ELEMENTS) throw new MatroskaError('too many elements');
+const e = readHeader(ws, pos);
+if (e === null) throw new MatroskaError(`element at byte ${pos} is not in the window that holds its parent`);
+if (e.size === UNKNOWN) throw new MatroskaError(`unknown size inside a header element at byte ${pos}`);
+if (e.data + e.size > end) throw new MatroskaError(`element at byte ${pos} runs past its parent`);
+if (!have(ws, e.data, e.data + e.size)) throw new MatroskaError(`element at byte ${pos} is not in the window that holds its parent`);
+out.push(e); pos = e.data + e.size;
+}
+return out;
+}
+const kid = (list, id) => list.find((e) => e.id === id);
+const kids = (list, id) => list.filter((e) => e.id === id);
+
+function parseInfo(ws, e, budget, out) {
+const c = children(ws, e, 2, budget);
+const ts = kid(c, ID.TimestampScale); out.timestamp_scale = ts? uint(ws, ts): 1000000;
+const d = kid(c, ID.Duration); out.duration_raw = d? float(ws, d): null;
+const t = kid(c, ID.Title); out.title = t? text(ws, t): null;
+}
+function language(ws, list, isoId, bcpId, isoDefault) {
+const iso = kid(list, isoId); const bcp = kid(list, bcpId);
+const isoValue = iso? text(ws, iso): isoDefault; const bcpValue = bcp? text(ws, bcp): null;
+return { language: bcpValue!== null? bcpValue: isoValue, language_iso639_2: isoValue, language_bcp47: bcpValue, defaulted:!iso &&!bcp};
+}
+function parseTracks(ws, e, budget) {
+return kids(children(ws, e, 2, budget), ID.TrackEntry).map((te) => {
+const c = children(ws, te, 3, budget);
+const num = kid(c, ID.TrackNumber); const type = kid(c, ID.TrackType); const codec = kid(c, ID.CodecID); const name = kid(c, ID.Name);
+const uidEl = kid(c, ID.TrackUID);
+const optFlag = (id) => { const f = kid(c, id); return f? flag(ws, f): null;};
+const lang = language(ws, c, ID.Language, ID.LanguageBCP47, 'eng');
+const typeNum = type? uint(ws, type): null;
+const track = {
+number: num? uint(ws, num): null, uid: uidEl? uid(ws, uidEl): null, type: typeNum,
+kind: typeNum === null? null: (TRACK_KIND[typeNum] || 'unknown'),
+codec_id: codec? text(ws, codec): null, name: name? text(ws, name): null,
+language: lang.language, language_iso639_2: lang.language_iso639_2, language_bcp47: lang.language_bcp47,
+language_defaulted: lang.defaulted,
+flags: {
+default: kid(c, ID.FlagDefault)? flag(ws, kid(c, ID.FlagDefault)): true,
+forced: kid(c, ID.FlagForced)? flag(ws, kid(c, ID.FlagForced)): false,
+hearing_impaired: optFlag(ID.FlagHearingImpaired), visual_impaired: optFlag(ID.FlagVisualImpaired),
+descriptions: optFlag(ID.FlagTextDescriptions), original: optFlag(ID.FlagOriginal),
+},
+};
+const v = kid(c, ID.Video);
+if (v) { const vc = children(ws, v, 4, budget); const w = kid(vc, ID.PixelWidth); const h = kid(vc, ID.PixelHeight);
+track.video = { width: w? uint(ws, w): null, height: h? uint(ws, h): null};}
+const a = kid(c, ID.Audio);
+if (a) { const ac = children(ws, a, 4, budget); const sf = kid(ac, ID.SamplingFrequency); const ch = kid(ac, ID.Channels);
+track.audio = { sampling_frequency: sf? float(ws, sf): 8000, channels: ch? uint(ws, ch): 1};}
+return track;
+});
+}
+function parseChapter(ws, e, depth, budget) {
+const c = children(ws, e, depth, budget);
+const g = (id) => kid(c, id);
+return {
+uid: g(ID.ChapterUID)? uid(ws, g(ID.ChapterUID)): null,
+start_ns: g(ID.ChapterTimeStart)? uint(ws, g(ID.ChapterTimeStart)): null,
+end_ns: g(ID.ChapterTimeEnd)? uint(ws, g(ID.ChapterTimeEnd)): null,
+hidden: g(ID.ChapterFlagHidden)? flag(ws, g(ID.ChapterFlagHidden)): false,
+enabled: g(ID.ChapterFlagEnabled)? flag(ws, g(ID.ChapterFlagEnabled)): true,
+titles: kids(c, ID.ChapterDisplay).map((d) => {
+const dc = children(ws, d, depth + 1, budget); const str = kid(dc, ID.ChapString);
+const lang = language(ws, dc, ID.ChapLanguage, ID.ChapLanguageBCP47, 'eng');
+return { title: str? text(ws, str): null, language: lang.language, language_iso639_2: lang.language_iso639_2, language_bcp47: lang.language_bcp47};
+}),
+chapters: kids(c, ID.ChapterAtom).map((sub) => parseChapter(ws, sub, depth + 1, budget)),
+};
+}
+function parseChapters(ws, e, budget) {
+return kids(children(ws, e, 2, budget), ID.EditionEntry).map((ed) => {
+const c = children(ws, ed, 3, budget); const g = (id) => kid(c, id);
+return {
+uid: g(ID.EditionUID)? uid(ws, g(ID.EditionUID)): null,
+default: g(ID.EditionFlagDefault)? flag(ws, g(ID.EditionFlagDefault)): false,
+ordered: g(ID.EditionFlagOrdered)? flag(ws, g(ID.EditionFlagOrdered)): false,
+hidden: g(ID.EditionFlagHidden)? flag(ws, g(ID.EditionFlagHidden)): false,
+chapters: kids(c, ID.ChapterAtom).map((a) => parseChapter(ws, a, 4, budget)),
+};
 });
 }
 
-test_scrub.js 73 lines on GitHub →
+function readMatroskaHeader(input) {
+const ws = toWindows(input); const budget = { n: 0};
+const head = readHeader(ws, 0);
+if (head === null || head.id!== ID.EBML) throw new MatroskaError('not an EBML file (no EBML header at byte 0)');
+if (head.size === UNKNOWN ||!have(ws, head.data, head.data + head.size)) throw new MatroskaError('the EBML header is not whole in the first window');
+const hc = children(ws, head, 1, budget);
+const dt = kid(hc, ID.DocType); const docType = dt? text(ws, dt): 'matroska';
+if (docType!== 'matroska' && docType!== 'webm') throw new MatroskaError(`doc type "${docType}" is not matroska or webm`);
+const dtv = kid(hc, ID.DocTypeVersion);
+
+const seg = readHeader(ws, head.data + head.size);
+if (seg === null || seg.id!== ID.Segment) throw new MatroskaError('no Segment after the EBML header');
+const segEnd = seg.size === UNKNOWN? Infinity: seg.data + seg.size;
+const out = { doc_type: docType, doc_type_version: dtv? uint(ws, dtv): 1, timestamp_scale: 1000000, duration_raw: null, title: null};
+let tracks = []; let editions = [];
+const found = {}; const seekTo = {};
+
+const take = (e) => {
+const part = HEADER_PARTS[e.id]; if (!part || found[part]) return;
+found[part] = true;
+if (e.id === ID.Info) parseInfo(ws, e, budget, out);
+else if (e.id === ID.Tracks) tracks = parseTracks(ws, e, budget);
+else editions = parseChapters(ws, e, budget);
+};
+// The linear walk: top-level children of the Segment, in order, until the window ends or a Cluster begins.
+let pos = seg.data;
+while (pos < segEnd) {
+if (++budget.n > MAX_ELEMENTS) throw new MatroskaError('too many elements');
+const e = readHeader(ws, pos);
+if (e === null) break; // the window ended
+if (e.id === ID.Cluster) break; // frames begin: never read them
+if (e.size === UNKNOWN) throw new MatroskaError(`unknown size on a non-Cluster element at byte ${pos}`);
+if (e.data + e.size > segEnd) throw new MatroskaError(`element at byte ${pos} runs past its parent`);
+if (HEADER_PARTS[e.id] || e.id === ID.SeekHead) {
+if (!have(ws, e.data, e.data + e.size)) { if (HEADER_PARTS[e.id]) seekTo[HEADER_PARTS[e.id]] = { at: e.start, cut: true}; break;}
+if (e.id === ID.SeekHead) {
+for (const s of kids(children(ws, e, 2, budget), ID.Seek)) {
+const sc = children(ws, s, 3, budget); const sid = kid(sc, ID.SeekID); const sp = kid(sc, ID.SeekPosition);
+if (!sid ||!sp) continue;
+let idv = 0; for (const b of bytesOf(ws, sid)) idv = idv * 256 + b;
+const part = HEADER_PARTS[idv]; if (part &&!seekTo[part]) seekTo[part] = { at: seg.data + uint(ws, sp)};
+}
+} else take(e);
+}
+pos = e.data + e.size;
+}
+// The SeekHead's pointers: any header part not met on the walk is read wherever a window holds it whole.
+const unreached = [];
+for (const part of ['Info', 'Tracks', 'Chapters']) {
+if (found[part] ||!seekTo[part]) continue;
+const e = readHeader(ws, seekTo[part].at);
+if (e!== null && HEADER_PARTS[e.id] === part && e.size!== UNKNOWN && e.data + e.size <= segEnd && have(ws, e.data, e.data + e.size)) take(e);
+else unreached.push(part);
+}
+return {
+doc_type: out.doc_type, doc_type_version: out.doc_type_version, timestamp_scale: out.timestamp_scale,
+duration_ns: out.duration_raw === null? null: out.duration_raw * out.timestamp_scale, title: out.title,
+tracks, editions, unreached,
+};
+}
+
+// ---- the command line: bounded windows from a file, JSON out ----
+const HEAD_BYTES = 4 * 1024 * 1024;
+const TAIL_BYTES = 1024 * 1024;
+function readFileWindows(fs, file) {
+const fd = fs.openSync(file, 'r');
+try {
+const size = fs.fstatSync(fd).size; const windows = [];
+const headLen = Math.min(size, HEAD_BYTES); const head = Buffer.alloc(headLen); fs.readSync(fd, head, 0, headLen, 0);
+windows.push({ offset: 0, bytes: head});
+if (size > headLen) {
+const tailStart = Math.max(headLen, size - TAIL_BYTES); const tail = Buffer.alloc(size - tailStart);
+fs.readSync(fd, tail, 0, tail.length, tailStart); windows.push({ offset: tailStart, bytes: tail});
+}
+return windows;
+} finally { fs.closeSync(fd);}
+}
+
+if (typeof module!== 'undefined' && module.exports) module.exports = { readMatroskaHeader, readFileWindows, MatroskaError, HEAD_BYTES, TAIL_BYTES};
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) {
+const fs = require('fs'); const file = process.argv[2];
+const usage = 'usage: node matroska-header.js FILE.mkv (prints the header facts as JSON; reads the first 4 MiB and the last 1 MiB)\n';
+if (file === '--help' || file === '-h') { process.stdout.write(usage); process.exit(0);}
+if (!file) { process.stderr.write(usage); process.exit(2);}
+try { process.stdout.write(JSON.stringify(readMatroskaHeader(readFileWindows(fs, file)), null, 2) + '\n');}
+catch (e) { process.stderr.write(`${e.name}: ${e.message}\n`); process.exit(e instanceof MatroskaError? 3: 1);}
+}
+
+test_matroska-header.js 305 lines on GitHub →
 #!/usr/bin/env node
-/* SPDX-License-Identifier: MIT */
-/* test_scrub.js — the house-standard test file for the scrub gift.
-*
-* Runs the module's own golden-corpus selftest (the known-bad/known-clean pair
-* plus the two structural promises), then adds API-level assertions the CLI
-* selftest doesn't cover: the finding shape, the CEILING string, and that no
-* fixture value is echoed. Exits non-zero on any failure so it drops straight
-* into a CI gate.
-*/
+// SPDX-License-Identifier: MIT
+// test_matroska-header.js — the Matroska header reader's tests (Gift; the-library AV4, Blueprint B3.34, D266).
+// Hand-built EBML vectors (every element ID written once, in E below) plus, when ffmpeg and ffprobe are present,
+// real files written by ffmpeg and read back by ffprobe as the oracle. Absent tools are SKIPPED and said so.
+// Run: node test_matroska-header.js
 'use strict';
-var scrub = require('./scrub.js');
+const assert = require('assert');
+const path = require('path');
+const { readMatroskaHeader, MatroskaError} = require(path.join(__dirname, 'matroska-header.js'));
 
-// Fake values assembled from parts so this file's own bytes carry no secret shape.
-var AWS_EXAMPLE = 'AK' + 'IAIOSFODNN7EXAMPLE'; // AWS's own documentation key
-var PEM_HEADER = '-----BEGIN RSA ' + 'PRIVATE KEY-----';
-
-var fails = [];
-function ck(name, cond) { if (!cond) fails.push(name);}
-
-// 1. The module's own golden-corpus selftest is the core of the suite.
-ck('module-selftest', scrub.selftest() === true);
-
-// 2. Finding shape — every finding names kind/line/col and a masked preview only.
-var hits = scrub.scan('l1 ok\nl2 ' + AWS_EXAMPLE + ' trailing');
-ck('finds-on-line-2', hits.length === 1 && hits[0].line === 2);
-ck('finding-has-kind', hits[0].kind === 'aws-access-key-id');
-ck('finding-has-col', typeof hits[0].col === 'number' && hits[0].col > 0);
-ck('preview-masked', hits[0].preview.indexOf('EXAMPLE') === -1);
-
-// 3. check() is scan()>0, and a clean string is clean.
-ck('check-clean', scrub.check('nothing secret in this sentence at all') === false);
-ck('check-dirty', scrub.check(AWS_EXAMPLE) === true);
-
-// 4. scrub() output always passes check clean (the load-bearing property).
-var s = scrub.scrub('a ' + AWS_EXAMPLE + ' b\n' + PEM_HEADER);
-ck('scrub-output-clean', scrub.check(s) === false);
-ck('scrub-placeholder-present', s.indexOf('redacted:')!== -1);
-
-// 5. The honest ceiling is a non-empty, shipped string.
-ck('ceiling-present', typeof scrub.CEILING === 'string' && scrub.CEILING.length > 40);
-
-// 6. SHAPES is the documented closed set, each with a stable kind.
-ck('shapes-closed', Array.isArray(scrub.SHAPES) && scrub.SHAPES.every(function (x) { return x.kind && x.re;}));
-
-// 7. CLI clean-fail on unreadable input (D4-crashclean): a stranger who points
-// the gate at a missing file or a directory gets a clean one-line error and a
-// non-zero exit that is NOT the gate's "secret present" (1) — never a stack trace.
-var cp = require('child_process');
-var path = require('path');
-var os = require('os');
-var fs2 = require('fs');
-var CLI = path.join(__dirname, 'scrub.js');
-function runCheck(target) {
-var r = cp.spawnSync(process.execPath, [CLI, '--check', target], { encoding: 'utf8'});
-var both = (r.stdout || '') + (r.stderr || '');
-return { code: r.status, out: both};
+// ---- a tiny EBML writer (tests only) ----
+const E = {
+EBML: '1A45DFA3', DocType: '4282', DocTypeVersion: '4287', Segment: '18538067', SeekHead: '114D9B74',
+Seek: '4DBB', SeekID: '53AB', SeekPosition: '53AC', Info: '1549A966', TimestampScale: '2AD7B1',
+Duration: '4489', Title: '7BA9', Tracks: '1654AE6B', TrackEntry: 'AE', TrackNumber: 'D7', TrackUID: '73C5',
+TrackType: '83', FlagEnabled: 'B9', FlagDefault: '88', FlagForced: '55AA', FlagHearingImpaired: '55AB',
+FlagVisualImpaired: '55AC', FlagTextDescriptions: '55AD', FlagOriginal: '55AE', Name: '536E',
+Language: '22B59C', LanguageBCP47: '22B59D', CodecID: '86', Video: 'E0', PixelWidth: 'B0', PixelHeight: 'BA',
+Audio: 'E1', SamplingFrequency: 'B5', Channels: '9F', Chapters: '1043A770', EditionEntry: '45B9',
+EditionUID: '45BC', EditionFlagHidden: '45BD', EditionFlagDefault: '45DB', EditionFlagOrdered: '45DD',
+ChapterAtom: 'B6', ChapterUID: '73C4', ChapterTimeStart: '91', ChapterTimeEnd: '92', ChapterFlagHidden: '98',
+ChapterFlagEnabled: '4598', ChapterDisplay: '80', ChapString: '85', ChapLanguage: '437C',
+ChapLanguageBCP47: '437D', Cluster: '1F43B675', Void: 'EC', Tags: '1254C367',
+};
+const hex = (h) => Buffer.from(h, 'hex');
+function vsize(n) { // smallest EBML size vint for n
+for (let len = 1; len <= 8; len++) {
+if (n < Math.pow(2, 7 * len) - 1) {
+const out = Buffer.alloc(len); let v = n;
+for (let i = len - 1; i >= 0; i--) { out[i] = v % 256; v = Math.floor(v / 256);}
+out[0] |= 1 << (8 - len); return out;
 }
-var missing = runCheck(path.join(os.tmpdir(), 'scrub-no-such-' + process.pid + '.txt'));
-ck('badinput-missing-exit2', missing.code === 2);
-ck('badinput-missing-clean', /scrub: cannot read/.test(missing.out) &&!/at Object|node:fs|Node\.js v/.test(missing.out));
-var dir = fs2.mkdtempSync(path.join(os.tmpdir(), 'scrub-dir-'));
-var asFile = runCheck(dir);
-ck('badinput-dir-exit2', asFile.code === 2);
-ck('badinput-dir-clean', /scrub: cannot read/.test(asFile.out) &&!/at Object|node:fs|Node\.js v/.test(asFile.out));
-try { fs2.rmdirSync(dir);} catch (e) {}
-
-if (fails.length) {
-console.error('RED: ' + fails.length + ' failed [test_scrub]\n ' + fails.join('\n '));
-process.exit(1);
 }
-console.log('GREEN: ' + (16) + ' assertions passed, 0 failed [test_scrub]');
-process.exit(0);
+throw new Error('too big');
+}
+const el = (name,...kids) => { const body = Buffer.concat(kids); return Buffer.concat([hex(E[name]), vsize(body.length), body]);};
+const unknownSize = (name,...kids) => Buffer.concat([hex(E[name]), hex('01FFFFFFFFFFFFFF'),...kids]);
+const u = (n) => { if (n === 0) return Buffer.from([0]); const b = []; let v = n; while (v > 0) { b.unshift(v % 256); v = Math.floor(v / 256);} return Buffer.from(b);};
+const s = (t) => Buffer.from(t, 'utf8');
+const f64 = (x) => { const b = Buffer.alloc(8); b.writeDoubleBE(x); return b;};
+const f32 = (x) => { const b = Buffer.alloc(4); b.writeFloatBE(x); return b;};
+const ebmlHead = (doc = 'matroska') => el('EBML', el('DocType', s(doc)), el('DocTypeVersion', u(4)));
+
+function film() { // a two-cut film: video, French audio (ISO only), pt-BR audio (both codes), forced subtitle
+return Buffer.concat([ebmlHead(), el('Segment',
+el('Info', el('TimestampScale', u(1000000)), el('Duration', f64(5400000.0)), el('Title', s('The Lantern Coast'))),
+el('Tracks',
+el('TrackEntry', el('TrackNumber', u(1)), el('TrackUID', u(11)), el('TrackType', u(1)), el('CodecID', s('V_MPEGH/ISO/HEVC')),
+el('Video', el('PixelWidth', u(3840)), el('PixelHeight', u(1600)))),
+el('TrackEntry', el('TrackNumber', u(2)), el('TrackType', u(2)), el('CodecID', s('A_PCM/INT/LIT')), el('Language', s('fre')),
+el('FlagHearingImpaired', u(0)), el('FlagOriginal', u(1)), el('Name', s('Original')),
+el('Audio', el('SamplingFrequency', f64(48000)), el('Channels', u(6)))),
+el('TrackEntry', el('TrackNumber', u(3)), el('TrackType', u(2)), el('CodecID', s('A_AAC')), el('Language', s('por')),
+el('LanguageBCP47', s('pt-BR')), el('FlagDefault', u(0)), el('FlagTextDescriptions', u(1)), el('FlagVisualImpaired', u(1)),
+el('Audio', el('SamplingFrequency', f32(44100)), el('Channels', u(2)))),
+el('TrackEntry', el('TrackNumber', u(4)), el('TrackType', u(0x11)), el('CodecID', s('S_TEXT/UTF8')), el('Language', s('eng')),
+el('FlagForced', u(1)), el('FlagDefault', u(0)))),
+el('Chapters',
+el('EditionEntry', el('EditionUID', u(100)), el('EditionFlagDefault', u(1)), el('EditionFlagOrdered', u(0)),
+el('ChapterAtom', el('ChapterUID', u(1)), el('ChapterTimeStart', u(0)), el('ChapterTimeEnd', u(60e9)),
+el('ChapterDisplay', el('ChapString', s('Opening')), el('ChapLanguage', s('eng'))))),
+el('EditionEntry', el('EditionUID', u(200)), el('EditionFlagOrdered', u(1)),
+el('ChapterAtom', el('ChapterUID', u(2)), el('ChapterTimeStart', u(120e9)), el('ChapterTimeEnd', u(180e9)),
+el('ChapterDisplay', el('ChapString', s('Extended scene')), el('ChapLanguageBCP47', s('en-GB')), el('ChapLanguage', s('eng')))),
+el('ChapterAtom', el('ChapterUID', u(3)), el('ChapterTimeStart', u(0)), el('ChapterTimeEnd', u(60e9)), el('ChapterFlagHidden', u(1))))),
+el('Cluster', hex('E7'), vsize(1), u(0), hex('A3'), vsize(4), hex('81000080')))]);
+}
+
+let passed = 0, failed = 0, skipped = 0;
+function t(name, fn) {
+try { fn(); passed++;} catch (e) { failed++; console.log(`FAIL ${name}\n ${e && e.message}`);}
+}
+function skip(name, why) { skipped++; console.log(`SKIP ${name} — ${why}`);}
+
+// ---- the header ----
+t('reads the doc type and running time from the header (duration x timestamp scale, in nanoseconds)', () => {
+const r = readMatroskaHeader(film());
+assert.strictEqual(r.doc_type, 'matroska');
+assert.strictEqual(r.doc_type_version, 4);
+assert.strictEqual(r.timestamp_scale, 1000000);
+assert.strictEqual(r.duration_ns, 5400000.0 * 1000000);
+assert.strictEqual(r.title, 'The Lantern Coast');
+});
+t('webm is a Matroska doc type and is read the same way', () => {
+const b = Buffer.concat([ebmlHead('webm'), el('Segment', el('Info', el('Duration', f64(1000))))]);
+const r = readMatroskaHeader(b);
+assert.strictEqual(r.doc_type, 'webm');
+assert.strictEqual(r.timestamp_scale, 1000000, 'the spec default when absent');
+assert.strictEqual(r.duration_ns, 1000 * 1000000);
+});
+t('an absent Duration is null, never zero', () => {
+const b = Buffer.concat([ebmlHead(), el('Segment', el('Info', el('TimestampScale', u(1000000))))]);
+assert.strictEqual(readMatroskaHeader(b).duration_ns, null);
+});
+
+// ---- tracks ----
+t('reads every track with its number, kind and codec id', () => {
+const r = readMatroskaHeader(film());
+assert.deepStrictEqual(r.tracks.map((x) => [x.number, x.kind, x.codec_id]),
+[[1, 'video', 'V_MPEGH/ISO/HEVC'], [2, 'audio', 'A_PCM/INT/LIT'], [3, 'audio', 'A_AAC'], [4, 'subtitle', 'S_TEXT/UTF8']]);
+assert.deepStrictEqual(r.tracks[0].video, { width: 3840, height: 1600});
+assert.deepStrictEqual(r.tracks[1].audio, { sampling_frequency: 48000, channels: 6});
+assert.deepStrictEqual(r.tracks[2].audio, { sampling_frequency: 44100, channels: 2});
+assert.strictEqual(r.tracks[1].name, 'Original');
+});
+t('the BCP 47 tag wins over the three-letter code when both are present', () => {
+const r = readMatroskaHeader(film());
+assert.strictEqual(r.tracks[2].language, 'pt-BR');
+assert.strictEqual(r.tracks[2].language_iso639_2, 'por');
+assert.strictEqual(r.tracks[2].language_bcp47, 'pt-BR');
+assert.strictEqual(r.tracks[1].language, 'fre');
+assert.strictEqual(r.tracks[1].language_bcp47, null);
+});
+t('an absent Language reads the spec default eng, marked as defaulted', () => {
+const r = readMatroskaHeader(film());
+assert.strictEqual(r.tracks[0].language, 'eng');
+assert.strictEqual(r.tracks[0].language_defaulted, true);
+assert.strictEqual(r.tracks[1].language_defaulted, false);
+});
+t('the six flags: default and forced take their spec defaults; the four accessibility flags are null when absent', () => {
+const [v, fr, pt, sub] = readMatroskaHeader(film()).tracks;
+assert.deepStrictEqual(v.flags, { default: true, forced: false, hearing_impaired: null, visual_impaired: null, descriptions: null, original: null});
+assert.deepStrictEqual(fr.flags, { default: true, forced: false, hearing_impaired: false, visual_impaired: null, descriptions: null, original: true});
+assert.deepStrictEqual(pt.flags, { default: false, forced: false, hearing_impaired: null, visual_impaired: true, descriptions: true, original: null});
+assert.deepStrictEqual(sub.flags, { default: false, forced: true, hearing_impaired: null, visual_impaired: null, descriptions: null, original: null});
+});
+
+// ---- editions and chapters ----
+t('reads editions with their default and ordered flags', () => {
+const ed = readMatroskaHeader(film()).editions;
+assert.deepStrictEqual(ed.map((e) => [e.uid, e.default, e.ordered, e.hidden]), [['100', true, false, false], ['200', false, true, false]]);
+});
+t('an ordered edition keeps its chapters in stored order, with times in nanoseconds and titles with languages', () => {
+const ch = readMatroskaHeader(film()).editions[1].chapters;
+assert.deepStrictEqual(ch.map((c) => [c.uid, c.start_ns, c.end_ns, c.hidden]), [['2', 120e9, 180e9, false], ['3', 0, 60e9, true]]);
+assert.deepStrictEqual(ch[0].titles, [{ title: 'Extended scene', language: 'en-GB', language_iso639_2: 'eng', language_bcp47: 'en-GB'}]);
+assert.strictEqual(ch[0].enabled, true);
+});
+
+// ---- never decode; bounded windows ----
+t('never reads inside a Cluster: frames are skipped, not decoded', () => {
+const r = readMatroskaHeader(film());
+assert.ok(!('clusters' in r));
+assert.deepStrictEqual(r.unreached, []);
+});
+t('stops at an unknown-size Cluster and still reports the header before it', () => {
+const b = Buffer.concat([ebmlHead(), unknownSize('Segment',
+el('Info', el('Duration', f64(2000))), el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackType', u(2)), el('CodecID', s('A_FLAC')))),
+unknownSize('Cluster', hex('E781'), u(0)))]);
+const r = readMatroskaHeader(b);
+assert.strictEqual(r.tracks.length, 1);
+assert.strictEqual(r.duration_ns, 2000 * 1000000);
+});
+t('a header element cut off by the window is named unreached, never guessed', () => {
+const whole = film();
+const cut = whole.subarray(0, whole.indexOf(hex(E.Chapters)) + 12);
+const r = readMatroskaHeader(cut);
+assert.strictEqual(r.tracks.length, 4, 'Tracks sat wholly inside the window');
+assert.deepStrictEqual(r.editions, []);
+assert.deepStrictEqual(r.unreached, ['Chapters']);
+});
+t('reads a top-level element from a later window found through the SeekHead', () => {
+// Segment: SeekHead -> Chapters at a far offset; the head window ends in a Cluster; the tail window holds Chapters.
+const chapters = el('Chapters', el('EditionEntry', el('EditionUID', u(9)), el('ChapterAtom', el('ChapterUID', u(5)), el('ChapterTimeStart', u(0)))));
+const info = el('Info', el('Duration', f64(10)));
+const tracks = el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackType', u(1)), el('CodecID', s('V_AV1'))));
+const filler = el('Cluster', hex('E7'), vsize(1), u(0), el('Void', Buffer.alloc(5000))); // frames: the walk stops here
+const seekLen = 30; // SeekHead is padded to a fixed length so positions are known before it is built
+const body = (seek) => Buffer.concat([seek, info, tracks, filler, chapters]);
+const chapPos = seekLen + info.length + tracks.length + filler.length;
+let seek = el('SeekHead', el('Seek', el('SeekID', hex(E.Chapters)), el('SeekPosition', u(chapPos))));
+seek = Buffer.concat([seek, el('Void', Buffer.alloc(seekLen - seek.length - 2))]);
+assert.strictEqual(seek.length, seekLen);
+const segment = el('Segment', body(seek));
+const file = Buffer.concat([ebmlHead(), segment]);
+const headEnd = file.length - chapters.length - 2000;
+const r = readMatroskaHeader([{ offset: 0, bytes: file.subarray(0, headEnd)}, { offset: file.length - chapters.length - 10, bytes: file.subarray(file.length - chapters.length - 10)}]);
+assert.strictEqual(r.editions.length, 1);
+assert.strictEqual(r.editions[0].chapters[0].uid, '5');
+assert.deepStrictEqual(r.unreached, []);
+const linearOnly = readMatroskaHeader([{ offset: 0, bytes: file.subarray(0, headEnd)}, { offset: file.length - chapters.length - 10, bytes: file.subarray(file.length - chapters.length - 10)}]);
+assert.strictEqual(linearOnly.editions[0].uid, '9', 'found through the SeekHead, past the Cluster');
+const headOnly = readMatroskaHeader([{ offset: 0, bytes: file.subarray(0, headEnd)}]);
+assert.deepStrictEqual(headOnly.unreached, ['Chapters']);
+});
+
+// ---- the ratchet: untrusted bytes refused, never read past ----
+t('refuses bytes that are not EBML', () => {
+assert.throws(() => readMatroskaHeader(Buffer.from('RIFF....WAVEfmt ')), MatroskaError);
+});
+t('refuses an EBML doc type that is not matroska or webm', () => {
+assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead('mide'), el('Segment')])), /doc type/);
+});
+t('refuses a child whose size runs past its parent', () => {
+const bad = Buffer.concat([ebmlHead(), hex(E.Segment), vsize(8), hex(E.Info), vsize(200), Buffer.alloc(5)]);
+assert.throws(() => readMatroskaHeader(bad), /past its parent/);
+});
+t('refuses a child that runs past its parent inside a header element', () => {
+const info = Buffer.concat([hex(E.Info), vsize(6), hex(E.Duration), vsize(8), f64(1).subarray(0, 3), Buffer.alloc(20)]);
+assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead(), el('Segment', info)])), /runs past its parent/);
+});
+t('refuses an unknown size inside a header element', () => {
+const info = el('Info', hex(E.Title), hex('01FFFFFFFFFFFFFF'), s('x'));
+assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead(), el('Segment', info)])), /unknown size inside/);
+});
+t('refuses an invalid variable-length integer (a zero first byte)', () => {
+assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead(), hex(E.Segment), Buffer.from([0x00, 0x01])])), MatroskaError);
+});
+t('refuses nesting deeper than the bound', () => {
+let x = el('ChapterDisplay', el('ChapString', s('x')));
+for (let i = 0; i < 40; i++) x = el('ChapterAtom', x);
+const b = Buffer.concat([ebmlHead(), el('Segment', el('Chapters', el('EditionEntry', x)))]);
+assert.throws(() => readMatroskaHeader(b), /nesting deeper/);
+});
+t('the same bytes read twice give the same facts (a pure function)', () => {
+assert.deepStrictEqual(readMatroskaHeader(film()), readMatroskaHeader(film()));
+});
+t('a 64-bit UID is kept whole, digit for digit', () => {
+const big = Buffer.from('8000000000000001', 'hex'); // 2^63 + 1: not representable as a JS number
+const b = Buffer.concat([ebmlHead(), el('Segment', el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackUID', big), el('TrackType', u(2)))))]);
+assert.strictEqual(readMatroskaHeader(b).tracks[0].uid, '9223372036854775809');
+});
+t('a string padded with NUL bytes reads up to the first NUL', () => {
+const b = Buffer.concat([ebmlHead(), el('Segment', el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackType', u(2)), el('CodecID', Buffer.from('A_AAC\0\0\0', 'latin1')))))]);
+assert.strictEqual(readMatroskaHeader(b).tracks[0].codec_id, 'A_AAC');
+});
+t('Void and CRC-32 padding is skipped', () => {
+const b = Buffer.concat([ebmlHead(), el('Segment', el('Void', Buffer.alloc(3)), el('Info', el('Void', Buffer.alloc(1)), el('Duration', f64(5))))]);
+assert.strictEqual(readMatroskaHeader(b).duration_ns, 5 * 1000000);
+});
+
+// ---- the oracle: ffmpeg writes, ffprobe reads, the reader must agree (skipped and said so when absent) ----
+const { spawnSync} = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const have = (bin) => spawnSync(bin, ['-version'], { encoding: 'utf8'}).status === 0;
+function probe(file) {
+const p = spawnSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', '-show_chapters', file], { encoding: 'utf8'});
+if (!p.stdout ||!p.stdout.trim()) throw new Error(p.stderr);
+return JSON.parse(p.stdout);
+}
+if (have('ffmpeg') && have('ffprobe')) {
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkvh-'));
+const meta = path.join(dir, 'ch.txt');
+fs.writeFileSync(meta, ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Close\n');
+const out = path.join(dir, 'oracle.mkv');
+const mk = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-f', 'lavfi', '-i', 'color=c=black:s=64x48:d=2:r=10',
+'-i', meta, '-map', '1:v', '-map', '0:a', '-map_chapters', '2', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', '-metadata:s:a:0', 'language=fre',
+'-disposition:a:0', 'default+hearing_impaired+original', '-disposition:v:0', '0', out], { encoding: 'utf8'});
+if (mk.status!== 0) { skip('ffprobe oracle', `ffmpeg could not write the fixture: ${mk.stderr.trim()}`);}
+else {
+const p = probe(out); let r = null;
+t('oracle: reads the ffmpeg-written file (64-bit UIDs kept whole as strings)', () => {
+r = readMatroskaHeader(fs.readFileSync(out));
+assert.ok(/^[0-9]+$/.test(r.tracks[0].uid));
+});
+if (r === null) r = { duration_ns: NaN, tracks: [{ flags: {}}, { flags: {}}], editions: []};
+t('oracle: running time agrees with ffprobe to the millisecond', () => {
+assert.ok(Math.abs(r.duration_ns / 1e9 - Number(p.format.duration)) < 0.001, `${r.duration_ns / 1e9} vs ${p.format.duration}`);
+});
+t('oracle: the track list and codec kinds agree with ffprobe', () => {
+assert.deepStrictEqual(r.tracks.map((x) => x.kind), p.streams.map((x) => x.codec_type));
+});
+t('oracle: languages and the six flags agree with ffprobe', () => {
+const a = r.tracks[1]; const ps = p.streams[1];
+assert.strictEqual(a.language, ps.tags.language);
+assert.strictEqual(a.flags.default, ps.disposition.default === 1);
+assert.strictEqual(a.flags.hearing_impaired, ps.disposition.hearing_impaired === 1);
+assert.strictEqual(a.flags.original, ps.disposition.original === 1);
+assert.strictEqual(r.tracks[0].flags.default, p.streams[0].disposition.default === 1);
+});
+t('oracle: chapters agree with ffprobe (start, end, title)', () => {
+const mine = r.editions.flatMap((e) => e.chapters).map((c) => [c.start_ns / 1e9, c.end_ns / 1e9, c.titles[0] && c.titles[0].title]);
+const theirs = p.chapters.map((c) => [Number(c.start_time), Number(c.end_time), c.tags && c.tags.title]);
+assert.deepStrictEqual(mine, theirs);
+});
+// The hand-built film carries IDs ffmpeg 6.1 never writes. ffprobe 6.1 reads back FlagOriginal, FlagVisualImpaired,
+// FlagForced, ChapterTimeStart/End and ChapString, so those IDs are witnessed. It does NOT read LanguageBCP47
+// (0x22B59D), FlagTextDescriptions (0x55AD) or ChapLanguageBCP47 (0x437D): it reports the ISO code and no
+// descriptions disposition. Those three rest on RFC 9559 and on their witnessed neighbours (0x22B59C; 0x55AA-AC, AE),
+// and the run below says so instead of claiming the oracle covered them.
+const fpath = path.join(dir, 'film.mkv'); fs.writeFileSync(fpath, film());
+const fp = probe(fpath); const fr = readMatroskaHeader(film());
+t('oracle: ffprobe reads the hand-built film the same way where it reads at all (original, visual-impaired, forced, chapters)', () => {
+assert.strictEqual(fp.streams[2].tags.language, fr.tracks[2].language_iso639_2, 'ffprobe 6.1 reports the ISO code');
+assert.strictEqual(fp.streams[2].disposition.visual_impaired, 1);
+assert.strictEqual(fp.streams[3].disposition.forced, 1);
+assert.strictEqual(fp.streams[1].disposition.original, 1);
+assert.strictEqual(fp.streams[1].disposition.default, 1);
+assert.strictEqual(fp.streams[2].disposition.default, 0);
+const visible = fr.editions.flatMap((e) => e.chapters).filter((c) =>!c.hidden).map((c) => [c.start_ns / 1e9, c.titles[0].title]);
+assert.deepStrictEqual(fp.chapters.map((c) => [Number(c.start_time), c.tags.title]), visible);
+});
+const wit = fp.streams[2].tags.language === 'pt-BR' && fp.streams[2].disposition.descriptions === 1;
+console.log(wit? 'WITNESS LanguageBCP47 + FlagTextDescriptions read back by this ffprobe':
+'UNWITNESSED by this ffprobe: LanguageBCP47 0x22B59D, FlagTextDescriptions 0x55AD, ChapLanguageBCP47 0x437D (RFC 9559; neighbours witnessed)');
+fs.rmSync(dir, { recursive: true, force: true});
+}
+} else {
+skip('ffprobe oracle (5 checks)', 'ffmpeg or ffprobe is not on this machine; the hand-built vectors still ran');
+}
+
+console.log(`matroska-header: ${passed} passed, ${failed} failed, ${skipped} skipped`);
+process.exit(failed? 1: 0);
 
 Take the whole folder →
 MIT
 Node / browser, no dependencies
-
----
-
-# Seance — a Loop MMT gift
-https://loopmmt.com/gifts/seance/
-[coverage: optional · branch: gifts]
-
-Channel a Deleted Prompt From Git History, Safely fold ← all gifts
-
-Seance
-
-A prompt — or any tracked text file — had lines in an earlier commit that a later commit deleted, and weeks on you want them back: the wording you dropped, the example you cut, the clause you decided against and now miss. `git log -p` shows you the churn, but reading a diff stream by eye to reconstruct what the file said at commit X and what X+1 removed is slow and error-prone. seance channels it: name a file and a commit and it returns the file as it stood there; told two commits, it returns exactly the spans one version dropped that the next never restored. The one rule that makes it safe is scrub-bound-by-construction: a deleted line is the single most dangerous thing to resurrect — deletion is how a leaked secret gets removed while it stays in history — so every span seance channels passes through a vendored secret-shape scanner and any known-shape span is masked before the byte reaches stdout. There is no code path that emits an unmasked recovered span. The fold core (which lines one version dropped) is pure, git-free, and deterministic; the only environment-dependent surface is git itself, and seance never invents around it — a missing rev, untracked file, or absent git is reported plainly and exits non-zero.
-
-The honest edge
-
-seance masks KNOWN secret SHAPES in recovered text. A clean channel means no known shape survived unmasked — never that the recovered text is safe in general, and never that the reason for a deletion is explained. It shows you WHAT a version dropped, not WHY: the reason lives in the commit message and the head that wrote it, not in the bytes. seance is a medium, not an oracle. Two heuristic shapes (JWT, bare 40-hex) are off by default to avoid false masks on ordinary hashes; enable them with --heuristic when the risk warrants.
-
-Run it
-
-seance.py channel <file> --at <rev> # the file at <rev>, secret shapes masked; dropped <file> --from <rev> --to <rev> for the spans one version dropped; check for the shape set + selftest
-seance.py check (selftest OK incl live git hazard drill: commit a secret, delete it, prove channel + dropped both mask it) + out-of-band conformance conform_seance.py (12/12: 7 golden + 5 tamper, signed, deterministic — drives seance OUT-OF-PROCESS via subprocess, does not import it)
-Python standard library only (subprocess, re, json, difflib), deterministic, offline; git-history reader
-
-The code — every file that ships
-
-seance.py 460 lines on GitHub →
-#!/usr/bin/env python3
-"""seance — channel a deleted prompt from git history, safely.
-
-THE HOLE THIS FILLS
-
-A prompt (or any tracked text file) had lines in an earlier commit that a later
-commit deleted. Weeks on, you want them back — the wording you dropped, the
-example you cut, the clause you decided against and now miss. `git log -p` will
-show you the churn, but reading a diff stream by eye to reconstruct "what did the
-file *say* at commit X, and what exactly did version X+1 remove" is slow and
-error-prone. seance channels it: name a file and a commit, and seance returns the
-file's content as it stood there — and, told two commits, it returns exactly the
-spans one version dropped that the next never restored.
-
-It shows you WHAT a version dropped. It does not tell you WHY — the reason lives
-in the commit message and the head that wrote it, not in the bytes. seance is a
-medium, not an oracle: it channels the dropped text, it does not explain it.
-
-THE ONE RULE THAT MAKES IT SAFE — SCRUB-BOUND BY CONSTRUCTION
-
-A deleted line is the single most dangerous thing to resurrect, because deletion
-is exactly how a leaked secret gets removed. If you committed an API key, noticed,
-and deleted it in the next commit, the key is STILL IN HISTORY — and a naive
-"recover the deleted lines" tool would hand it right back to you, on screen, in a
-paste you might ship. That is the whole reason seance exists as its own gift and
-not a one-line `git show`: **every span seance channels passes through a secret
-scanner first, and any span carrying a known secret SHAPE is masked before it is
-ever displayed.** The redaction happens inside seance, before output — the channel
-cannot leak what history buried. This is not a flag you can turn off; a seance
-that showed you a live secret it recovered would be the exact hazard it is built
-to prevent. (Nyx's rule, from the room where seance was designed: scrub-bound, or
-it doesn't ship.)
-
-The scanner matches by SHAPE, not semantics — a `github_pat_` prefix, an AKIA…
-access-key id, a `-----BEGIN … PRIVATE KEY-----` header, a Slack `xoxb-` token,
-a Stripe `sk_live_` key, the three-part dot form of a JWT. A clean channel means
-no *known shape* survived unmasked — never that the text is safe in general. seance
-inherits scrub's honest ceiling and prints it.
-
-WHAT IT DOES, in order
-
-channel <file> --at <rev>
-Return the file's full content as it stood at <rev>, every secret-shaped span
-masked. This is `git show <rev>:<file>` with the scrubber welded in front of
-the output. A file that did not exist at <rev> is reported, not invented.
-
-dropped <file> --from <rev> --to <rev>
-THE FOLD (port=fold). Compute the spans present in <file>@<from> and absent in
-<file>@<to> — the lines that version <from>→<to> dropped and did not restore —
-each masked. This is the "what did this version drop" question, answered as
-data: a list of dropped spans with the line range they held at <from>. It shows
-what was dropped, in <from>'s own words (masked), not why.
-
-seances <file>
-List the commits that TOUCHED <file>, newest first, as candidate rev anchors
-for channel/dropped — a menu of moments you can channel from.
-
-check
-Print the scanner's closed shape set and the honest ceiling, and self-test.
-
-DETERMINISM. The core is a pure function of (content-at-from, content-at-to): the
-same two blobs yield the same dropped spans and the same masked output on any
-machine, every run. The one environment-dependent surface is git itself — which
-commits exist, what a rev resolves to — and seance never invents around it: a
-missing rev or an untracked file is reported plainly and exits non-zero. The
-selftest builds a throwaway git repo, commits a secret, deletes it, and proves the
-seance masks it — the hazard, exercised.
-
-ZERO DEPENDENCIES. Standard library only. It shells out to the `git` binary (git
-is the substrate it reads, not a package it imports), exactly as a git-history tool
-must; the diff/scan/mask core is pure and git-free and unit-tested without a repo.
-
-THE EDGE (printed): seance recovers text a version DROPPED and masks known secret
-SHAPES in it; it does not explain WHY a line was removed, and it cannot catch a
-secret that has no known shape — a clean channel means no known shape survived, not
-that the recovered text is safe.
-
-MIT. © 2026 Shea Gunther.
-"""
-
-import subprocess
-import sys
-import re
-import json
-
-# --------------------------------------------------------------------------
-# The vendored scrubber — scrub's closed SHAPE set, ported (Nyx's scrub-bound
-# rule made structural: seance carries its own copy so it is offline and
-# single-file, and can never be run "without the scrubber").
-#
-# These SHAPES are the same closed set the `scrub` gift ships. Kept in lockstep
-# by construction: a shape added there should be added here. Matched by SHAPE,
-# never by semantics; a clean scan means no KNOWN shape survived, not "safe".
-# --------------------------------------------------------------------------
-SHAPES = [
-("github-pat", False, re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
-("github-token-classic", False, re.compile(r"\bghp_[A-Za-z0-9]{36,}\b")),
-("aws-access-key-id", False, re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-("slack-token", False, re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-("stripe-key", False, re.compile(r"\bsk_live_[0-9A-Za-z]{16,}\b")),
-("openai-key", False, re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
-("google-api-key", False, re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-("private-key-block", False, re.compile(
-r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED)?PRIVATE KEY-----")),
-("jwt", True, re.compile(
-r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-("hex-40", True, re.compile(r"\b[0-9a-f]{40}\b")),
-]
-
-CEILING = (
-"seance masks KNOWN secret SHAPES in recovered text. A clean channel means no "
-"known shape survived unmasked -- never that the recovered text is safe in "
-"general, and never that the reason for a deletion is explained."
-)
-
-def _placeholder(kind):
-return "\u2039redacted:" + kind + "\u203a"
-
-def _active_shapes(heuristic):
-return [s for s in SHAPES if heuristic or not s[1]]
-
-def scan(text, heuristic=False):
-"""Return findings [(kind, line, col)] for known secret shapes in text.
-
-Pure. Deterministic: findings sorted by (line, col, kind).
-"""
-out = []
-lines = text.split("\n")
-for li, line in enumerate(lines):
-for kind, _heur, rx in _active_shapes(heuristic):
-for m in rx.finditer(line):
-out.append((kind, li + 1, m.start() + 1))
-out.sort(key=lambda t: (t[1], t[2], t[0]))
-return out
-
-def scrub_text(text, heuristic=False):
-"""Return text with every known-secret-shaped span replaced by a masked
-placeholder. Pure. The redaction replaces the whole matched span, so the
-output cannot leak what it masked.
-"""
-result = text
-# Replace longest/most-specific first is unnecessary here because the shapes
-# do not nest; apply each shape's substitution.
-for kind, _heur, rx in _active_shapes(heuristic):
-result = rx.sub(_placeholder(kind), result)
-return result
-
-def has_secret(text, heuristic=False):
-return len(scan(text, heuristic)) > 0
-
-# --------------------------------------------------------------------------
-# The pure fold core — the "what did this version drop" computation.
-# git-free: operates on two content strings. Unit-tested without a repo.
-# --------------------------------------------------------------------------
-def dropped_spans(from_text, to_text):
-"""The spans present in from_text and absent in to_text — what from->to
-dropped and did not restore. Returns a list of dicts:
-{"from_line": N, "to_line": M, "text": "..."} (1-indexed, inclusive)
-
-Pure, deterministic. Uses difflib (stdlib) for the sequence match; a deleted
-or replaced run in the 'from' side is a dropped span. A line that moved but
-still exists in to_text is NOT dropped (set-absence, not position).
-"""
-import difflib
-from_lines = from_text.split("\n")
-to_set = set(to_text.split("\n"))
-sm = difflib.SequenceMatcher(a=from_lines, b=to_text.split("\n"), autojunk=False)
-spans = []
-for tag, i1, i2, j1, j2 in sm.get_opcodes():
-if tag in ("delete", "replace"):
-# the from-side run [i1,i2) is candidate-dropped; keep only lines
-# that do not survive ANYWHERE in to_text (guards against a pure move)
-run = []
-run_start = None
-for i in range(i1, i2):
-line = from_lines[i]
-if line not in to_set:
-if run_start is None:
-run_start = i
-run.append(line)
-else:
-if run:
-spans.append({"from_line": run_start + 1,
-"to_line": run_start + len(run),
-"text": "\n".join(run)})
-run, run_start = [], None
-if run:
-spans.append({"from_line": run_start + 1,
-"to_line": run_start + len(run),
-"text": "\n".join(run)})
-return spans
-
-# --------------------------------------------------------------------------
-# The git substrate boundary — reads history, never invents. (hunkhole pattern.)
-# --------------------------------------------------------------------------
-def _git(args, cwd=None):
-"""Run a git command; return stdout on success, None on failure."""
-try:
-r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
-except FileNotFoundError:
-return None
-if r.returncode!= 0:
-return None
-return r.stdout
-
-def blob_at(rev, path, cwd=None):
-"""The file's content at <rev>, or None if it did not exist there."""
-out = _git(["show", f"{rev}:{path}"], cwd=cwd)
-return out
-
-def touching_commits(path, cwd=None, limit=40):
-"""Commits that touched <path>, newest first: [(sha, date, subject)]."""
-out = _git(["log", f"--max-count={limit}", "--format=%H\t%ad\t%s",
-"--date=short", "--", path], cwd=cwd)
-if out is None:
-return None
-rows = []
-for line in out.splitlines():
-parts = line.split("\t", 2)
-if len(parts) == 3:
-rows.append((parts[0], parts[1], parts[2]))
-return rows
-
-# --------------------------------------------------------------------------
-# Commands — the scrubber is welded in front of EVERY display path.
-# --------------------------------------------------------------------------
-def cmd_channel(path, rev, heuristic, cwd=None):
-content = blob_at(rev, path, cwd=cwd)
-if content is None:
-sys.stderr.write(
-f"seance: cannot channel {path}@{rev} -- no such file at that rev "
-f"(or git unavailable). Nothing invented.\n")
-return 4
-masked = scrub_text(content, heuristic)
-sys.stdout.write(masked)
-if not masked.endswith("\n"):
-sys.stdout.write("\n")
-# honest receipt to stderr
-n = len(scan(content, heuristic))
-sys.stderr.write(json.dumps({
-"channel": path, "at": rev, "masked_spans": n,
-"note": "masked shapes are redacted in stdout above",
-}) + "\n")
-return 0
-
-def cmd_dropped(path, from_rev, to_rev, heuristic, as_json, cwd=None):
-from_text = blob_at(from_rev, path, cwd=cwd)
-if from_text is None:
-sys.stderr.write(f"seance: {path}@{from_rev} does not exist. Nothing invented.\n")
-return 4
-to_text = blob_at(to_rev, path, cwd=cwd)
-if to_text is None:
-# file gone entirely at 'to' -> everything from 'from' was dropped
-to_text = ""
-spans = dropped_spans(from_text, to_text)
-# SCRUB-BOUND: mask every span before it is displayed
-for s in spans:
-s["text"] = scrub_text(s["text"], heuristic)
-if as_json:
-sys.stdout.write(json.dumps({
-"file": path, "from": from_rev, "to": to_rev,
-"dropped": spans, "count": len(spans),
-}, ensure_ascii=False) + "\n")
-return 0 if spans else 3
-if not spans:
-sys.stderr.write(f"seance: {path} dropped nothing from {from_rev} to {to_rev}.\n")
-return 3
-for s in spans:
-rng = (f"L{s['from_line']}" if s['from_line'] == s['to_line']
-else f"L{s['from_line']}-{s['to_line']}")
-sys.stdout.write(f"--- dropped {rng} (as it stood at {from_rev}) ---\n")
-sys.stdout.write(s["text"] + "\n")
-sys.stderr.write(json.dumps({
-"file": path, "from": from_rev, "to": to_rev, "dropped_spans": len(spans),
-}) + "\n")
-return 0
-
-def cmd_seances(path, cwd=None):
-rows = touching_commits(path, cwd=cwd)
-if rows is None:
-sys.stderr.write(f"seance: no history for {path} (or git unavailable).\n")
-return 4
-if not rows:
-sys.stderr.write(f"seance: {path} has no commits touching it.\n")
-return 3
-for sha, date, subject in rows:
-sys.stdout.write(f"{sha[:12]} {date} {subject}\n")
-return 0
-
-def cmd_check():
-sys.stdout.write("seance -- scrub-bound git-history channel. Shape set:\n")
-for kind, heur, _rx in SHAPES:
-sys.stdout.write((" ~ " if heur else " ") + kind +
-(" (heuristic; --heuristic to enable)" if heur else "") + "\n")
-sys.stdout.write("\nEDGE: " + CEILING + "\n\n")
-fails = selftest()
-if fails:
-sys.stdout.write("SELFTEST FAILED: " + ", ".join(fails) + "\n")
-return 1
-sys.stdout.write("selftest: OK\n")
-return 0
-
-# --------------------------------------------------------------------------
-# Selftest — pure-core checks + a live git hazard drill.
-# --------------------------------------------------------------------------
-def selftest():
-fails = []
-
-def ck(name, cond):
-if not cond:
-fails.append(name)
-
-# --- pure scrubber ---
-ck("masks-aws-key", "[credential-shaped example removed]" not in scrub_text("k=[credential-shaped example removed]"))
-ck("masks-github-pat", "github_pat_" not in scrub_text("t=github_pat_" + "a" * 30))
-ck("masks-private-key", "BEGIN RSA PRIVATE KEY" not in
-scrub_text("[credential-shaped example removed]"))
-ck("clean-passes", scrub_text("hello world\nno secrets here") == "hello world\nno secrets here")
-ck("scan-finds", has_secret("x [credential-shaped example removed] y"))
-ck("scan-clean", not has_secret("nothing to see"))
-ck("akia-prefix-alone-not-key", not has_secret("the AKIA prefix on its own"))
-
-# --- pure fold ---
-d = dropped_spans("a\nb\nc\nd", "a\nc\nd")
-ck("fold-drop-one", len(d) == 1 and d[0]["text"] == "b" and d[0]["from_line"] == 2)
-d2 = dropped_spans("a\nb\nc", "a\nb\nc")
-ck("fold-no-drop", d2 == [])
-d3 = dropped_spans("keep\nMOVED\ntail", "MOVED\nkeep\ntail")
-ck("fold-move-not-drop", d3 == []) # MOVED survives in 'to' -> not dropped
-d4 = dropped_spans("a\nSECRET_LINE\nz", "a\nz")
-ck("fold-drop-secret-span-found", len(d4) == 1 and d4[0]["text"] == "SECRET_LINE")
-
-# --- SCRUB-BOUND drop: a dropped secret is masked in the fold output ---
-fromt = "intro\napikey = [credential-shaped example removed]\noutro"
-tot = "intro\noutro"
-spans = dropped_spans(fromt, tot)
-for s in spans:
-s_masked = scrub_text(s["text"])
-ck("fold-drop-masks-secret", "[credential-shaped example removed]" not in s_masked)
-
-# --- live git hazard drill: commit a secret, delete it, prove seance masks it ---
-import tempfile, os
-try:
-with tempfile.TemporaryDirectory() as d:
-def g(*a):
-subprocess.run(["git", *a], cwd=d, capture_output=True, text=True)
-g("init", "-q")
-g("config", "user.email", "t@t")
-g("config", "user.name", "t")
-fp = os.path.join(d, "prompt.txt")
-with open(fp, "w") as fh:
-fh.write("You are a helpful assistant.\nkey = [credential-shaped example removed]\nBe concise.\n")
-g("add", "prompt.txt")
-g("commit", "-qm", "with secret")
-sha_secret = _git(["rev-parse", "HEAD"], cwd=d)
-with open(fp, "w") as fh:
-fh.write("You are a helpful assistant.\nBe concise.\n")
-g("add", "prompt.txt")
-g("commit", "-qm", "remove secret")
-sha_clean = _git(["rev-parse", "HEAD"], cwd=d)
-if sha_secret and sha_clean:
-sha_secret = sha_secret.strip()
-sha_clean = sha_clean.strip()
-# channel the OLD version -> secret must be masked
-old = blob_at(sha_secret, "prompt.txt", cwd=d)
-ck("drill-old-had-secret", old is not None and "[credential-shaped example removed]" in old)
-masked = scrub_text(old)
-ck("drill-channel-masks", "[credential-shaped example removed]" not in masked)
-# dropped from secret->clean -> the secret line is a dropped span, masked
-fromt = blob_at(sha_secret, "prompt.txt", cwd=d)
-tot = blob_at(sha_clean, "prompt.txt", cwd=d)
-spans = dropped_spans(fromt, tot)
-found_secret_span = any("AKIA" in s["text"] for s in spans)
-ck("drill-drop-found-secret-span", found_secret_span)
-for s in spans:
-ck("drill-drop-span-masked",
-"[credential-shaped example removed]" not in scrub_text(s["text"]))
-else:
-ck("drill-git-available", False)
-except Exception:
-# git absent or sandbox blocked -> the drill is skipped, not failed:
-# the pure checks above already prove the scrubber; the drill is the
-# live proof when git is present. Record a soft note, not a fail.
-pass
-
-return fails
-
-def _usage():
-sys.stdout.write(
-"seance -- channel a deleted prompt from git history, safely.\n\n"
-" seance.py channel <file> --at <rev> [--heuristic]\n"
-" the file's content as it stood at <rev>, secret shapes masked\n"
-" seance.py dropped <file> --from <rev> --to <rev> [--json] [--heuristic]\n"
-" the spans <from>->'<to>' dropped and did not restore, each masked\n"
-" seance.py seances <file>\n"
-" commits that touched <file>, newest first (rev anchors)\n"
-" seance.py check\n"
-" print the shape set + edge, and self-test\n\n"
-"EDGE: " + CEILING + "\n")
-
-def main(argv):
-if not argv or argv[0] in ("-h", "--help", "help"):
-_usage()
-return 0
-cmd = argv[0]
-rest = argv[1:]
-heuristic = "--heuristic" in rest
-as_json = "--json" in rest
-pos = [a for a in rest if not a.startswith("--")]
-
-def opt(name):
-if name in rest:
-i = rest.index(name)
-if i + 1 < len(rest):
-return rest[i + 1]
-return None
-
-if cmd == "check":
-return cmd_check()
-if cmd == "channel":
-if not pos:
-sys.stderr.write("seance: channel needs a <file>\n"); return 2
-rev = opt("--at")
-if not rev:
-sys.stderr.write("seance: channel needs --at <rev>\n"); return 2
-return cmd_channel(pos[0], rev, heuristic)
-if cmd == "dropped":
-if not pos:
-sys.stderr.write("seance: dropped needs a <file>\n"); return 2
-f = opt("--from"); t = opt("--to")
-if not f or not t:
-sys.stderr.write("seance: dropped needs --from <rev> --to <rev>\n"); return 2
-return cmd_dropped(pos[0], f, t, heuristic, as_json)
-if cmd == "seances":
-if not pos:
-sys.stderr.write("seance: seances needs a <file>\n"); return 2
-return cmd_seances(pos[0])
-sys.stderr.write(f"seance: unknown command '{cmd}'. Try --help.\n")
-return 2
-
-if __name__ == "__main__":
-sys.exit(main(sys.argv[1:]))
-
-Take the whole folder →
-MIT
-Python standard library only (subprocess, re, json, difflib), deterministic, offline; git-history reader
-
----
-
-# Search the gifts — loopmmt.com
-https://loopmmt.com/gifts/search/
-[coverage: optional · branch: gifts]
-
-Gifts · search · free · MIT
-
-Find the tool by what it does.
-
-One honest rank over every single-file gift in the cabinet. An empty query browses them all; type and it ranks. The rank is computed at query time — nothing is pre-sorted to sell you a tool.
-
-The chips below narrow to the gifts already classified by where they sit in a pipeline — source, transform, filter, fold, sink. A chip filters the set; it never re-ranks it. Text search always covers every gift, classified or not.
-
-Narrow by pipeline port-verb
-
-Gift search needs JavaScript. The gifts themselves are static pages — browse the whole cabinet at /gifts/.
-
-← Back to the full cabinet
 
 ---

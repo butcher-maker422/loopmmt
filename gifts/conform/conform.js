@@ -297,5 +297,5 @@ function selftest() {
 }
 
 if (typeof require !== 'undefined' && require.main === module) {
-  process.exit(main(process.argv));
+  process.exitCode = main(process.argv);   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
 }

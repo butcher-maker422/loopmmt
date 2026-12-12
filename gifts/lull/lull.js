@@ -158,7 +158,9 @@ if (typeof window !== "undefined") {
 }
 
 /* The CLI: fold a JSONL stream from stdin; print each emit, the final render and, with --at, the mode at T. */
-if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
+/* It sets process.exitCode and returns; it never ends the process early, because that ends node before a piped stdout
+   drains (a long fold arrived cut at 64 KiB; owed gift-cli-exit-cuts-piped-output). */
+function cli() {
   var argv = process.argv.slice(2);
   var HELP = "usage: node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--at T] < events.jsonl\n" +
     "  folds a typed event stream (input-event-router's output: one {seq,t,type,payload} per line)\n" +
@@ -170,18 +172,18 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
     "  exit 0 folded · 3 refused · 2 usage\n\n" + EDGE + "\n";
   var gestures = [], quiet = null, atT = null, bad = null, none = false;
   for (var a = 0; a < argv.length; a++) {
-    if (argv[a] === "--help" || argv[a] === "-h") { process.stdout.write(HELP); process.exit(0); }
+    if (argv[a] === "--help" || argv[a] === "-h") { process.stdout.write(HELP); process.exitCode = 0; return; }
     else if (argv[a] === "--quiet") { quiet = Number(argv[++a]); }
     else if (argv[a] === "--gesture") { gestures.push(String(argv[++a])); }
     else if (argv[a] === "--no-gestures") { none = true; }
     else if (argv[a] === "--at") { atT = Number(argv[++a]); }
     else { bad = argv[a]; }
   }
-  if (bad !== null) { process.stderr.write("lull: unknown argument " + bad + "\n" + HELP); process.exit(2); }
-  if (none && gestures.length) { process.stderr.write("lull: --no-gestures and --gesture together\n" + HELP); process.exit(2); }
+  if (bad !== null) { process.stderr.write("lull: unknown argument " + bad + "\n" + HELP); process.exitCode = 2; return; }
+  if (none && gestures.length) { process.stderr.write("lull: --no-gestures and --gesture together\n" + HELP); process.exitCode = 2; return; }
   var cfg = { gestures: none ? [] : (gestures.length ? gestures : DEFAULT_CONFIG.gestures), quietTicks: quiet };
   var cc = checkConfig(cfg);
-  if (!cc.ok) { process.stderr.write("lull: config refused: " + cc.reason + "\n"); process.exit(2); }
+  if (!cc.ok) { process.stderr.write("lull: config refused: " + cc.reason + "\n"); process.exitCode = 2; return; }
   var chunks = [];
   process.stdin.on("data", function (d) { chunks.push(d); });
   process.stdin.on("end", function () {
@@ -193,12 +195,13 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
     var r = foldLog(events, cfg);
     for (var j = 0; j < r.emits.length; j++) process.stdout.write(JSON.stringify(r.emits[j]) + "\n");
     process.stdout.write(render(r.state) + "\n");
-    if (r.reject) { process.stdout.write("refused " + r.reject.index + " " + r.reject.reason + "\n"); process.exit(3); }
+    if (r.reject) { process.stdout.write("refused " + r.reject.index + " " + r.reject.reason + "\n"); process.exitCode = 3; return; }
     if (atT !== null) {
       var m = at(r.state, atT, cfg);
-      if (m.reject) { process.stdout.write("refused at " + m.reject + "\n"); process.exit(3); }
+      if (m.reject) { process.stdout.write("refused at " + m.reject + "\n"); process.exitCode = 3; return; }
       process.stdout.write("at " + atT + " mode=" + m.mode + " cause=" + (m.cause === null ? "-" : m.cause) + "\n");
     }
-    process.exit(0);
+    process.exitCode = 0;
   });
 }
+if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) cli();

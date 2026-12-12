@@ -136,7 +136,7 @@ if (typeof module !== 'undefined' && module.exports) {
       write: function (s) { process.stdout.write(s); },
       writeErr: function (s) { process.stderr.write(s); }
     });
-    process.exit(code);
+    process.exitCode = code;   // exitCode, never exit(): a pipe drains first
   }
 } else if (typeof window !== 'undefined') {
   window.ForestGifts = window.ForestGifts || {};

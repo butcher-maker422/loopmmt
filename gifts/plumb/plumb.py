@@ -44,8 +44,37 @@ exists to make impossible is a green cell with nothing true beneath it.
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
+
+# GIFT-010: a command witness that never finishes must not hang the board. A
+# witness that does not complete within this bound is could-not-evaluate (BLOCKED),
+# not a pass. Conservative default; overridable per run via run(..., timeout=).
+WITNESS_TIMEOUT_S = 30
+
+
+def _run_shell_bounded(shell_cmd, cwd, timeout):
+    """Run a shell command in its OWN process group and kill the whole group on
+    timeout, so grandchildren spawned by the shell cannot survive the parent.
+    Returns (returncode, timeout_msg): timeout_msg is None on completion, or
+    'timed out after Ns' if the bound was hit (returncode is then None)."""
+    proc = subprocess.Popen(
+        shell_cmd, shell=True, cwd=cwd,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,  # child becomes its own process-group leader (setsid)
+    )
+    try:
+        proc.wait(timeout=timeout)
+        return proc.returncode, None
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # pid == pgid under start_new_session
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait()
+        return None, "timed out after %ds" % timeout
+
 
 CEILING = (
     "note: Plumb checks that each claim's witness EXISTS / AGREES — not that the "
@@ -162,8 +191,11 @@ def parse_board(text):
 
 # --- witness evaluation -----------------------------------------------------
 
-def eval_witness(kind, arg, cwd):
-    """Return (satisfied, detail). satisfied is True/False, or None = could-not-evaluate."""
+def eval_witness(kind, arg, cwd, timeout=WITNESS_TIMEOUT_S):
+    """Return (satisfied, detail). satisfied is True/False, or None = could-not-evaluate.
+
+    A `cmd` witness is bounded by `timeout` seconds; exceeding it is could-not-
+    evaluate (None -> BLOCKED), never a pass."""
     if kind == "exists":
         ok = os.path.exists(os.path.join(cwd, arg))
         return ok, ("present" if ok else "MISSING") + f": {arg}"
@@ -182,10 +214,11 @@ def eval_witness(kind, arg, cwd):
         return ok, (f"found {pattern!r}" if ok else f"NOT found {pattern!r}") + f" in {path}"
     if kind == "cmd":
         try:
-            rc = subprocess.call(arg, shell=True, cwd=cwd,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            rc, timed_out = _run_shell_bounded(arg, cwd, timeout)
         except Exception as ex:
             return None, f"could not launch: {ex.__class__.__name__}"
+        if timed_out:
+            return None, timed_out   # -> BLOCKED: couldn't measure, don't trust green
         return (rc == 0), f"exit {rc}"
     return None, f"unknown witness kind {kind!r}"
 

@@ -275,7 +275,7 @@ if (typeof require !== "undefined" && require.main === module) {
     var node = parseMime(raw);
     if (label) process.stdout.write(label + "\n");
     process.stdout.write(summarize(node).join("\n") + "\n");
-    process.exit(0);
+    process.exitCode = 0;   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
   }
   if (args[0] === "--help" || args[0] === "-h") {
     process.stdout.write(

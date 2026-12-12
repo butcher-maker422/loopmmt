@@ -562,7 +562,7 @@ class SpeedPath(unittest.TestCase):
         # build that never finishes fails here instead of hanging the battery.
         import subprocess, sys
         path = os.environ.get("FLOW_ROUTE_UNDER_TEST") or os.path.join(HERE, "flow-route.py")
-        with open(os.path.join(HERE, "plumb", "golden-v4.json"), encoding="utf-8") as fh:
+        with open(os.path.join(HERE, "plumb", "golden-v6.json"), encoding="utf-8") as fh:
             golden = json.load(fh)
         for name in ("sill-merge.json", "tie-ring-with-exit.json", "tie-sill-stream.json", "dry-sill-two-lakes.json",
                      "flat-two-exits.json", "bowl-terraces.json", "outlet-tie-sea-or-pit.json"):
@@ -589,6 +589,321 @@ class SpeedPath(unittest.TestCase):
             except Exception as e:                         # a crash is a failed reading here, never a pass
                 self.fail("settle raised %r on %r" % (e, (h, w)))
             self.assertEqual(R.canonical(a), R.canonical(b), (h, w))
+
+
+def hip_roof(cells, k=1):
+    """An exact hip roof over unit cells, sampled k per block: each point's height is its L-infinity distance to the
+    nearest outside cell, in grid steps (0 on and off the outline's edge). Every 0 is an eave or the ground."""
+    xs, ys = [x for x, _ in cells], [y for _, y in cells]
+    x0, y0, x1, y1 = min(xs) - 1, min(ys) - 1, max(xs) + 2, max(ys) + 2
+    ext = [(x, y) for x in range(x0, x1) for y in range(y0, y1) if (x, y) not in cells]
+    g = []
+    for py in range(k * y0, k * y1 + 1):
+        row = []
+        for px in range(k * x0, k * x1 + 1):
+            if not any(k * cx <= px <= k * (cx + 1) and k * cy <= py <= k * (cy + 1) for cx, cy in cells):
+                row.append(0)
+                continue
+            row.append(min(max(max(k * ex - px, 0, px - k * (ex + 1)), max(k * ey - py, 0, py - k * (ey + 1)))
+                           for ex, ey in ext))
+        g.append(row)
+    return g
+
+
+L_SHAPE = {(x, y) for x in range(6) for y in range(6)} - {(x, y) for x in range(3, 6) for y in range(3, 6)}
+
+
+def _roof(k):
+    h = hip_roof(L_SHAPE, k)
+    return h, [[r, c] for r, row in enumerate(h) for c, v in enumerate(row) if v == 0], [[1] * len(h[0]) for _ in h]
+
+
+def _eight_connected(cells):
+    cells = {tuple(c) for c in cells}
+    start = min(cells)
+    seen, todo = {start}, [start]
+    while todo:
+        r, c = todo.pop()
+        for n in ((r + a, c + b) for a in (-1, 0, 1) for b in (-1, 0, 1)):
+            if n in cells and n not in seen:
+                seen.add(n)
+                todo.append(n)
+    return seen == cells
+
+
+class EightNeighbours(unittest.TestCase):
+    """Plumb v5 (water-oracle Plumb v6): with neighbours=8 the diagonals are ways, rim cells, catchment and touching
+    water. Terrain keeps four; a roof takes eight."""
+    N = 300
+
+    def test_without_neighbours_or_with_four_the_answer_is_v4_s(self):
+        rng = random.Random(81)
+        for _ in range(self.N):
+            h, w = grid(rng)
+            base = R.canonical(R.settle(h, w, trace=True))
+            self.assertEqual(R.canonical(R.settle(h, w, trace=True, neighbours=4)), base)
+            self.assertEqual(R.depressions(h, neighbours=4), R.depressions(h))
+
+    def test_on_a_hip_roof_four_neighbours_list_empty_hollows_at_the_valley_and_eight_list_none(self):
+        for k in (1, 2, 4):
+            h, eaves, _ = _roof(k)
+            four = R.depressions(h, outlets=eaves)
+            self.assertTrue(four, k)
+            self.assertEqual({v[3] for v in four.values()}, {0}, k)      # every one of them holds nothing
+            self.assertEqual(R.depressions(h, outlets=eaves, neighbours=8), {}, k)
+
+    def test_a_hip_roof_stands_no_water_with_either_and_eight_posts_no_pond_fill_on_it(self):
+        h, eaves, rain = _roof(2)
+        flows = {}
+        for nb in (4, 8):
+            r = R.settle(h, rain, trace=True, outlets=eaves, neighbours=nb)
+            self.assertEqual((r["out"], r["lakes"]), (sum(map(sum, rain)), []), nb)
+            flows[nb] = {t["flow"] for t in r["trace"]}
+        self.assertIn("pond-fill", flows[4])
+        self.assertEqual(flows[8], {"route", "runoff-out"})
+
+    def test_with_eight_the_valley_s_water_comes_off_the_roof_at_the_valley_s_foot(self):
+        for k in (2, 4):
+            h, eaves, rain = _roof(k)
+            foot = (4 * k, 4 * k)                              # the reflex corner of the L, on the eave
+            p4 = R.settle(h, rain, outlets=eaves)["passing"]
+            p8 = R.settle(h, rain, outlets=eaves, neighbours=8)["passing"]
+            ground = [(r, c) for r, row in enumerate(h) for c, v in enumerate(row) if v == 0]
+            self.assertEqual(max(ground, key=lambda x: (p8[x[0]][x[1]], x)), foot, k)
+            self.assertGreater(p8[foot[0]][foot[1]], p4[foot[0]][foot[1]], k)
+
+    def test_a_wall_that_touches_only_at_a_corner_leaks_with_eight_and_holds_with_four(self):
+        h = [[1, 1, 9, 9, 9], [1, 2, 9, 9, 9], [9, 9, 0, 9, 9], [9] * 5, [9] * 5]
+        w = wet(5, {(2, 2): 5})
+        self.assertEqual(summary(R.settle(h, w, neighbours=8)), (3, [(2, "2", True)]))
+        self.assertEqual(summary(R.settle(h, w, neighbours=4)), (0, [(5, "5", False)]))
+
+    def test_two_pits_touching_only_at_a_corner_are_one_lake_with_eight(self):
+        h = [[5, 5, 5, 5], [5, 0, 5, 5], [5, 5, 0, 5], [5, 5, 5, 5]]
+        w = wet(4, {(1, 1): 3})
+        self.assertEqual(summary(R.settle(h, w, neighbours=8)), (0, [(3, "3/2", False)]))
+        self.assertEqual(len(R.depressions(h, neighbours=8)), 1)
+        self.assertEqual(len(R.depressions(h, neighbours=4)), 2)
+
+    def test_a_peak_whose_only_ways_are_its_diagonals_deals_them_round_robin(self):
+        h = [[9] * 5, [9, 1, 6, 1, 9], [9, 6, 5, 6, 9], [9, 1, 6, 1, 9], [9] * 5]
+        r = R.settle(h, wet(5, {(2, 2): 7}), neighbours=8)
+        self.assertEqual([(x["cells"], x["stock"]) for x in r["lakes"]],
+                         [([[1, 1]], 2), ([[1, 3]], 2), ([[3, 1]], 2), ([[3, 3]], 1)])
+
+    def test_with_eight_every_lake_is_eight_connected_and_the_trace_balances(self):
+        rng = random.Random(82)
+        for _ in range(self.N):
+            h, w = grid(rng)
+            r = R.settle(h, w, trace=True, neighbours=8)
+            self.assertEqual(r["water_in"], r["out"] + sum(x["stock"] for x in r["lakes"]))
+            for x in r["lakes"]:
+                self.assertTrue(_eight_connected(x["cells"]), (h, w))
+            amt = {}
+            for t in r["trace"]:
+                amt[t["flow"]] = amt.get(t["flow"], 0) + t["amount"]
+            self.assertEqual(amt.get("pond-fill", 0) - amt.get("spill", 0), sum(x["stock"] for x in r["lakes"]))
+            self.assertEqual(amt.get("runoff-out", 0), r["out"])
+
+    def test_with_eight_the_answer_the_passing_water_and_the_trace_do_not_depend_on_order(self):
+        rng = random.Random(83)
+        for _ in range(self.N):
+            h, w = grid(rng)
+            a = R.settle(h, w, trace=True, neighbours=8)
+            cells = [(r, c) for r in range(len(h)) for c in range(len(h[0]))]
+            rng.shuffle(cells)
+            self.assertEqual(R.canonical(R.settle(h, w, trace=True, order=cells, neighbours=8)), R.canonical(a))
+
+    @unittest.skipIf(O is None, "the water oracle's design home is not beside this one")
+    def test_with_eight_the_settled_water_equals_the_oracle_s(self):
+        rng = random.Random(84)
+        for _ in range(self.N):
+            h, w = grid(rng)
+            self.assertEqual(projection(R.settle(h, w, neighbours=8)), projection(O.settle(h, w, neighbours=8)), (h, w))
+        for k in (1, 2, 3):
+            h, eaves, rain = _roof(k)
+            self.assertEqual(projection(R.settle(h, rain, outlets=eaves, neighbours=8)),
+                             projection(O.settle(h, rain, outlets=eaves, neighbours=8)), k)
+
+    def test_the_command_line_reads_neighbours(self):
+        import subprocess, sys, tempfile
+        h = [[1, 1, 9, 9, 9], [1, 2, 9, 9, 9], [9, 9, 0, 9, 9], [9] * 5, [9] * 5]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump({"heights": h, "water": wet(5, {(2, 2): 5}), "neighbours": 8}, fh)
+        try:
+            r = subprocess.run([sys.executable, R.__spec__.origin, "settle", fh.name], capture_output=True, text=True)
+        finally:
+            os.unlink(fh.name)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(summary(json.loads(r.stdout)), (3, [(2, "2", True)]))
+
+    def test_neighbours_other_than_four_or_eight_are_refused(self):
+        h, w = ring(3, {(1, 1): 0}), wet(3, {})
+        for bad in (6, 0, 3, True, 8.0, "8", [8], -8):
+            with self.assertRaises(R.CaseError, msg=repr(bad)):
+                R.settle(h, w, neighbours=bad)
+            with self.assertRaises(R.CaseError, msg=repr(bad)):
+                R.depressions(h, neighbours=bad)
+
+
+class Reading(unittest.TestCase):
+    """v6/v7: the design-storm reading: which ground drains to the point, what the storm leaves held on it, and the most
+    remote route, in commission-predicates' runoff reading."""
+
+    @staticmethod
+    def _pit_plane():
+        h = [[c for c in range(7)] for _ in range(7)]
+        h[3][4] = 2
+        return h
+
+    @staticmethod
+    def _grass(h):
+        return [["grass"] * len(h[0]) for _ in h]
+
+    def test_a_hollow_the_storm_never_fills_and_its_catchment_do_not_contribute(self):
+        h = self._pit_plane()
+        ro = R.reading(h, 0, self._grass(h))
+        self.assertEqual(ro["cells"], {"grass": 43})       # the pit and the five cells whose every route ends in it
+        self.assertEqual(ro["stored"], 0)
+
+    def test_a_tie_with_one_branch_to_the_point_contributes(self):
+        h = self._pit_plane()
+        covers = self._grass(h)
+        covers[3][3] = "lawn"                                # its ways: west (to the edge) and east (into the pit)
+        self.assertEqual(R.reading(h, 0, covers)["cells"], {"grass": 42, "lawn": 1})
+
+    def test_the_path_is_the_most_remote_route_with_its_length_drop_and_covers(self):
+        h = self._pit_plane()
+        self.assertEqual(R.reading(h, 0, self._grass(h))["path"],
+                         {"m": 6, "drop": 5, "drop_units": 5, "per_m": 1, "covers": ["grass"]})
+
+    def test_a_capacity_zero_flat_passes_everything_and_the_path_crosses_it_to_its_spill(self):
+        h = [[5] * 5 for _ in range(5)]
+        h[2][0], h[2][1], h[2][2], h[2][3] = 0, 1, 1, 1
+        ro = R.reading(h, 0, self._grass(h))
+        self.assertEqual(ro["cells"], {"grass": 25})
+        self.assertEqual(ro["stored"], 0)
+        self.assertEqual(ro["path"], {"m": 5, "drop": 5, "drop_units": 5, "per_m": 1, "covers": ["grass"]})
+
+    def test_a_hollow_the_storm_fills_contributes_and_its_fill_is_stored(self):
+        h = [[9, 9, 9, 9, 9], [9, 5, 5, 5, 9], [9, 5, 1, 5, 4], [9, 5, 5, 5, 9], [9, 9, 9, 9, 9]]
+        ro = R.reading(h, 1, self._grass(h))                 # 25 units: the hollow holds 4 to its spill at 5
+        self.assertEqual(ro["stored"], 4)
+        self.assertEqual(ro["cells"], {"grass": 25})
+
+    def test_the_same_hollow_unfilled_holds_its_catchment_off_the_point(self):
+        h = [[20] * 5, [20, 15, 15, 15, 20], [20, 15, 0, 15, 4], [20, 15, 15, 15, 20], [20] * 5]
+        ro = R.reading(h, 1, self._grass(h))                 # nine units reach a hollow that holds fifteen
+        self.assertEqual(ro["stored"], 0)
+        self.assertEqual(ro["cells"], {"grass": 16})         # only the edge drains to the point
+
+    def test_a_perched_pond_that_spills_into_a_closed_hollow_does_not_contribute(self):
+        h = [[9, 9, 9, 9, 9, 9],
+             [9, 3, 5, 9, 9, 9],
+             [9, 9, 4, 0, 0, 9],
+             [9, 9, 9, 0, 0, 9],
+             [9, 9, 9, 9, 9, 9]]
+        ro = R.reading(h, 1, self._grass(h))                 # (1,1) fills to its spill and passes on into a deep hollow
+        self.assertEqual(ro["stored"], 0)                    # the full pond is off the contributing area: not counted
+        self.assertEqual(ro["cells"], {"grass": 19})         # the eighteen edge cells and (3,1): a capacity-0 flat at
+        #                                                      9 among 9s that spills to the edge; nothing else inside
+
+    def test_cells_are_counted_by_cover_and_the_path_lists_every_cover_it_crosses(self):
+        h = [[c for c in range(6)] for _ in range(3)]
+        covers = [["grass"] * 6 for _ in range(3)]
+        covers[1][2] = "roof"
+        ro = R.reading(h, 0, covers)
+        self.assertEqual(ro["cells"], {"grass": 17, "roof": 1})
+        self.assertEqual(ro["path"], {"m": 5, "drop": 4, "drop_units": 4, "per_m": 1, "covers": ["grass", "roof"]})
+
+    def test_side_and_units_per_metre_scale_the_path_and_round_the_drop_down(self):
+        h = [[c * 7 for c in range(6)] for _ in range(3)]    # a drop of 28 height units on the longest route
+        ro = R.reading(h, 0, self._grass(h), side_m=2, per_m=10)
+        self.assertEqual(ro["path"], {"m": 10, "drop": 2, "drop_units": 28, "per_m": 10, "covers": ["grass"]})
+
+    def test_an_outlet_is_a_point_the_ground_drains_to(self):
+        h = self._pit_plane()
+        ro = R.reading(h, 0, self._grass(h), outlets=[[3, 4]])
+        self.assertEqual(ro["cells"], {"grass": 49})
+
+    def test_a_tie_takes_the_longer_branch(self):
+        h = [[9, 9, 9, 9, 9, 9, 9],
+             [0, 4, 9, 9, 9, 9, 9],
+             [9, 5, 4, 3, 2, 1, 0],
+             [9, 9, 9, 9, 9, 9, 9]]
+        covers = self._grass(h)
+        ro = R.reading(h, 0, covers)                         # (2,1)=5 ties: west-north (1,1)=4 and east (2,2)=4
+        self.assertEqual(ro["path"]["m"], 6)                 # east: (2,1) .. (2,6), six cells, longer than three
+
+    def test_an_all_edge_lot_reads_a_one_cell_flat_path(self):
+        h = [[1, 1], [1, 1]]
+        self.assertEqual(R.reading(h, 3, self._grass(h)), {"cells": {"grass": 4}, "stored": 0,
+                                                            "path": {"m": 1, "drop": 0, "drop_units": 0, "per_m": 1,
+                                                                     "covers": ["grass"]}})
+
+    # v7: the path carries the fall it measured, drop_units height units at per_m to the metre, beside the floored drop
+    # (a fall under a metre is a gentle slope, never flat).
+
+    @staticmethod
+    def _ramp(n=8):
+        return [[43 - 6 * c for c in range(n)] for _ in range(n)]
+
+    def test_a_gentle_ramp_carries_its_fall_in_height_units_though_it_floors_to_no_whole_metre(self):
+        h = self._ramp()                                     # (r,1) at 37 runs east to the edge at 1: 36 units, 0.75 m
+        ro = R.reading(h, 2, self._grass(h), per_m=48)
+        self.assertEqual(ro["path"], {"m": 7, "drop": 0, "drop_units": 36, "per_m": 48, "covers": ["grass"]})
+
+    def test_a_submerged_start_falls_from_its_waters_level_in_height_units(self):
+        h = [[9, 9, 9, 9, 9], [9, 2, 4, 1, 0], [9, 9, 9, 9, 9]]
+        ro = R.reading(h, 2, self._grass(h), per_m=3)        # the hollow at 2 fills to its spill at 4; (1,2) drains
+        self.assertEqual(ro["stored"], 2)                    # east, so the longest route starts in the lake, at 4
+        self.assertEqual(ro["path"], {"m": 4, "drop": 1, "drop_units": 4, "per_m": 3, "covers": ["grass"]})
+
+    def test_the_fall_in_units_does_not_depend_on_per_m_and_the_drop_is_it_floored(self):
+        for h, storm in ((self._ramp(), 2), (self._pit_plane(), 0), ([[9, 9, 9, 9, 9], [9, 2, 4, 1, 0], [9] * 5], 2)):
+            base = R.reading(h, storm, self._grass(h))["path"]["drop_units"]
+            for per in (1, 2, 3, 7, 12, 47, 48, 49, 1000, 2 ** 20):
+                p = R.reading(h, storm, self._grass(h), per_m=per)["path"]
+                self.assertEqual((p["drop_units"], p["per_m"], p["drop"]), (base, per, base // per), (per, h))
+
+    def test_a_level_route_has_no_fall_in_units_either(self):
+        h = [[3, 3, 3], [3, 3, 3], [3, 3, 3]]                # one capacity-0 flat at 3 among 3s: no fall anywhere
+        p = R.reading(h, 1, self._grass(h), per_m=48)["path"]
+        self.assertEqual((p["drop"], p["drop_units"], p["per_m"]), (0, 0, 48))
+
+    def test_malformed_cases_are_refused(self):
+        h = self._pit_plane()
+        g = self._grass(h)
+        for bad in [dict(storm=-1), dict(storm=True), dict(storm=1.0), dict(covers=g[:-1]),
+                    dict(covers=[["Grass"] * 7] + g[1:]), dict(covers=[["x" * 33] * 7] + g[1:]),
+                    dict(side_m=0), dict(per_m=True), dict(per_m=2 ** 20 + 1), dict(neighbours=8)]:
+            kw = dict(storm=0, covers=g)
+            kw.update(bad)
+            with self.assertRaises(R.CaseError, msg=repr(bad)):
+                R.reading(h, **kw)
+
+    def test_the_reading_is_what_commission_predicates_reads(self):
+        h = self._pit_plane()
+        ro = R.reading(h, 0, self._grass(h))
+        self.assertEqual(sorted(ro), ["cells", "path", "stored"])
+        self.assertEqual(sorted(ro["path"]), ["covers", "drop", "drop_units", "m", "per_m"])   # v7: the exact fall
+
+    def test_the_cli_prints_the_reading_canonically(self):
+        import subprocess
+        import sys
+        import tempfile
+        h = self._pit_plane()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json")
+            with open(p, "w") as fh:
+                json.dump({"heights": h, "storm": 0, "covers": self._grass(h)}, fh)
+            run = subprocess.run([sys.executable, R.__file__, "reading", p], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.strip(), R.canonical(R.reading(h, 0, self._grass(h))))
+            with open(p, "w") as fh:
+                json.dump({"heights": h, "storm": -1, "covers": self._grass(h)}, fh)
+            self.assertEqual(subprocess.run([sys.executable, R.__file__, "reading", p],
+                                            capture_output=True, text=True).returncode, 2)
 
 
 if __name__ == "__main__":

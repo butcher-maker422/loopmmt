@@ -242,7 +242,7 @@ function readFileClean(path) {
             : e && e.code === 'EACCES' ? 'permission denied'
             : (e && e.message) || 'cannot read';
     process.stderr.write('jsonl-diff: cannot read ' + JSON.stringify(path) + ': ' + why + '\n');
-    process.exit(2);
+    return null;
   }
 }
 
@@ -258,35 +258,41 @@ function usage() {
   console.error('\n' + CEILING);
 }
 
-if (typeof require !== 'undefined' && require.main === module) {
+/* The CLI sets process.exitCode and returns; ending the process early ends node before a piped stdout drains (a
+   70 KB diff arrived cut at exactly 65,536 bytes; owed gift-cli-exit-cuts-piped-output). */
+function cli() {
   var argv = process.argv.slice(2);
   var key = null, out = 'text', files = [];
   for (var a = 0; a < argv.length; a++) {
     var t = argv[a];
-    if (t === '--selftest') { process.exit(selftest() ? 0 : 1); }
-    else if (t === '-h' || t === '--help') { usage(); process.exit(0); }
-    else if (t === '--key') { key = argv[++a]; if (key === undefined) { console.error('jsonl-diff: --key needs a field name'); process.exit(2); } }
-    else if (t === '--out') { out = argv[++a]; if (out !== 'text' && out !== 'json') { console.error('jsonl-diff: --out must be text or json'); process.exit(2); } }
-    else if (t.charAt(0) === '-') { console.error('jsonl-diff: unknown option ' + JSON.stringify(t)); process.exit(2); }
+    if (t === '--selftest') { process.exitCode = selftest() ? 0 : 1; return; }
+    else if (t === '-h' || t === '--help') { usage(); process.exitCode = 0; return; }
+    else if (t === '--key') { key = argv[++a]; if (key === undefined) { console.error('jsonl-diff: --key needs a field name'); process.exitCode = 2; return; } }
+    else if (t === '--out') { out = argv[++a]; if (out !== 'text' && out !== 'json') { console.error('jsonl-diff: --out must be text or json'); process.exitCode = 2; return; } }
+    else if (t.charAt(0) === '-') { console.error('jsonl-diff: unknown option ' + JSON.stringify(t)); process.exitCode = 2; return; }
     else files.push(t);
   }
   if (files.length !== 2) {
     console.error('jsonl-diff: need exactly two files (OLD NEW); got ' + files.length + '. Try --help.');
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
   var oldText = readFileClean(files[0]);
+  if (oldText === null) { process.exitCode = 2; return; }
   var newText = readFileClean(files[1]);
+  if (newText === null) { process.exitCode = 2; return; }
   var d;
   try {
     d = diff(oldText, newText, key === null ? {} : { key: key });
   } catch (e) {
-    if (e && e.jsonl) { console.error('jsonl-diff: ' + e.message); process.exit(2); }
+    if (e && e.jsonl) { console.error('jsonl-diff: ' + e.message); process.exitCode = 2; return; }
     throw e; // a non-input bug: let it surface honestly (never masked as clean)
   }
   console.log(out === 'json' ? renderJson(d) : renderText(d));
   var differs = d.added.length + d.removed.length + d.changed.length > 0;
-  process.exit(differs ? 1 : 0);
+  process.exitCode = differs ? 1 : 0;
 }
+if (typeof require !== 'undefined' && require.main === module) cli();
 
 /* ---- exports (browser / require) ------------------------------------------ */
 if (typeof module !== 'undefined' && module.exports) {

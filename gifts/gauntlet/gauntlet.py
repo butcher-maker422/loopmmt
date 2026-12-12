@@ -165,6 +165,9 @@ def run(target, fault, check_cmd, use_stdin=False, frm=None, to=None):
             )
 
         result["check_exit"] = proc.returncode
+        # The check's last words (S06.1222, Read 8 P2.1): a caller that must tell HOW a check failed — an assertion
+        # reached, or a crash before the behaviour — reads them here. Additive; the verdict below is unchanged.
+        result["output_tail"] = ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace")[-4000:]
         # INVERSION: check FAILED (non-zero) on broken input => HELD (good).
         #            check PASSED (zero)  on broken input     => ESCAPED (bad).
         result["status"] = "held" if proc.returncode != 0 else "escaped"

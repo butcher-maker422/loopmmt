@@ -325,7 +325,7 @@ function main(argv) {
 var API = { check: check, compileSchema: compileSchema, typeOf: typeOf, selftest: selftest, CEILING: CEILING };
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = API;
-  if (require.main === module) process.exit(main(process.argv));
+  if (require.main === module) process.exitCode = main(process.argv);   // exitCode: a pipe drains first
 } else if (typeof window !== 'undefined') {
   window.ForestGifts = window.ForestGifts || {};
   window.ForestGifts.contract = API;

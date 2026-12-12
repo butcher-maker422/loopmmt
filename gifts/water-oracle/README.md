@@ -14,6 +14,9 @@ python3 water-oracle.py --selftest
 never negative. The answer is canonical JSON: integers that conserve exactly (water in = lake stock + out, checked on
 every run), waterlines as exact fractions (`"25/6"`), and the same bytes whatever order the water is routed in.
 
+Add `"neighbours": 8` to count the diagonals, for a roof, whose valleys run on them. The default is four, which is right
+for land: with eight, water slips between two wall cells that touch only at a corner.
+
 Built as the second opinion a game's water router is checked against: separate code, from the terrain and the water
 alone.
 

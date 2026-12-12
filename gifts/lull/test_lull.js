@@ -205,5 +205,17 @@ test("CLI --no-gestures rests by quiet only; with --gesture it is a usage error"
   assert.strictEqual(neither.status, 2);
 });
 
+test("CLI: a long fold passes a pipe whole (process.exit cut it at 64 KiB; owed gift-cli-exit-cuts-piped-output)", function () {
+  var ev = [];
+  for (var i = 0; i < 3000; i++) ev.push(JSON.stringify({ seq: i, t: i, type: "key" }));
+  var r = child.spawnSync("sh", ["-c", "node \"" + path.join(__dirname, "lull.js") + "\" | cat"],
+    { input: ev.join("\n") + "\n", maxBuffer: 1 << 26 });
+  var out = r.stdout.toString();
+  assert.ok(out.length > 65536, String(out.length));
+  assert.strictEqual(out.trim().split("\n").length, 3001);
+  var src = require("fs").readFileSync(path.join(__dirname, "lull.js"), "utf8");
+  assert.ok(!/process\.exit\(/.test(src.replace(/^\s*\/\/.*$/gm, "")), "the CLI sets process.exitCode, never process.exit()");
+});
+
 process.stdout.write("lull battery: " + passed + " passed, " + failed + " failed\n");
 process.exit(failed ? 1 : 0);

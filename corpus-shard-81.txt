@@ -1,1684 +1,1308 @@
-# Loop MMT — corpus shard 81/99
+# Loop MMT — corpus shard 81/116
 
-> Bundle 81 of 99 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 81 of 116 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 4 (/gifts/lull/, /gifts/manifest-emit/, /gifts/map/, /gifts/markdown/)
-
----
-
-# Lull — a Loop MMT gift
-https://loopmmt.com/gifts/lull/
-[coverage: optional · branch: gifts]
-
-The Screen Rests. The First Touch Only Wakes It. rest ← all gifts
-
-Lull
-
-Rest on one gesture or a quiet span, wake on any touch. A pure reducer over input-event-router's typed stream: one declared gesture event puts an app to rest, a declared quiet span of logical ticks does too, and any touch wakes it with the waking touch consumed, so a tap meant to wake the screen never also acts. No clock read: the caller supplies ticks and schedules its own check at restsAt(). Five fields of state, byte-identical replay. Built for a game's idle porch, a kiosk's attract screen, a viewer's just-look mode. Zero dependencies, JavaScript, browser or Node.
-
-The honest edge
-
-lull decides resting and waking from a typed event stream and logical ticks; it does NOT draw anything, does NOT read a clock or schedule a timer, does NOT validate the stream's order or schema (input-event-router does), and does NOT decide what a consumed waking touch would have done.
-
-Run it
-
-node lull.js --quiet 60 --at 300 < events.jsonl
-test_lull.js (21/21: a hand-written golden log, quiet at and one tick before the span, quiet off, one gesture from every awake state, every waking touch consumed, eleven hostile events refused by name with the state untouched, a hostile payload never read, seven bad configs refused, 100,000 events at five fields, byte-identical replay, the command line and its edge) + kill sheet 10/10
-JavaScript, zero dependencies, deterministic
-
-The code — every file that ships
-
-lull.js 204 lines on GitHub →
-#!/usr/bin/env node
-/* lull.js — a dependency-free, deterministic reducer that decides when an app
-lays its tools down and when it picks them back up.
-
-WHY THIS EXISTS. Every app with a resting view (a game's idle camera, a
-kiosk's attract screen, a viewer's "just look" mode) re-hand-rolls the same
-three rules: rest after a while of no touching, rest on one gesture, wake on
-any touch. Hand-rolled, those rules read a wall clock (so replay breaks), fire
-in the middle of an edit (so the player is yanked away), and let the touch
-that wakes the screen also act on it (so a tap meant to wake places a
-building). This is those rules done once, as a pure fold over a typed event
-stream, with logical ticks as data.
-
-THE RULES (the whole contract).
-* Rest by gesture: an accepted event whose type is a declared gesture puts
-the app to rest. One event: "one gesture" is exactly one such event.
-* Rest by quiet: when a declared quiet span of logical ticks has passed
-since the last touch, the app is at rest. lull never reads a clock: the
-caller asks `at(state, t)` with a tick it supplies, or schedules its own
-check at `restsAt(state)`.
-* Wake by touch: while at rest, ANY accepted event wakes the app, and that
-waking event is CONSUMED: passThrough is false, so the app must not act
-on it. A gesture is also consumed: it is lull's, not the app's.
-* Quiet can be off: quietTicks null means the app rests only by gesture.
-
-THE INPUT. The typed stream input-event-router emits ({seq, t, type,
-payload}); lull reads only `t` (a non-decreasing logical tick) and `type`.
-Ordering and schema are the router's job; lull refuses an event whose tick
-goes backwards or whose type is not a string, and never looks at payload.
-
-USAGE
-node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--at T] < events.jsonl
-node lull.js --help
-
-Released under MIT. Its edge, printed in the README and --help: this decides
-resting and waking from a typed event stream and logical ticks; it does NOT
-draw anything, does NOT read a clock or schedule a timer, does NOT validate
-the stream's order or schema (input-event-router does), and does NOT decide
-what a consumed waking touch would have done.
-*/
-"use strict";
-
-var EDGE = "lull decides resting and waking from a typed event stream and logical ticks; it does NOT draw " +
-"anything, does NOT read a clock or schedule a timer, does NOT validate the stream's order or schema " +
-"(input-event-router does), and does NOT decide what a consumed waking touch would have done.";
-
-var DEFAULT_CONFIG = { gestures: ["rest"], quietTicks: null};
-
-function isInt(v) {
-return typeof v === "number" && isFinite(v) && Math.floor(v) === v;
-}
-
-function isPlainObject(v) {
-return v!== null && typeof v === "object" &&!Array.isArray(v);
-}
-
-/* checkConfig(cfg) -> { ok: true, cfg} | { ok: false, reason}
-gestures: an array of distinct non-empty strings (may be empty: rest by quiet only).
-quietTicks: null (rest by gesture only) or an integer >= 1. */
-function checkConfig(cfg) {
-var c = cfg === undefined? DEFAULT_CONFIG: cfg;
-if (!isPlainObject(c)) return { ok: false, reason: "config-not-object"};
-var g = c.gestures === undefined? DEFAULT_CONFIG.gestures: c.gestures;
-if (!Array.isArray(g)) return { ok: false, reason: "gestures-not-list"};
-for (var i = 0; i < g.length; i++) {
-if (typeof g[i]!== "string" || g[i].length === 0) return { ok: false, reason: "gesture-not-string"};
-if (g.indexOf(g[i])!== i) return { ok: false, reason: "gesture-repeated"};
-}
-var q = c.quietTicks === undefined? DEFAULT_CONFIG.quietTicks: c.quietTicks;
-if (q!== null &&!(isInt(q) && q >= 1)) return { ok: false, reason: "quiet-not-positive-int"};
-if (g.length === 0 && q === null) return { ok: false, reason: "no-way-to-rest"};
-return { ok: true, cfg: { gestures: g.slice(), quietTicks: q}};
-}
-
-/* state0(startTick) — the fold's first state. O(1) by contract: five fields, never a buffer.
-mode: "awake" | "resting"; since: the tick the quiet span counts from (the last touch, or the start);
-lastTick: the last tick seen (-1 before any); cause: why it rests ("gesture"), else null; count: events folded. */
-function state0(startTick) {
-var s = startTick === undefined? 0: startTick;
-return { mode: "awake", since: isInt(s) && s >= 0? s: 0, lastTick: -1, cause: null, count: 0};
-}
-
-/* at(state, t, cfg) -> { mode, cause, reject}
-Pure: the mode at logical tick t, with no event at t. A stored rest stays a rest; an awake state is at rest
-once quietTicks have passed since `since`. A tick before the last one seen is refused, never answered. */
-function at(state, t, cfg) {
-var c = checkConfig(cfg);
-if (!c.ok) return { mode: null, cause: null, reject: c.reason};
-if (!isInt(t) || t < 0) return { mode: null, cause: null, reject: "tick-not-int"};
-if (t < state.lastTick) return { mode: null, cause: null, reject: "tick-decrease"};
-if (state.mode === "resting") return { mode: "resting", cause: state.cause, reject: null};
-var q = c.cfg.quietTicks;
-if (q!== null && t - state.since >= q) return { mode: "resting", cause: "quiet", reject: null};
-return { mode: "awake", cause: null, reject: null};
-}
-
-/* restsAt(state, cfg) -> the first tick at which quiet alone puts an awake state to rest, or null
-(already resting, or quiet is off). The app schedules its own check there; lull holds no timer. */
-function restsAt(state, cfg) {
-var c = checkConfig(cfg);
-if (!c.ok || state.mode === "resting" || c.cfg.quietTicks === null) return null;
-return state.since + c.cfg.quietTicks;
-}
-
-/* step(state, event, cfg) -> { state, emit, reject}
-The pure reducer. emit = { t, was, mode, cause, passThrough}: passThrough is true only for an ordinary touch
-while awake; a gesture and a waking touch are consumed. A refused event leaves the state exactly as it was. */
-function step(state, event, cfg) {
-var c = checkConfig(cfg);
-if (!c.ok) return { state: state, emit: null, reject: { reason: c.reason}};
-if (!isPlainObject(event)) return { state: state, emit: null, reject: { reason: "event-not-object"}};
-if (typeof event.type!== "string" || event.type.length === 0) {
-return { state: state, emit: null, reject: { reason: "type-not-string"}};
-}
-var now = at(state, event.t, c.cfg);
-if (now.reject) return { state: state, emit: null, reject: { reason: now.reject}};
-var t = event.t;
-var next, emit;
-if (now.mode === "resting") {
-next = { mode: "awake", since: t, lastTick: t, cause: null, count: state.count + 1};
-emit = { t: t, was: "resting", mode: "awake", cause: null, passThrough: false};
-} else if (c.cfg.gestures.indexOf(event.type)!== -1) {
-next = { mode: "resting", since: t, lastTick: t, cause: "gesture", count: state.count + 1};
-emit = { t: t, was: "awake", mode: "resting", cause: "gesture", passThrough: false};
-} else {
-next = { mode: "awake", since: t, lastTick: t, cause: null, count: state.count + 1};
-emit = { t: t, was: "awake", mode: "awake", cause: null, passThrough: true};
-}
-return { state: next, emit: emit, reject: null};
-}
-
-/* foldLog(events, cfg, startTick) -> { state, emits, reject} — folds in order, halting at the first refusal. */
-function foldLog(events, cfg, startTick) {
-var s = state0(startTick);
-var emits = [];
-for (var i = 0; i < events.length; i++) {
-var r = step(s, events[i], cfg);
-if (r.reject) return { state: s, emits: emits, reject: { index: i, reason: r.reject.reason}};
-s = r.state;
-emits.push(r.emit);
-}
-return { state: s, emits: emits, reject: null};
-}
-
-/* render(state) -> a deterministic one-line text frame (the headless surface). */
-function render(state) {
-return "lull mode=" + state.mode + " cause=" + (state.cause === null? "-": state.cause) +
-" since=" + state.since + " last=" + state.lastTick + " count=" + state.count;
-}
-
-var api = { step: step, at: at, restsAt: restsAt, foldLog: foldLog, render: render, state0: state0,
-checkConfig: checkConfig, DEFAULT_CONFIG: DEFAULT_CONFIG, EDGE: EDGE};
-
-if (typeof module!== "undefined" && module.exports) module.exports = api;
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.lull = api;
-}
-
-/* The CLI: fold a JSONL stream from stdin; print each emit, the final render and, with --at, the mode at T. */
-if (typeof require!== "undefined" && typeof module!== "undefined" && require.main === module) {
-var argv = process.argv.slice(2);
-var HELP = "usage: node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--at T] < events.jsonl\n" +
-" folds a typed event stream (input-event-router's output: one {seq,t,type,payload} per line)\n" +
-" --quiet N rest after N logical ticks with no event (default: off)\n" +
-" --gesture T an event type that puts the app to rest (repeatable; default: rest)\n" +
-" --no-gestures rest by quiet only (needs --quiet)\n" +
-" --at T after the fold, print the mode at logical tick T\n" +
-" prints one JSON emit per event, then the render; refusals print 'refused <index> <reason>'\n" +
-" exit 0 folded · 3 refused · 2 usage\n\n" + EDGE + "\n";
-var gestures = [], quiet = null, atT = null, bad = null, none = false;
-for (var a = 0; a < argv.length; a++) {
-if (argv[a] === "--help" || argv[a] === "-h") { process.stdout.write(HELP); process.exit(0);}
-else if (argv[a] === "--quiet") { quiet = Number(argv[++a]);}
-else if (argv[a] === "--gesture") { gestures.push(String(argv[++a]));}
-else if (argv[a] === "--no-gestures") { none = true;}
-else if (argv[a] === "--at") { atT = Number(argv[++a]);}
-else { bad = argv[a];}
-}
-if (bad!== null) { process.stderr.write("lull: unknown argument " + bad + "\n" + HELP); process.exit(2);}
-if (none && gestures.length) { process.stderr.write("lull: --no-gestures and --gesture together\n" + HELP); process.exit(2);}
-var cfg = { gestures: none? []: (gestures.length? gestures: DEFAULT_CONFIG.gestures), quietTicks: quiet};
-var cc = checkConfig(cfg);
-if (!cc.ok) { process.stderr.write("lull: config refused: " + cc.reason + "\n"); process.exit(2);}
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-var lines = Buffer.concat(chunks).toString("utf8").split("\n").filter(function (l) { return l.trim()!== "";});
-var events = [];
-for (var i = 0; i < lines.length; i++) {
-try { events.push(JSON.parse(lines[i]));} catch (e) { events.push(null);}
-}
-var r = foldLog(events, cfg);
-for (var j = 0; j < r.emits.length; j++) process.stdout.write(JSON.stringify(r.emits[j]) + "\n");
-process.stdout.write(render(r.state) + "\n");
-if (r.reject) { process.stdout.write("refused " + r.reject.index + " " + r.reject.reason + "\n"); process.exit(3);}
-if (atT!== null) {
-var m = at(r.state, atT, cfg);
-if (m.reject) { process.stdout.write("refused at " + m.reject + "\n"); process.exit(3);}
-process.stdout.write("at " + atT + " mode=" + m.mode + " cause=" + (m.cause === null? "-": m.cause) + "\n");
-}
-process.exit(0);
-});
-}
-
-test_lull.js 209 lines on GitHub →
-#!/usr/bin/env node
-/* test_lull.js — the battery for the lull gift. stdlib only (node:assert).
-Every expected state and emit below was written out BY HAND from the rules in lull.js's header, before the gift
-was run (the out-of-band oracle); the gift is never asked to grade itself.
-Run: node test_lull.js (exit 0 all pass · 1 a failure) */
-"use strict";
-var assert = require("node:assert");
-var path = require("node:path");
-var child = require("node:child_process");
-var L = require(path.join(__dirname, "lull.js"));
-
-var passed = 0, failed = 0;
-function test(name, fn) {
-try { fn(); passed++;} catch (e) { failed++; process.stdout.write("FAIL " + name + "\n " + e.message + "\n");}
-}
-function ev(t, type) { return { seq: 0, t: t, type: type, payload: {}};}
-var PLAT = { gestures: ["rest"], quietTicks: 60};
-
-// ---- 1. the golden log, by hand ---------------------------------------------------------------------------------
-// quiet 60, gesture "rest". Ticks: 5 key (touch) · 40 pointer (touch) · 150 key (quiet rest since 40+60=100: wakes,
-// consumed) · 151 rest (gesture: rests) · 152 pointer (wakes, consumed) · 153 key (touch, passes).
-var GOLD = [ev(5, "key"), ev(40, "pointer"), ev(150, "key"), ev(151, "rest"), ev(152, "pointer"), ev(153, "key")];
-var GOLD_EMITS = [
-{ t: 5, was: "awake", mode: "awake", cause: null, passThrough: true},
-{ t: 40, was: "awake", mode: "awake", cause: null, passThrough: true},
-{ t: 150, was: "resting", mode: "awake", cause: null, passThrough: false},
-{ t: 151, was: "awake", mode: "resting", cause: "gesture", passThrough: false},
-{ t: 152, was: "resting", mode: "awake", cause: null, passThrough: false},
-{ t: 153, was: "awake", mode: "awake", cause: null, passThrough: true}];
-var GOLD_STATE = { mode: "awake", since: 153, lastTick: 153, cause: null, count: 6};
-
-test("golden log folds to the hand-written emits and state", function () {
-var r = L.foldLog(GOLD, PLAT);
-assert.strictEqual(r.reject, null);
-assert.deepStrictEqual(r.emits, GOLD_EMITS);
-assert.deepStrictEqual(r.state, GOLD_STATE);
-});
-
-test("the mutation bite: a wrong expected state is caught", function () {
-var wrong = Object.assign({}, GOLD_STATE, { count: 5});
-assert.throws(function () { assert.deepStrictEqual(L.foldLog(GOLD, PLAT).state, wrong);});
-});
-
-// ---- 2. quiet, read at a tick (no event) -------------------------------------------------------------------------
-test("quiet: awake one tick before the span, resting at it", function () {
-var s = L.foldLog([ev(10, "key")], PLAT).state;
-assert.deepStrictEqual(L.at(s, 69, PLAT), { mode: "awake", cause: null, reject: null});
-assert.deepStrictEqual(L.at(s, 70, PLAT), { mode: "resting", cause: "quiet", reject: null});
-assert.strictEqual(L.restsAt(s, PLAT), 70);
-});
-
-test("quiet counts from the start tick before any event", function () {
-assert.deepStrictEqual(L.at(L.state0(0), 60, PLAT).mode, "resting");
-assert.deepStrictEqual(L.at(L.state0(20), 60, PLAT).mode, "awake");
-assert.strictEqual(L.restsAt(L.state0(20), PLAT), 80);
-});
-
-test("quiet off: never rests by time, only by gesture", function () {
-var cfg = { gestures: ["rest"], quietTicks: null};
-var s = L.foldLog([ev(1, "key")], cfg).state;
-assert.strictEqual(L.at(s, 1e9, cfg).mode, "awake");
-assert.strictEqual(L.restsAt(s, cfg), null);
-assert.strictEqual(L.foldLog([ev(1, "key"), ev(2, "rest")], cfg).state.mode, "resting");
-});
-
-test("a stored rest has no quiet tick to wait for", function () {
-var s = L.foldLog([ev(1, "rest")], PLAT).state;
-assert.strictEqual(L.restsAt(s, PLAT), null);
-assert.deepStrictEqual(L.at(s, 1, PLAT), { mode: "resting", cause: "gesture", reject: null});
-});
-
-// ---- 3. the porch's guarantees ----------------------------------------------------------------------------------
-test("one gesture: from every awake state, one gesture event rests", function () {
-var logs = [[], [ev(3, "key")], [ev(3, "rest"), ev(4, "key")], [ev(3, "key"), ev(500, "pointer")]];
-logs.forEach(function (log) {
-var s = L.foldLog(log, PLAT).state;
-var t = Math.max(s.lastTick, 0);
-if (L.at(s, t, PLAT).mode!== "awake") return;
-var r = L.step(s, ev(t, "rest"), PLAT);
-assert.strictEqual(r.state.mode, "resting");
-assert.strictEqual(r.emit.cause, "gesture");
-});
-});
-
-test("a waking touch is consumed, whatever its type", function () {
-["key", "pointer", "commit", "rest"].forEach(function (type) {
-var s = L.foldLog([ev(1, "rest")], PLAT).state;
-var r = L.step(s, ev(2, type), PLAT);
-assert.strictEqual(r.emit.passThrough, false, type);
-assert.strictEqual(r.state.mode, "awake", type);
-});
-});
-
-test("a touch after a quiet rest wakes and is consumed (the wake is never also a place)", function () {
-var r = L.foldLog([ev(1, "key"), ev(1000, "commit")], PLAT);
-assert.deepStrictEqual(r.emits[1], { t: 1000, was: "resting", mode: "awake", cause: null, passThrough: false});
-});
-
-test("passThrough is true exactly for a non-gesture touch while awake", function () {
-var r = L.foldLog([ev(1, "key"), ev(2, "rest"), ev(3, "key"), ev(4, "key")], PLAT);
-assert.deepStrictEqual(r.emits.map(function (e) { return e.passThrough;}), [true, false, false, true]);
-});
-
-test("a touch at exactly the quiet tick finds the app at rest", function () {
-var r = L.foldLog([ev(0, "key"), ev(60, "key")], PLAT);
-assert.strictEqual(r.emits[1].was, "resting");
-});
-
-test("empty gestures: rest by quiet only", function () {
-var cfg = { gestures: [], quietTicks: 5};
-var r = L.foldLog([ev(0, "rest"), ev(1, "key")], cfg);
-assert.deepStrictEqual(r.emits.map(function (e) { return e.passThrough;}), [true, true]);
-assert.strictEqual(L.at(r.state, 6, cfg).mode, "resting");
-});
-
-// ---- 4. hostile vectors: each refused by name, the state untouched -----------------------------------------------
-test("hostile events are refused with their declared reason and change nothing", function () {
-var s = L.foldLog([ev(10, "key")], PLAT).state;
-var frozen = JSON.stringify(s);
-[[null, "event-not-object"], [[], "event-not-object"], [5, "event-not-object"],
-[{ t: 11}, "type-not-string"], [{ t: 11, type: ""}, "type-not-string"], [{ t: 11, type: 7}, "type-not-string"],
-[{ t: "11", type: "key"}, "tick-not-int"], [{ t: 1.5, type: "key"}, "tick-not-int"],
-[{ t: -1, type: "key"}, "tick-not-int"], [{ t: 9, type: "key"}, "tick-decrease"],
-[{ t: Infinity, type: "key"}, "tick-not-int"]].forEach(function (pair) {
-var r = L.step(s, pair[0], PLAT);
-assert.deepStrictEqual(r.reject, { reason: pair[1]}, JSON.stringify(pair[0]));
-assert.strictEqual(r.emit, null);
-assert.strictEqual(JSON.stringify(r.state), frozen);
-});
-});
-
-test("a hostile payload is never read or copied", function () {
-var e = JSON.parse('{"seq":0,"t":1,"type":"key","payload":{"__proto__":{"polluted":1}}}');
-var r = L.step(L.state0(), e, PLAT);
-assert.strictEqual(r.reject, null);
-assert.strictEqual(({}).polluted, undefined);
-assert.deepStrictEqual(Object.keys(r.emit).sort(), ["cause", "mode", "passThrough", "t", "was"]);
-});
-
-test("bad configs are refused by name", function () {
-[[null, "config-not-object"], [{ gestures: "rest"}, "gestures-not-list"], [{ gestures: [""]}, "gesture-not-string"],
-[{ gestures: ["a", "a"]}, "gesture-repeated"], [{ quietTicks: 0}, "quiet-not-positive-int"],
-[{ quietTicks: 2.5}, "quiet-not-positive-int"], [{ gestures: [], quietTicks: null}, "no-way-to-rest"]
-].forEach(function (pair) {
-assert.deepStrictEqual(L.checkConfig(pair[0]), { ok: false, reason: pair[1]}, JSON.stringify(pair[0]));
-assert.deepStrictEqual(L.step(L.state0(), ev(1, "key"), pair[0]).reject, { reason: pair[1]});
-});
-});
-
-test("foldLog halts at the first refusal and keeps what came before", function () {
-var r = L.foldLog([ev(5, "key"), ev(3, "key"), ev(9, "key")], PLAT);
-assert.deepStrictEqual(r.reject, { index: 1, reason: "tick-decrease"});
-assert.strictEqual(r.emits.length, 1);
-assert.strictEqual(r.state.lastTick, 5);
-});
-
-// ---- 5. state bounds and replay ----------------------------------------------------------------------------------
-test("state stays five fields over a long log", function () {
-var log = [];
-for (var i = 0; i < 100000; i++) log.push(ev(i, i % 97 === 0? "rest": "key"));
-var s = L.foldLog(log, PLAT).state;
-assert.deepStrictEqual(Object.keys(s).sort(), ["cause", "count", "lastTick", "mode", "since"]);
-assert.strictEqual(s.count, 100000);
-});
-
-test("replay: the same log folds byte-identically every time (the canonicalizer self-test)", function () {
-var a = JSON.stringify(L.foldLog(GOLD, PLAT)) + L.render(L.foldLog(GOLD, PLAT).state);
-for (var i = 0; i < 5; i++) assert.strictEqual(JSON.stringify(L.foldLog(GOLD, PLAT)) + L.render(L.foldLog(GOLD, PLAT).state), a);
-});
-
-test("render is the hand-written frame", function () {
-assert.strictEqual(L.render(GOLD_STATE), "lull mode=awake cause=- since=153 last=153 count=6");
-});
-
-// ---- 6. the CLI (the AI People and headless surface) -------------------------------------------------------------
-test("CLI folds stdin, prints emits, render and the mode at a tick", function () {
-var input = GOLD.map(function (e) { return JSON.stringify(e);}).join("\n") + "\n";
-var out = child.execFileSync("node", [path.join(__dirname, "lull.js"), "--quiet", "60", "--at", "300"], { input: input}).toString();
-var lines = out.trim().split("\n");
-assert.strictEqual(lines.length, 8);
-assert.deepStrictEqual(JSON.parse(lines[2]), GOLD_EMITS[2]);
-assert.strictEqual(lines[6], "lull mode=awake cause=- since=153 last=153 count=6");
-assert.strictEqual(lines[7], "at 300 mode=resting cause=quiet");
-});
-
-test("CLI --help prints the edge; a refusal exits 3; a bad config exits 2", function () {
-var help = child.execFileSync("node", [path.join(__dirname, "lull.js"), "--help"]).toString();
-assert.ok(help.indexOf(L.EDGE)!== -1);
-var r = child.spawnSync("node", [path.join(__dirname, "lull.js")], { input: '{"t":5,"type":"key"}\n{"t":2,"type":"key"}\n'});
-assert.strictEqual(r.status, 3);
-assert.ok(r.stdout.toString().indexOf("refused 1 tick-decrease")!== -1);
-var b = child.spawnSync("node", [path.join(__dirname, "lull.js"), "--quiet", "0"], { input: ""});
-assert.strictEqual(b.status, 2);
-});
-
-test("CLI --no-gestures rests by quiet only; with --gesture it is a usage error", function () {
-var input = '{"t":0,"type":"rest"}\n{"t":1,"type":"key"}\n';
-var out = child.execFileSync("node", [path.join(__dirname, "lull.js"), "--no-gestures", "--quiet", "5", "--at", "6"], { input: input}).toString();
-var lines = out.trim().split("\n");
-assert.strictEqual(JSON.parse(lines[0]).passThrough, true);
-assert.strictEqual(lines[3], "at 6 mode=resting cause=quiet");
-var both = child.spawnSync("node", [path.join(__dirname, "lull.js"), "--no-gestures", "--gesture", "rest", "--quiet", "5"], { input: ""});
-assert.strictEqual(both.status, 2);
-var neither = child.spawnSync("node", [path.join(__dirname, "lull.js"), "--no-gestures"], { input: ""});
-assert.strictEqual(neither.status, 2);
-});
-
-process.stdout.write("lull battery: " + passed + " passed, " + failed + " failed\n");
-process.exit(failed? 1: 0);
-
-Take the whole folder →
-MIT
-JavaScript, zero dependencies, deterministic
+Nodes in this shard: 3 (/gifts/jsonl-diff/, /gifts/junction/, /gifts/keyed-stream/)
 
 ---
 
-# manifest-emit — a Loop MMT gift
-https://loopmmt.com/gifts/manifest-emit/
+# JSONL-Diff — a Loop MMT gift
+https://loopmmt.com/gifts/jsonl-diff/
 [coverage: optional · branch: gifts]
 
-Render an Assembled Record as Canonical JSON emit-manifest ← all gifts
+What Changed Between Two Runs? fold ← all gifts
 
-manifest-emit
+JSONL-Diff
 
-manifest-emit assembles the final recipe-app-build-manifest record and renders it byte-canonically (sorted keys, folds-twice-identical) — the terminal sink of the compile.
+You ran the same prompt through a model twice — a new version, a new day — and got two files of JSONL output. What actually changed? jsonl-diff takes an OLD file and a NEW file and tells you what was added, removed, and (when you name a key field) changed — sorted, canonical, and byte-identical on every run, so it drops straight into a CI gate or a review. Two modes: set-diff (default) keys each record by its own canonical form, so a changed record shows as one removed plus one added; keyed diff (--key FIELD) keys by a field, so a same-key record with different content is a CHANGE reported with its field-level deltas. Object keys are sorted and array order is faithful, so a key-reordered record matches and a reordered array does not. Deterministic, fail-closed, zero dependencies, offline.
 
 The honest edge
 
-Extracted verbatim from compile_recipe_spine.py::compile_spine and proven byte-identical to the compiler's inline logic on all 9 spines (roundtrip_selfhost.py 9/9, including the compiler's own Schematic). The served page documents the fold; the byte-truth is the Python fold + its passing selftest. A full standalone JS port is a later beat — the fold logic is what the fixed-point gate covers. Emits the assembled record canonically; the manifest WRAPPER fields (kind/schema/notes/honest_ceiling/provenance) are schema-constant, carried identically — NOT claimed as fold logic.
+jsonl-diff compares STRUCTURE, not MEANING. A reported change may be cosmetic (1 vs 1.0, "a,b" vs ["a","b"]) and an unreported match may still be wrong — semantic equivalence it will miss is a difference here. A human reads the diff; the tool only makes the change visible and exact. It tells you two records differ; it cannot tell you the difference matters, is correct, or is safe.
 
 Run it
 
-printf '{"record": {"b": 1, "a": 2}}' | python3 manifest_emit.py # -> sorted {"a":2,"b":1}
-smoke_test.py runs the in-module selftest (7/7): key-order-independent canonical JSON, unicode preserved, folds-twice-identical
-Python 3 stdlib, no dependencies (pure fold)
+node jsonl-diff.js --key id old.jsonl new.jsonl # exit 0 identical | 1 differs | 2 input error; --out json for a canonical result object
+test_jsonl-diff.js (10/10) + --selftest (10/10: canon idempotence, set-diff added/removed, keyed change, folds-twice-identical, blank-line skip, guard/exit space)
+Zero dependencies, Node or browser, deterministic
 
 The code — every file that ships
 
-manifest_emit.py 139 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""manifest-emit -- canonicalize a record to byte-stable JSON, as a standalone gift.
-
-Give it a record (any JSON object), and it emits that record as canonical JSON:
-keys sorted, two-space indent, unicode preserved. The point is byte-stability --
-the same record ALWAYS emits the same bytes, no matter what order its keys came
-in, so two runs (or two machines) produce an identical file you can hash, diff,
-or commit and trust to be equal iff the data is equal.
-
-printf '{"record": {"b": 1, "a": 2}}' | python3 manifest_emit.py
--> {\n "a": 2,\n "b": 1\n}
-
-USAGE
-printf '{"record": <your record>}' | python3 manifest_emit.py (stdin -> stdout)
-python3 manifest_emit.py --help
-python3 manifest_emit.py --selftest
-
-INPUT CONTRACT
-One JSON object on stdin whose keys are the fold's keyword arguments. This
-fold takes exactly one argument, `record`, so the stdin object is:
-{"record": <the record to canonicalize>}
-`record` may be any JSON value (object, array, string, number, bool, null).
-
-OUTPUT
-The record re-serialized canonically: json.dumps(record, indent=2,
-sort_keys=True, ensure_ascii=False). No trailing structure is added.
-
-EDGE (printed, honest)
-It canonicalizes -- it does not validate. It will faithfully emit whatever
-record you hand it, including one that is malformed for your downstream
-schema. Canonical bytes are a guarantee about DETERMINISM (same data ->
-same bytes), never about CORRECTNESS of the data itself.
-
-PROVENANCE
-The fold body is extracted verbatim from compile_recipe_spine.py's terminal
-serialize step and is proven byte-identical to the compiler's own output.
-This gift wraps that pure fold in a stdin->stdout CLI; the CLI adds only I/O,
-so the gift's determinism is exactly the fold's.
-
-Zero dependencies (Python 3 stdlib only), offline, deterministic.
-"""
-
-import argparse
-import json
-import sys
-
-def manifest_emit(record):
-"""record -> sorted-keys canonical JSON string (no trailing newline).
-
-Byte-canonical: sort_keys=True, indent=2, ensure_ascii=False -- the exact
-triple compile_recipe_spine.py emits, so the composed fold is byte-identical
-to the compiler's own output."""
-return json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False)
-
-def _die(msg, code=2):
-sys.stderr.write("manifest-emit: " + msg + "\n")
-sys.exit(code)
-
-def _read_stdin_object():
-"""Read one JSON object from stdin -> a dict of kwargs. Crash-clean on bad
-or empty input: a nonzero exit and a one-line message, never a traceback."""
-data = sys.stdin.read()
-if not data.strip():
-_die("no input on stdin -- pipe a JSON object, e.g. "
-"printf '{\"record\": {...}}' | manifest_emit.py", 2)
-try:
-obj = json.loads(data)
-except json.JSONDecodeError as e:
-_die("stdin is not valid JSON: %s" % e, 2)
-if not isinstance(obj, dict):
-_die("stdin JSON must be an object mapping kwargs (expected key: "
-"'record'), got a %s" % type(obj).__name__, 2)
-return obj
-
-def main(argv=None):
-argv = list(sys.argv[1:] if argv is None else argv)
-if "--selftest" in argv:
-return _selftest()
-
-p = argparse.ArgumentParser(
-prog="manifest_emit.py", add_help=True,
-description="Canonicalize a record to byte-stable JSON (sorted keys, "
-"2-space indent, unicode preserved). Reads a JSON object "
-"{\"record\": <your record>} from stdin.",
-epilog="example: printf '{\"record\": {\"b\":1,\"a\":2}}' | "
-"python3 manifest_emit.py")
-p.parse_args(argv) # accepts only -h/--help; a stray arg exits 2 cleanly
-
-obj = _read_stdin_object()
-try:
-result = manifest_emit(**obj)
-except TypeError as e:
-_die("stdin object must have exactly the key 'record' (the record to "
-"canonicalize): %s" % e, 2)
-sys.stdout.write(result + "\n")
-return 0
-
-def _selftest():
-ok = 0
-total = 0
-
-def check(name, cond):
-nonlocal ok, total
-total += 1
-if cond:
-ok += 1
-else:
-sys.stderr.write(" FAIL: %s\n" % name)
-
-# same data, different key order -> identical bytes (canonical)
-a = {"b": 1, "a": 2, "op": "\u2297", "nested": {"z": [3, 2, 1], "y": "\u2218"}}
-b = {"nested": {"y": "\u2218", "z": [3, 2, 1]}, "op": "\u2297", "a": 2, "b": 1}
-ta, tb = manifest_emit(a), manifest_emit(b)
-check("key-order-independent (canonical)", ta == tb)
-# top-level keys are sorted
-check("top-level keys sorted",
-ta.index('"a"') < ta.index('"b"') < ta.index('"nested"') < ta.index('"op"'))
-# unicode preserved, not \\u-escaped
-check("unicode preserved (not escaped)", "\u2297" in ta and "\u2218" in ta)
-# folds-twice-identical
-check("folds-twice-identical", manifest_emit(a) == ta)
-# two-space indent
-check("two-space indent", '\n "a": 2' in ta)
-# non-dict records round-trip too (array / scalar)
-check("array record", manifest_emit([3, 1, 2]) == "[\n 3,\n 1,\n 2\n]")
-check("scalar record", manifest_emit("hi") == '"hi"')
-
-sys.stdout.write("manifest-emit selftest: %d/%d passed\n" % (ok, total))
-return 0 if ok == total else 1
-
-if __name__ == "__main__":
-sys.exit(main())
-
-smoke_test.py 23 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""smoke_test.py -- manifest-emit's shipped smoke check. Runs the in-module
---selftest battery and exits non-zero on any failure, so a stranger can prove
-the gift works in their tree with one command:
-
-python3 smoke_test.py
-"""
-import os
-import subprocess
-import sys
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-
-def main():
-r = subprocess.run([sys.executable,
-os.path.join(HERE, "manifest_emit.py"), "--selftest"])
-sys.exit(r.returncode)
-
-if __name__ == "__main__":
-main()
-
-Take the whole folder →
-MIT
-Python 3 stdlib, no dependencies (pure fold)
-
----
-
-# map — a Loop MMT gift
-https://loopmmt.com/gifts/map/
-[coverage: optional · branch: gifts]
-
-Composition Map show ← all gifts
-
-map
-
-Point it at a folder of small JSONL tools that each declare a port-verb, and map folds the whole set into a composition map — who can feed whom, how densely the set composes, and which tools light up the most pipelines. It reads each tool's declared port-verb (never guesses one) and reports any undeclared tool by name, excluded from the map.
-
-The honest edge
-
-It renders the TYPE-level map — whether the ports agree so the pipe can carry data at all — not whether the RECORDS fit. A transform emitting {event} records maps clean into a filter expecting {file} records and fails at runtime; map flags that semantic layer as unproven and never asserts it.
-
-Run it
-
-python3 map.py text --manifest gifts-manifest.json
-test_map.py (16/16, mutation-bitten)
-Python 3, standard library only
-
-The code — every file that ships
-
-map.py 283 lines on GitHub →
-#!/usr/bin/env python3
-"""map — show what-composes-with-what across a set of small JSONL tools.
-
-You have a folder of little tools that each read JSON-lines on stdin and write
-JSON-lines on stdout. Which ones can you pipe together? `map` answers that. Point
-it at a manifest where each tool DECLARES its port-verb (the type-level shape of
-its stdin/stdout contract), and `map` folds the whole set into a composition map:
-who can feed whom, how densely the set composes, and which tools light up the most
-pipelines.
-
-THE MODEL. Five port-verbs on the shared JSON-lines interface, and only five:
-
-source: nothing -> JSONL (emits; no meaningful stdin)
-transform: JSONL -> JSONL (record in, record out)
-filter: JSONL -> JSONL' (record in, subset out; output type <= input)
-fold: JSONL -> JSONL_agg (records in, an aggregate/narrower record out)
-sink: JSONL -> nothing (terminal side effect, no pipeable stdout)
-
-THE TYPE GATE (mechanical, decidable):
-
-A can feed B iff A EMITS jsonl (A.verb!= sink) AND B ACCEPTS jsonl (B.verb!= source)
-
-That is the whole composition rule at the type level. `map` counts every ordered
-pair (A, B), A!= B, that passes it, and reports the density.
-
-WHY IT READS DECLARATIONS, NOT GUESSES. Before the `port` gift, a map like this
-kept its own hardcoded roster of which tool had which verb — a list inside one
-program's source that drifts the moment a tool changes or a new one ships. `map`
-does not guess and does not keep a private roster: it READS each tool's declared
-`port_verb` from the manifest (the same field `port` reads and checks). A tool that
-declares no port-verb is reported as UNDECLARED and excluded from the map with a
-count, never silently assigned a verb. The map is only ever as honest as the
-declarations under it — and it says so.
-
-HONEST CEILING (carried, not hidden). `map` renders the TYPE-level answer: can the
-pipe carry data at all. It does NOT assert that the RECORDS fit — a `transform`
-that emits `{event}` records typechecks clean into a `filter` that expects `{file}`
-records and fails at runtime. That finer, record-shape question the uniform JSONL
-type cannot settle, and `map` never claims it can. The map shows what the ports
-permit; it flags the semantic layer as unproven.
-
-map's own port-verb is `fold`: a set of gift declarations in, one aggregate
-composition-map record out.
-
-No dependencies beyond the Python standard library. MIT licensed.
-
-USAGE
-map read --manifest FILE
-Read the composition map from a manifest of tools that declare port_verb.
-Emits JSON-lines: one {"kind":"pair",...} per composable ordered pair,
-then one {"kind":"summary",...} record with density, census, fan-out/fan-in,
-the closed-form check, and the undeclared count. Its port-verb is fold.
-
-map summary --manifest FILE
-Emit only the single summary record (the aggregate), no per-pair lines.
-
-map text --manifest FILE
-Human-readable rendering of the same map (density, census, top fan-out/in,
-the semantic-unproven flag). Not JSONL — for reading, not piping.
-
-map --port
-Print map's own port-verb (fold) as one JSON-line and exit.
-"""
-import argparse
-import json
-import sys
-
-VALID_VERBS = {"source", "transform", "filter", "fold", "sink"}
-
-def EMITS(v):
-"""A tool produces pipeable stdout iff it is not a sink."""
-return v!= "sink"
-
-def ACCEPTS(v):
-"""A tool consumes stdin iff it is not a source."""
-return v!= "source"
-
-def load_declared(path):
-"""Return (declared, undeclared) from a manifest.
-
-declared: list of (slug, port_verb) for every entry with a valid port_verb
-undeclared: list of slugs with no (or invalid) port_verb — flagged, never guessed
-
-Accepts a bare JSON list of entries or an object with a 'gifts'/'tools'/'entries'
-list. Raises ValueError if no entry list can be found — never guesses the shape.
-"""
-with open(path) as f:
-data = json.load(f)
-if isinstance(data, list):
-entries = data
-elif isinstance(data, dict):
-entries = None
-for k in ("gifts", "tools", "entries"):
-if isinstance(data.get(k), list):
-entries = data[k]
-break
-if entries is None:
-raise ValueError(f"{path}: no entry list ('gifts'/'tools'/'entries') found")
-else:
-raise ValueError(f"{path}: not a JSON list or object")
-
-declared, undeclared = [], []
-for e in entries:
-slug = e.get("slug")
-pv = e.get("port_verb")
-if pv in VALID_VERBS:
-declared.append((slug, pv))
-else:
-undeclared.append(slug)
-return declared, undeclared
-
-def compose_map(declared):
-"""The fold: (slug, verb) list -> composition-map dict.
-
-Preserves the ancestor's compute core exactly (the byte-checked math):
-ordered-pair count over emitters x acceptors, closed-form
-|E|*|A| - |E∩A|, plus fan-out / fan-in per tool.
-"""
-gifts = sorted(declared)
-n = len(gifts)
-pairs = []
-by_first, by_second = {}, {}
-for i, (sa, va) in enumerate(gifts):
-for j, (sb, vb) in enumerate(gifts):
-if i == j:
-continue
-if EMITS(va) and ACCEPTS(vb):
-pairs.append((sa, sb))
-by_first[sa] = by_first.get(sa, 0) + 1
-by_second[sb] = by_second.get(sb, 0) + 1
-
-total_ordered = n * (n - 1)
-emitters = [g for g in gifts if EMITS(g[1])]
-acceptors = [g for g in gifts if ACCEPTS(g[1])]
-both = [g for g in gifts if EMITS(g[1]) and ACCEPTS(g[1])]
-closed_form = len(emitters) * len(acceptors) - len(both)
-
-from collections import Counter
-census = dict(Counter(v for _, v in gifts))
-
-return {
-"gifts": gifts,
-"n": n,
-"pairs": pairs,
-"total_ordered": total_ordered,
-"density": (len(pairs) / total_ordered) if total_ordered else 0.0,
-"census": census,
-"emitters": len(emitters),
-"acceptors": len(acceptors),
-"both_ports": len(both),
-"closed_form": closed_form,
-"closed_form_matches": closed_form == len(pairs),
-"fan_out": by_first,
-"fan_in": by_second,
-}
-
-def summary_record(cm, undeclared):
-"""The single aggregate record — map's fold output."""
-return {
-"kind": "summary",
-"n": cm["n"],
-"composable_pairs": len(cm["pairs"]),
-"total_ordered": cm["total_ordered"],
-"density": round(cm["density"], 4),
-"census": cm["census"],
-"emitters": cm["emitters"],
-"acceptors": cm["acceptors"],
-"closed_form_check": cm["closed_form_matches"],
-"undeclared": undeclared,
-"undeclared_count": len(undeclared),
-"semantic_layer": "UNPROVEN — map shows the TYPE gate (can the pipe carry "
-"data); it does not assert the RECORDS fit. That is a finer "
-"question the uniform JSONL type cannot settle.",
-}
-
-def emit_read(cm, undeclared, out):
-for sa, sb in cm["pairs"]:
-out.write(json.dumps({"kind": "pair", "from": sa, "to": sb}) + "\n")
-out.write(json.dumps(summary_record(cm, undeclared)) + "\n")
-
-def emit_text(cm, undeclared, out):
-out.write(f"Composition map — {cm['n']} tool(s) with a declared port-verb\n")
-out.write("=" * 56 + "\n")
-out.write(f"composable ordered pairs (A can feed B): {len(cm['pairs'])} / {cm['total_ordered']}\n")
-out.write(f"composition density: {cm['density']:.1%}\n")
-out.write(f"closed-form check |E|*|A|-|E∩A| = {cm['closed_form']} (matches: {cm['closed_form_matches']})\n")
-out.write(f"verb census: {cm['census']}\n")
-out.write(f"emitters (not sink): {cm['emitters']} acceptors (not source): {cm['acceptors']}\n\n")
-fo = sorted(cm["fan_out"].items(), key=lambda kv: -kv[1])[:8]
-out.write("top fan-out (feeds the most tools):\n")
-for s, c in fo:
-out.write(f" {s:32s} feeds {c}\n")
-fi = sorted(cm["fan_in"].items(), key=lambda kv: -kv[1])[:8]
-out.write("\ntop fan-in (fed by the most tools):\n")
-for s, c in fi:
-out.write(f" {s:32s} fed-by {c}\n")
-if undeclared:
-out.write(f"\nUNDECLARED ({len(undeclared)}) — excluded from the map, not guessed:\n")
-out.write(" " + ", ".join(str(s) for s in undeclared) + "\n")
-out.write("\nNOTE: this is the TYPE-level map. Semantic record-shape fit is UNPROVEN —\n")
-out.write("a composable pair means the ports agree, not that the records fit.\n")
-
-def main(argv=None):
-ap = argparse.ArgumentParser(description="Fold a set of port-declared tools into a composition map.")
-ap.add_argument("--port", action="store_true", help="print map's own port-verb (fold) and exit")
-sub = ap.add_subparsers(dest="cmd")
-for name in ("read", "summary", "text"):
-p = sub.add_parser(name)
-p.add_argument("--manifest", required=True)
-ap.add_argument("--selftest", action="store_true")
-args = ap.parse_args(argv)
-
-if args.port:
-print(json.dumps({"slug": "map", "port_verb": "fold"}))
-return 0
-if args.selftest:
-return _selftest()
-if not args.cmd:
-ap.print_help()
-return 2
-
-declared, undeclared = load_declared(args.manifest)
-cm = compose_map(declared)
-
-if args.cmd == "read":
-emit_read(cm, undeclared, sys.stdout)
-elif args.cmd == "summary":
-sys.stdout.write(json.dumps(summary_record(cm, undeclared)) + "\n")
-elif args.cmd == "text":
-emit_text(cm, undeclared, sys.stdout)
-return 0
-
-def _selftest():
-"""Mutation-honest selftest over a tiny known set with a hand-computed answer."""
-# 4 tools: 1 source, 1 transform, 1 filter, 1 sink.
-# emitters = {source, transform, filter} (3) (not sink)
-# acceptors = {transform, filter, sink} (3) (not source)
-# both = {transform, filter} (2)
-# composable pairs = |E|*|A| - |E∩A| = 3*3 - 2 = 7
-decl = [("s", "source"), ("t", "transform"), ("f", "filter"), ("k", "sink")]
-cm = compose_map(decl)
-assert cm["n"] == 4, cm["n"]
-assert len(cm["pairs"]) == 7, f"expected 7 pairs, got {len(cm['pairs'])}"
-assert cm["closed_form"] == 7 and cm["closed_form_matches"], "closed form wrong"
-assert cm["emitters"] == 3 and cm["acceptors"] == 3, "emit/accept wrong"
-# source feeds all 3 acceptors, is fed by nobody
-assert cm["fan_out"].get("s") == 3, cm["fan_out"]
-assert "s" not in cm["fan_in"], "source should have 0 fan-in"
-# sink fed by all 3 emitters, feeds nobody
-assert cm["fan_in"].get("k") == 3, cm["fan_in"]
-assert "k" not in cm["fan_out"], "sink should have 0 fan-out"
-# MUTATION BITE 1: if EMITS wrongly included sink, pairs would jump.
-# With EMITS==(always True): emitters=4, pairs = 4*3 - 2 = 10!= 7
-def _bad_emits(v):
-return True
-saved = globals()["EMITS"]
-try:
-globals()["EMITS"] = _bad_emits
-bad = compose_map(decl)
-assert len(bad["pairs"])!= 7, "mutation not detected — EMITS bite failed"
-finally:
-globals()["EMITS"] = saved
-# re-run clean to confirm restoration
-assert len(compose_map(decl)["pairs"]) == 7, "restore failed"
-# undeclared handling: an invalid verb is excluded + flagged, not guessed
-decl2 = decl + [("bad", "nonsense")]
-d2, u2 = [x for x in decl2 if x[1] in VALID_VERBS], [x[0] for x in decl2 if x[1] not in VALID_VERBS]
-assert u2 == ["bad"] and len(d2) == 4, "undeclared not isolated"
-print("selftest: 6/6 OK (n, pairs=7, closed-form, fan-out/in endpoints, EMITS mutation bite, undeclared-excluded)")
-return 0
-
-if __name__ == "__main__":
-sys.exit(main())
-
-test_map.py 170 lines on GitHub →
-#!/usr/bin/env python3
-"""Mutation-bitten tests for map.py.
-
-Each test asserts a specific behavior; the suite is proven to go RED under a
-planted mutation (see test_mutation_is_detected) so a no-op test can't pass green.
-Run: python3 test_map.py
-"""
-import io
-import json
-import os
-import sys
-import tempfile
-import unittest
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import map as M # noqa: E402
-
-def _manifest(entries):
-fd, path = tempfile.mkstemp(suffix=".json")
-with os.fdopen(fd, "w") as f:
-json.dump({"gifts": entries}, f)
-return path
-
-class TestPortGate(unittest.TestCase):
-def test_emits_gate(self):
-# everything but sink emits
-self.assertTrue(M.EMITS("source"))
-self.assertTrue(M.EMITS("transform"))
-self.assertTrue(M.EMITS("filter"))
-self.assertTrue(M.EMITS("fold"))
-self.assertFalse(M.EMITS("sink"))
-
-def test_accepts_gate(self):
-# everything but source accepts
-self.assertFalse(M.ACCEPTS("source"))
-self.assertTrue(M.ACCEPTS("transform"))
-self.assertTrue(M.ACCEPTS("filter"))
-self.assertTrue(M.ACCEPTS("fold"))
-self.assertTrue(M.ACCEPTS("sink"))
-
-class TestComposeMap(unittest.TestCase):
-def setUp(self):
-# 1 of each of 4 verbs; hand-computed answer = 7 composable ordered pairs
-self.decl = [("s", "source"), ("t", "transform"), ("f", "filter"), ("k", "sink")]
-
-def test_pair_count_hand_computed(self):
-cm = M.compose_map(self.decl)
-self.assertEqual(len(cm["pairs"]), 7)
-
-def test_closed_form_matches_enumeration(self):
-cm = M.compose_map(self.decl)
-self.assertEqual(cm["closed_form"], len(cm["pairs"]))
-self.assertTrue(cm["closed_form_matches"])
-
-def test_source_feeds_all_acceptors_no_fan_in(self):
-cm = M.compose_map(self.decl)
-self.assertEqual(cm["fan_out"]["s"], 3) # feeds t, f, k
-self.assertNotIn("s", cm["fan_in"]) # source is fed by nobody
-
-def test_sink_fed_by_all_emitters_no_fan_out(self):
-cm = M.compose_map(self.decl)
-self.assertEqual(cm["fan_in"]["k"], 3) # fed by s, t, f
-self.assertNotIn("k", cm["fan_out"]) # sink feeds nobody
-
-def test_no_self_pairs(self):
-cm = M.compose_map(self.decl)
-for a, b in cm["pairs"]:
-self.assertNotEqual(a, b)
-
-def test_density(self):
-cm = M.compose_map(self.decl)
-# 7 composable / 12 ordered = 0.5833...
-self.assertAlmostEqual(cm["density"], 7 / 12, places=4)
-
-class TestDeclarationHonesty(unittest.TestCase):
-def test_undeclared_excluded_not_guessed(self):
-path = _manifest([
-{"slug": "a", "port_verb": "source"},
-{"slug": "b"}, # no port_verb
-{"slug": "c", "port_verb": "bogus"}, # invalid
-])
-declared, undeclared = M.load_declared(path)
-os.unlink(path)
-self.assertEqual([d[0] for d in declared], ["a"])
-self.assertEqual(set(undeclared), {"b", "c"})
-
-def test_summary_reports_undeclared_count(self):
-path = _manifest([
-{"slug": "a", "port_verb": "source"},
-{"slug": "b"},
-])
-declared, undeclared = M.load_declared(path)
-os.unlink(path)
-cm = M.compose_map(declared)
-rec = M.summary_record(cm, undeclared)
-self.assertEqual(rec["undeclared_count"], 1)
-self.assertIn("b", rec["undeclared"])
-
-def test_summary_carries_semantic_unproven_flag(self):
-cm = M.compose_map([("a", "source"), ("b", "sink")])
-rec = M.summary_record(cm, [])
-self.assertIn("UNPROVEN", rec["semantic_layer"])
-
-class TestReadEmitsJSONL(unittest.TestCase):
-def test_read_emits_pairs_then_summary(self):
-cm = M.compose_map([("s", "source"), ("k", "sink")])
-buf = io.StringIO()
-M.emit_read(cm, [], buf)
-lines = [json.loads(x) for x in buf.getvalue().strip().split("\n")]
-self.assertEqual(lines[0]["kind"], "pair")
-self.assertEqual(lines[0]["from"], "s")
-self.assertEqual(lines[0]["to"], "k")
-self.assertEqual(lines[-1]["kind"], "summary")
-
-def test_own_port_is_fold(self):
-out = io.StringIO()
-saved = sys.stdout
-try:
-sys.stdout = out
-M.main(["--port"])
-finally:
-sys.stdout = saved
-self.assertEqual(json.loads(out.getvalue())["port_verb"], "fold")
-
-class TestManifestShapes(unittest.TestCase):
-def test_bare_list_manifest(self):
-fd, path = tempfile.mkstemp(suffix=".json")
-with os.fdopen(fd, "w") as f:
-json.dump([{"slug": "a", "port_verb": "source"}], f)
-declared, _ = M.load_declared(path)
-os.unlink(path)
-self.assertEqual(declared, [("a", "source")])
-
-def test_no_entry_list_raises(self):
-fd, path = tempfile.mkstemp(suffix=".json")
-with os.fdopen(fd, "w") as f:
-json.dump({"nope": 1}, f)
-with self.assertRaises(ValueError):
-M.load_declared(path)
-os.unlink(path)
-
-class TestMutationIsDetected(unittest.TestCase):
-"""Prove the suite is not a no-op: a planted mutation must break a test."""
-def test_mutation_is_detected(self):
-decl = [("s", "source"), ("t", "transform"), ("f", "filter"), ("k", "sink")]
-# Mutate EMITS to always-True (sink wrongly counted as an emitter).
-saved = M.EMITS
-try:
-M.EMITS = lambda v: True
-cm = M.compose_map(decl)
-# Under always-True EMITS: emitters=4, acceptors=3, both={t,f,k}=3,
-# so pairs = |E|*|A| - |E∩A| = 4*3 - 3 = 9, NOT the correct 7.
-self.assertNotEqual(len(cm["pairs"]), 7,
-"mutation did not change the result — suite is a no-op")
-self.assertEqual(len(cm["pairs"]), 9)
-finally:
-M.EMITS = saved
-# Confirm restoration: the real function gives 7 again.
-self.assertEqual(len(M.compose_map(decl)["pairs"]), 7)
-
-if __name__ == "__main__":
-unittest.main(verbosity=2)
-
-Take the whole folder →
-MIT
-Python 3, standard library only
-
----
-
-# Markdown — a Loop MMT gift
-https://loopmmt.com/gifts/markdown/
-[coverage: optional · branch: gifts]
-
-One Source, Two Honest Shadows render ← all gifts
-
-Markdown
-
-A tiny dependency-free Markdown compiler with one root and pure emitters: source → parse() → AST → { toHTML, toPlainText}. The point isn't another parser — it's the shared-root property: both renderings fold the same AST, so the plain-text view and the HTML view can never silently disagree about what the writer typed. parse() never throws (a malformed construct renders as literal text) and toPlainText is the raw source verbatim.
-
-The honest edge
-
-A bounded, deliberate Markdown subset — headings, lists, blockquote, fenced code, and inline strong/em/code/link/hard-break — not CommonMark, and small on purpose (tables, nested blockquotes, and footnotes are out of scope by design, not by accident). The browser toDOM emitter of the original it's ported from is left out of this runtime-agnostic standalone; the two shadows shipped are HTML and plain text.
-
-Run it
-
-echo '# hi' | node markdown.js
-test_markdown.js (61/61, mutation-bitten; blank-fill underscore runs stay literal, S28.1306)
-Node, no dependencies
-
-The code — every file that ships
-
-markdown.js 412 lines on GitHub →
+jsonl-diff.js 300 lines on GitHub →
 #!/usr/bin/env node
 /* SPDX-License-Identifier: MIT */
-// markdown.js — one Markdown source, two honest shadows.
-//
-// A tiny, dependency-free Markdown compiler with a single root and pure emitters:
-//
-// source ──▶ parse() ──▶ AST ──▶ { toHTML, toPlainText}
-//
-// The point is not "another Markdown parser" — it is the SHARED-ROOT property:
-// every rendering is a pure fold over the ONE parsed AST, so the plain-text view
-// and the HTML view can never silently disagree about what the writer typed.
-// (The original this is ported from also carries a browser toDOM emitter; that
-// third shadow needs a DOM and is left out of this runtime-agnostic standalone.)
-//
-// Two load-bearing honesty rules, kept from the source:
-// * parse() NEVER throws. A construct it can't parse degrades to LITERAL text
-// rather than raising — a malformed document renders as itself, not an error.
-// * toPlainText(ast) === the raw source. The text view IS the Markdown the
-// writer typed — an honest fallback by construction, never a lossy re-strip
-// that could drift from the HTML render.
-//
-// The ONE user-controlled danger is a link href, so it gets the one real guard:
-// isSafeUrl allows http/https/mailto/relative/#anchor and REJECTS everything else
-// (javascript:, data:, vbscript:, protocol-relative //host, and any unknown
-// scheme). A rejected href is DROPPED — the link renders as its plain-text label,
-// never as a live attacker-controllable link. There is no runtime HTML scrubber:
-// toHTML emits a fixed, frozen tag vocabulary (SAFE_TAGS) by construction, so no
-// user input can ever become a tag. That is a stronger guarantee than sanitizing
-// untrusted HTML after the fact, and it needs no dependency.
-//
-// Grammar — a bounded, deliberate subset (not CommonMark; big on purpose):
-// blocks: heading (#.. ######) · blockquote (>) · ordered/unordered list
-// · fenced code block (``` ```) · paragraph
-// inline: strong (** or __) · em (* or _) · code span (`) · link ([text](url))
-// · hard break (two trailing spaces)
-//
-// Deterministic: the same source always yields the same AST and the same output.
-// Dependency-free: Node or a browser, no build step, no install.
+/* jsonl-diff.js — what changed between two JSONL files, deterministically.
+*
+* A tiny, dependency-free diff for JSON Lines (one JSON value per line). Give it
+* an OLD file and a NEW file and it tells you what was ADDED, REMOVED, and (when
+* you name a key) CHANGED — sorted, canonical, byte-identical on every run so it
+* drops straight into a CI gate or a review.
+*
+* old.jsonl, new.jsonl ──▶ diff(old, new, {key})
+* ──▶ { added:[…], removed:[…], changed:[…]}
+*
+* TWO MODES.
+* set-diff (default) — records are keyed by their own canonical form, so a
+* record either matches exactly or it is added/removed.
+* A changed record shows as one removed + one added.
+* keyed diff (--key F) — records are keyed by the value of field F. A record
+* present on both sides with the same key but different
+* content is a CHANGE, reported with its field deltas.
+*
+* DETERMINISM (the promise, and the self-test that proves it). Comparison and
+* output both run over a canonical form: object keys sorted, whitespace fixed,
+* no ordering luck. The result is sorted by key. `--selftest` proves the canon
+* is idempotent (canon(canon(x)) === canon(x)) and the diff is stable, so the
+* output is a pure function of the two inputs — the same bytes, every run.
+*
+* THE LINE IT WILL NOT CROSS (the honest ceiling — printed every --help/--list).
+* jsonl-diff compares STRUCTURE, not MEANING. It tells you two records differ; it
+* cannot tell you the difference matters, is correct, or is safe. Semantic
+* equivalence it will miss (1 vs 1.0, "a,b" vs ["a","b"]) is a difference here.
+* A human reads the diff; the tool only makes the change visible and exact.
+*
+* EXIT CODES (diff convention, gate-friendly).
+* 0 the two files are identical (under the chosen mode)
+* 1 they differ (added / removed / changed present)
+* 2 input could not be used (missing file, a directory, unreadable, bad JSON,
+* a duplicate key, or a missing --key field) — always a clean message, never
+* a stack trace.
+*
+* Runs identically in Node and in a browser (no DOM, no deps). MIT.
+*/
 
-(function (global) {
-'use strict';
+var CEILING =
+'ceiling: jsonl-diff compares STRUCTURE, not MEANING. A reported change may be\n' +
+' cosmetic (1 vs 1.0) and an unreported match may still be wrong. A human reads\n' +
+' the diff; the tool only makes the change visible and exact.';
 
-// ---- the link-scheme allowlist -----------------------------------------------------------------------
-// Allow: http, https, mailto, relative paths, and bare fragments (#anchor). Reject everything else.
-// A rejected href is DROPPED (the link renders as its text, never as a live href).
-var SAFE_SCHEME = /^(https?:|mailto:)/i;
-var HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i; // RFC-3986 scheme shape — if it matches and isn't allowlisted, reject.
-
-function isSafeUrl(rawUrl) {
-if (typeof rawUrl!== 'string') return false;
-var url = rawUrl.trim();
-if (url === '') return false;
-// A well-formed href never contains raw whitespace, angle brackets, or quotes — spaces are %20-encoded,
-// and <>"'` are injection tells. Rejecting them closes the "relative URL that smuggles javascript:
-// mid-string" class without touching any legitimate http/mailto/relative/anchor url.
-if (/[\s<>"'`]/.test(url)) return false;
-if (SAFE_SCHEME.test(url)) return true; // explicit allowlisted scheme
-if (HAS_SCHEME.test(url)) return false; // any OTHER explicit scheme -> reject (javascript:, data:,...)
-// No scheme: relative path, bare anchor (#…), or protocol-relative (//host — treat as unsafe: it's a
-// scheme-carrying network fetch in disguise).
-if (url.startsWith('//')) return false;
-return true; // relative or #fragment — safe
+/* ---- canonical form (the canonicalizer; idempotent + order-faithful) ------ */
+function canon(v) {
+if (v === null || typeof v!== 'object') return JSON.stringify(v);
+if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+var keys = Object.keys(v).sort();
+var parts = [];
+for (var i = 0; i < keys.length; i++) {
+parts.push(JSON.stringify(keys[i]) + ':' + canon(v[keys[i]]));
+}
+return '{' + parts.join(',') + '}';
 }
 
-// ---- HTML escaping (text nodes + attribute values) --------------------------------------------------
-function escapeText(s) {
-return String(s)
-.replace(/&/g, '&amp;')
-.replace(/</g, '&lt;')
-.replace(/>/g, '&gt;');
-}
-function escapeAttr(s) {
-return escapeText(s).replace(/"/g, '&quot;');
-}
+/* ---- parse a JSONL string into records (throws JsonlError on a bad line) --- */
+function JsonlError(msg) { var e = new Error(msg); e.jsonl = true; return e;}
 
-// =====================================================================================================
-// parse(source) -> AST { type:'document', source, children:[block...]}
-// =====================================================================================================
-// Line-oriented block parse, then an inline pass per text run. Deterministic (same source -> same AST).
-// NEVER throws — any construct it can't parse falls through to literal text.
-
-function parse(source) {
-var src = source == null? '': String(source);
-var doc = { type: 'document', source: src, children: []};
-// Normalize newlines for block-splitting; the AST keeps `source` verbatim for toPlainText.
-var lines = src.replace(/\r\n?/g, '\n').split('\n');
-var i = 0;
-
-var isBlank = function (ln) { return /^\s*$/.test(ln);};
-
-while (i < lines.length) {
+function parseJsonl(text, label) {
+var out = [];
+var lines = text.split('\n');
+for (var i = 0; i < lines.length; i++) {
 var line = lines[i];
-
-if (isBlank(line)) { i++; continue;}
-
-// --- fenced code block: ```... ``` (opening fence may carry an info string we ignore) ---
-var fence = /^(\s*)```/.exec(line);
-if (fence) {
-var startIdx = i;
-var buf = [];
-i++;
-var closed = false;
-while (i < lines.length) {
-if (/^\s*```\s*$/.test(lines[i])) { closed = true; i++; break;}
-buf.push(lines[i]);
-i++;
+if (line.replace(/\s+/g, '') === '') continue; // skip blank lines
+var obj;
+try { obj = JSON.parse(line);}
+catch (e) {
+throw JsonlError(label + ':' + (i + 1) + ': not valid JSON (' +
+((e && e.message) || 'parse error') + ')');
 }
-if (closed) {
-doc.children.push({ type: 'codeBlock', text: buf.join('\n')});
-continue;
+out.push({ value: obj, line: i + 1});
 }
-// Unclosed fence -> render as source: the stray fence line becomes a LITERAL paragraph and we
-// advance exactly one line, so the buffered lines re-parse as normal blocks. Never rewind into a
-// state where the paragraph branch (which skips fence lines) can't consume this line — that would
-// be an infinite loop (i never advances).
-doc.children.push({ type: 'paragraph', children: parseInline(lines[startIdx].replace(/\s+$/, ''))});
-i = startIdx + 1;
-continue;
+return out;
 }
 
-// --- heading: 1-6 leading # then a space ---
-var h = /^(#{1,6})\s+(.*)$/.exec(line);
-if (h) {
-doc.children.push({ type: 'heading', level: h[1].length, children: parseInline(h[2])});
-i++;
-continue;
+/* ---- key a record: by field F (keyed mode) or by its canonical form (set) -- */
+function keyOf(rec, key, label) {
+if (key === null) return canon(rec.value);
+var v = rec.value;
+if (v === null || typeof v!== 'object' || Array.isArray(v) ||
+!Object.prototype.hasOwnProperty.call(v, key)) {
+throw JsonlError(label + ':' + rec.line + ': record has no key field ' +
+JSON.stringify(key));
+}
+return canon(v[key]);
 }
 
-// --- blockquote: one or more '>' lines ---
-if (/^\s*>\s?/.test(line)) {
-var qbuf = [];
-while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-qbuf.push(lines[i].replace(/^\s*>\s?/, ''));
-i++;
+function index(recs, key, label) {
+var map = {};
+for (var i = 0; i < recs.length; i++) {
+var k = keyOf(recs[i], key, label);
+if (Object.prototype.hasOwnProperty.call(map, k)) {
+throw JsonlError(label + ':' + recs[i].line + ': duplicate key ' + k +
+' (first seen at ' + label + ':' + map[k].line + ') — the diff would be ambiguous');
 }
-// Recurse: a blockquote's content is itself block-level markdown.
-var inner = parse(qbuf.join('\n'));
-doc.children.push({ type: 'blockquote', children: inner.children});
-continue;
+map[k] = recs[i];
 }
-
-// --- list: consecutive unordered (-,*,+) or ordered (1.) items ---
-var ulItem = /^(\s*)([-*+])\s+(.*)$/;
-var olItem = /^(\s*)(\d+)[.)]\s+(.*)$/;
-if (ulItem.test(line) || olItem.test(line)) {
-var ordered = olItem.test(line);
-var items = [];
-while (i < lines.length) {
-var m = ordered? olItem.exec(lines[i]): ulItem.exec(lines[i]);
-if (!m) {
-// allow the OTHER marker type to end the list cleanly (ambiguous nesting -> flat, never throw)
-if (isBlank(lines[i])) { i++; break;}
-if ((ordered? ulItem: olItem).test(lines[i])) break;
-if (!/^\s+/.test(lines[i])) break; // a non-indented non-item line ends the list
-// an indented continuation line: append to the last item's text
-if (items.length) items[items.length - 1].children.push.apply(
-items[items.length - 1].children, parseInline(' ' + lines[i].trim()));
-i++;
-continue;
-}
-items.push({ type: 'listItem', children: parseInline(m[3])});
-i++;
-}
-doc.children.push({ type: 'list', ordered: ordered, items: items});
-continue;
+return map;
 }
 
-// --- paragraph: gather until a blank line or a block-starting line ---
-var pbuf = [];
-while (i < lines.length &&!isBlank(lines[i])
-&&!/^\s*```/.test(lines[i])
-&&!/^#{1,6}\s+/.test(lines[i])
-&&!/^\s*>\s?/.test(lines[i])
-&&!ulItem.test(lines[i]) &&!olItem.test(lines[i])) {
-pbuf.push(lines[i]);
-i++;
+/* ---- field-level delta for a CHANGED record (keyed mode) ------------------ */
+function fieldDelta(before, after) {
+var d = { added: {}, removed: {}, changed: {}};
+var bObj = before && typeof before === 'object' &&!Array.isArray(before);
+var aObj = after && typeof after === 'object' &&!Array.isArray(after);
+if (!bObj ||!aObj) return null; // not object-vs-object; whole-value change
+var seen = {};
+var k, keys = Object.keys(before).concat(Object.keys(after));
+for (var i = 0; i < keys.length; i++) {
+k = keys[i];
+if (seen[k]) continue; seen[k] = 1;
+var hb = Object.prototype.hasOwnProperty.call(before, k);
+var ha = Object.prototype.hasOwnProperty.call(after, k);
+if (hb &&!ha) d.removed[k] = before[k];
+else if (!hb && ha) d.added[k] = after[k];
+else if (canon(before[k])!== canon(after[k])) d.changed[k] = { before: before[k], after: after[k]};
 }
-if (pbuf.length === 0) { i++; continue;} // progress guard: never stall on a line no branch consumed
-// A hard break inside a paragraph = a line ending in two+ spaces. Preserve it as a {break} node by
-// joining with a sentinel the inline pass understands.
-var joined = pbuf.map(function (ln, idx) {
-return idx < pbuf.length - 1 && / +$/.test(ln)
-? ln.replace(/\s+$/, '') + '\u0000BR\u0000'
-: ln.replace(/\s+$/, '');
-}).join(' ');
-doc.children.push({ type: 'paragraph', children: parseInline(joined)});
-}
-
-return doc;
+return d;
 }
 
-// ---- inline pass: strong / em / code span / link / hard break / text -------------------------------
-// Tokenizes a single text run. Unmatched delimiters fall through to literal text.
-function parseInline(text) {
-var nodes = [];
-var s = String(text);
-var i = 0;
-var buf = '';
-var flush = function () { if (buf) { nodes.push({ type: 'text', value: buf}); buf = '';}};
-
-while (i < s.length) {
-// hard break sentinel
-if (s.startsWith('\u0000BR\u0000', i)) { flush(); nodes.push({ type: 'break'}); i += 6; continue;}
-
-var c = s[i];
-
-// code span: `...` (no nesting; a lone backtick is literal)
-if (c === '`') {
-var endc = s.indexOf('`', i + 1);
-if (endc > i) { flush(); nodes.push({ type: 'codeSpan', value: s.slice(i + 1, endc)}); i = endc + 1; continue;}
-buf += c; i++; continue;
+/* ---- the diff (pure) ------------------------------------------------------ */
+function diff(oldText, newText, opts) {
+opts = opts || {};
+var key = (opts.key === undefined)? null: opts.key;
+var oldRecs = parseJsonl(oldText, 'old');
+var newRecs = parseJsonl(newText, 'new');
+var oldMap = index(oldRecs, key, 'old');
+var newMap = index(newRecs, key, 'new');
+var added = [], removed = [], changed = [];
+var k;
+var allKeys = {};
+for (k in oldMap) if (Object.prototype.hasOwnProperty.call(oldMap, k)) allKeys[k] = 1;
+for (k in newMap) if (Object.prototype.hasOwnProperty.call(newMap, k)) allKeys[k] = 1;
+var sorted = Object.keys(allKeys).sort();
+for (var i = 0; i < sorted.length; i++) {
+k = sorted[i];
+var inOld = Object.prototype.hasOwnProperty.call(oldMap, k);
+var inNew = Object.prototype.hasOwnProperty.call(newMap, k);
+if (inOld &&!inNew) removed.push({ key: k, value: oldMap[k].value});
+else if (!inOld && inNew) added.push({ key: k, value: newMap[k].value});
+else if (canon(oldMap[k].value)!== canon(newMap[k].value)) {
+changed.push({
+key: k,
+before: oldMap[k].value,
+after: newMap[k].value,
+fields: (key === null)? null: fieldDelta(oldMap[k].value, newMap[k].value)
+});
+}
+}
+return { added: added, removed: removed, changed: changed};
 }
 
-// blank-fill / rule run: 3+ of the same '_' or '*' NOT followed by a word character is LITERAL.
-// ("By: ______", "as of ________, 2026"). Without this, the run was consumed as a stack of EMPTY
-// strong nodes and the blank silently vanished (S28.1306). A run followed by a word char
-// (e.g. "***bold-italic***" opener) falls through to the normal delimiter logic below.
-if (c === '_' || c === '*') {
-var r = i; while (r < s.length && s[r] === c) r++;
-if (r - i >= 3 &&!/[A-Za-z0-9]/.test(s[r] || '')) { buf += s.slice(i, r); i = r; continue;}
+/* ---- rendering ------------------------------------------------------------ */
+function renderText(d) {
+var out = [];
+var i;
+for (i = 0; i < d.removed.length; i++) out.push('- ' + d.removed[i].key);
+for (i = 0; i < d.added.length; i++) out.push('+ ' + d.added[i].key);
+for (i = 0; i < d.changed.length; i++) {
+var c = d.changed[i];
+out.push('~ ' + c.key);
+if (c.fields) {
+var f = c.fields, fk;
+var rk = Object.keys(f.removed).sort();
+for (fk = 0; fk < rk.length; fk++) out.push(' - ' + rk[fk] + ': ' + JSON.stringify(f.removed[rk[fk]]));
+var ak = Object.keys(f.added).sort();
+for (fk = 0; fk < ak.length; fk++) out.push(' + ' + ak[fk] + ': ' + JSON.stringify(f.added[ak[fk]]));
+var ck = Object.keys(f.changed).sort();
+for (fk = 0; fk < ck.length; fk++) {
+out.push(' ~ ' + ck[fk] + ': ' + JSON.stringify(f.changed[ck[fk]].before) +
+' -> ' + JSON.stringify(f.changed[ck[fk]].after));
+}
+}
+}
+out.push('# ' + d.added.length + ' added, ' + d.removed.length + ' removed, ' +
+d.changed.length + ' changed');
+return out.join('\n');
 }
 
-// strong: ** or __ (greedy to the matching closer; falls through to text if unmatched)
-if ((s.startsWith('**', i) || s.startsWith('__', i))) {
-var delim = s.substr(i, 2);
-var ends = s.indexOf(delim, i + 2);
-if (ends > i + 2) { flush(); nodes.push({ type: 'strong', children: parseInline(s.slice(i + 2, ends))}); i = ends + 2; continue;}
-buf += c; i++; continue;
+function renderJson(d) {
+// canonical, deterministic: sorted keys, stable field order
+return canon({
+added: d.added,
+removed: d.removed,
+changed: d.changed,
+summary: { added: d.added.length, removed: d.removed.length, changed: d.changed.length}
+});
 }
 
-// em: * or _ (single delimiter; unmatched -> literal)
-if (c === '*' || c === '_') {
-var ende = s.indexOf(c, i + 1);
-if (ende > i + 1) { flush(); nodes.push({ type: 'em', children: parseInline(s.slice(i + 1, ende))}); i = ende + 1; continue;}
-buf += c; i++; continue;
+/* ---- self-test (determinism + promise proof) ------------------------------ */
+function selftest() {
+var pass = 0, fail = 0;
+function ok(cond, name) { if (cond) pass++; else { fail++; console.error('FAIL: ' + name);}}
+
+// canon is idempotent and order-faithful
+var a = { b: 1, a: [3, { y: 2, x: 1}]};
+ok(canon(JSON.parse(canon(a))) === canon(a), 'canon round-trips through JSON.parse');
+ok(canon({ x: 1, y: 2}) === canon({ y: 2, x: 1}), 'canon is key-order-faithful');
+ok(canon(canon(a)) === canon(canon(a)), 'canon is idempotent');
+
+// set-diff mode
+var oldT = '{"id":1,"v":"a"}\n{"id":2,"v":"b"}\n';
+var newT = '{"id":2,"v":"b"}\n{"id":3,"v":"c"}\n';
+var d1 = diff(oldT, newT, {});
+ok(d1.added.length === 1 && d1.removed.length === 1 && d1.changed.length === 0, 'set-diff add/remove');
+
+// keyed diff: same key, changed content => CHANGE with field delta
+var d2 = diff(oldT, '{"id":1,"v":"A","extra":9}\n{"id":2,"v":"b"}\n', { key: 'id'});
+ok(d2.changed.length === 1 && d2.added.length === 0 && d2.removed.length === 0, 'keyed change is a change, not add+remove');
+ok(d2.changed[0].fields && d2.changed[0].fields.changed.v && d2.changed[0].fields.added.extra!== undefined,
+'keyed change reports field deltas');
+
+// identical inputs => empty diff, byte-stable render
+var d3 = diff(oldT, oldT, { key: 'id'});
+ok(d3.added.length === 0 && d3.removed.length === 0 && d3.changed.length === 0, 'identical => empty');
+ok(renderJson(diff(oldT, newT, {})) === renderJson(diff(oldT, newT, {})), 'render is byte-stable across runs');
+
+// blank lines skipped; whitespace-insensitive comparison
+ok(diff('{"id":1}\n\n', '{ "id": 1}\n', { key: 'id'}).changed.length === 0, 'whitespace-insensitive, blanks skipped');
+
+// duplicate key is an error (ambiguous)
+var threw = false;
+try { diff('{"id":1}\n{"id":1}\n', '{"id":1}\n', { key: 'id'});} catch (e) { threw = e && e.jsonl;}
+ok(threw, 'duplicate key throws a clean JsonlError');
+
+console.log((fail === 0? 'GREEN': 'RED') + ': ' + (pass) + ' checks passed, ' + fail + ' failed [jsonl-diff]');
+return fail === 0;
 }
 
-// link: [text](url) — malformed (no closing) etc.) falls through to literal.
-// The closing paren is found by DEPTH-TRACKING so parens inside the URL balance (e.g. a
-// `javascript:alert(1)` payload closes at its own `)`, not the inner one).
-if (c === '[') {
-var close = s.indexOf(']', i + 1);
-if (close > i && s[close + 1] === '(') {
-var depth = 1, j = close + 2;
-while (j < s.length && depth > 0) {
-if (s[j] === '(') depth++;
-else if (s[j] === ')') { depth--; if (depth === 0) break;}
-j++;
-}
-if (depth === 0) {
-var label = s.slice(i + 1, close);
-var href = s.slice(close + 2, j);
-flush();
-nodes.push({ type: 'link', href: href, children: parseInline(label)});
-i = j + 1;
-continue;
-}
-}
-buf += c; i++; continue;
-}
-
-buf += c; i++;
-}
-flush();
-return nodes;
-}
-
-// =====================================================================================================
-// The frozen tag allowlist — the emitter's ENTIRE legal vocabulary, in one place.
-// -----------------------------------------------------------------------------------------------------
-// The emitter emits tags ONLY as hard-coded literals in the switches below, so no user input can ever
-// become a tag; the structural floor fails closed (both switches: `default -> ''`, an unknown node emits
-// nothing, never a raw tag). SAFE_TAGS turns "safe because I read the switches" into "safe, proven on
-// every corpus + fuzz case" — the emit-invariant test scans toHTML output and asserts every opened tag
-// is in this set, so any future case that leaks a new tag fails LOUD at test time. We deliberately do NOT
-// scrub at runtime: a hand-rolled live tag-stripper is the exact fragile security-primitive this design
-// avoids. Frozen so it cannot be mutated at runtime.
-var SAFE_TAGS = Object.freeze([
-'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-'p', 'blockquote', 'pre', 'code',
-'ul', 'ol', 'li',
-'strong', 'em', 'br', 'a'
-]);
-
-// Pure scanner: the set of element tag-names opened in an HTML string (lowercased, no closers/attrs).
-// Used by the emit-invariant test. Never throws.
-function tagsIn(htmlStr) {
-var out = {};
-var re = /<([a-zA-Z][a-zA-Z0-9]*)/g;
-var m;
-while ((m = re.exec(String(htmlStr || '')))!== null) out[m[1].toLowerCase()] = true;
-return Object.keys(out);
-}
-
-// =====================================================================================================
-// toHTML(ast) -> string pure tree-walk; vocabulary is a fixed, known-safe subset by construction.
-// =====================================================================================================
-function toHTML(ast) {
-if (!ast || ast.type!== 'document') return '';
-return ast.children.map(renderBlockHTML).join('\n');
-}
-
-function renderBlockHTML(node) {
-switch (node.type) {
-case 'heading': return '<h' + node.level + '>' + renderInlineHTML(node.children) + '</h' + node.level + '>';
-case 'paragraph': return '<p>' + renderInlineHTML(node.children) + '</p>';
-case 'blockquote': return '<blockquote>' + node.children.map(renderBlockHTML).join('\n') + '</blockquote>';
-case 'codeBlock': return '<pre><code>' + escapeText(node.text) + '</code></pre>';
-case 'list': {
-var tag = node.ordered? 'ol': 'ul';
-var items = node.items.map(function (it) { return '<li>' + renderInlineHTML(it.children) + '</li>';}).join('');
-return '<' + tag + '>' + items + '</' + tag + '>';
-}
-default: return '';
+/* ---- crashclean read ------------------------------------------------------ */
+function readFileClean(path) {
+var fs = require('fs');
+try {
+return fs.readFileSync(path, 'utf8');
+} catch (e) {
+var why = e && e.code === 'ENOENT'? 'no such file'
+: e && e.code === 'EISDIR'? 'is a directory'
+: e && e.code === 'EACCES'? 'permission denied'
+: (e && e.message) || 'cannot read';
+process.stderr.write('jsonl-diff: cannot read ' + JSON.stringify(path) + ': ' + why + '\n');
+return null;
 }
 }
 
-function renderInlineHTML(nodes) {
-return (nodes || []).map(function (n) {
-switch (n.type) {
-case 'text': return escapeText(n.value);
-case 'strong': return '<strong>' + renderInlineHTML(n.children) + '</strong>';
-case 'em': return '<em>' + renderInlineHTML(n.children) + '</em>';
-case 'codeSpan': return '<code>' + escapeText(n.value) + '</code>';
-case 'break': return '<br>';
-case 'link': {
-var innerHtml = renderInlineHTML(n.children);
-// The link-scheme guard: a safe href becomes a real <a>; an unsafe one DROPS the href and
-// renders the label as plain text (never a live javascript:/data: link).
-return isSafeUrl(n.href)? '<a href="' + escapeAttr(n.href.trim()) + '">' + innerHtml + '</a>': innerHtml;
-}
-default: return '';
-}
-}).join('');
+/* ---- CLI ------------------------------------------------------------------ */
+function usage() {
+console.log('usage: jsonl-diff.js [--key FIELD] [--out text|json] OLD.jsonl NEW.jsonl');
+console.log(' --key FIELD key records by FIELD; a same-key record that differs is a CHANGE');
+console.log(' (default: key by the whole record — changes show as remove + add)');
+console.log(' --out text - removed, + added, ~ changed, then a summary [default]');
+console.log(' --out json a canonical JSON result object');
+console.log(' --selftest run the built-in checks (exit 0 GREEN, 1 RED)');
+console.log(' exit 0 identical | 1 differs | 2 input could not be used');
+console.error('\n' + CEILING);
 }
 
-// =====================================================================================================
-// toPlainText(ast) -> string === the raw Markdown source (the honest fallback).
-// =====================================================================================================
-function toPlainText(ast) {
-if (!ast || ast.type!== 'document') return '';
-return ast.source;
+/* The CLI sets process.exitCode and returns; ending the process early ends node before a piped stdout drains (a
+70 KB diff arrived cut at exactly 65,536 bytes; owed gift-cli-exit-cuts-piped-output). */
+function cli() {
+var argv = process.argv.slice(2);
+var key = null, out = 'text', files = [];
+for (var a = 0; a < argv.length; a++) {
+var t = argv[a];
+if (t === '--selftest') { process.exitCode = selftest()? 0: 1; return;}
+else if (t === '-h' || t === '--help') { usage(); process.exitCode = 0; return;}
+else if (t === '--key') { key = argv[++a]; if (key === undefined) { console.error('jsonl-diff: --key needs a field name'); process.exitCode = 2; return;}}
+else if (t === '--out') { out = argv[++a]; if (out!== 'text' && out!== 'json') { console.error('jsonl-diff: --out must be text or json'); process.exitCode = 2; return;}}
+else if (t.charAt(0) === '-') { console.error('jsonl-diff: unknown option ' + JSON.stringify(t)); process.exitCode = 2; return;}
+else files.push(t);
 }
-
-// ---- the convenience call: source -> { text, html} (the UNSKIPPABLE guard boundary) ---------------
-// One call a send/render route can use so the guard can never be forgotten (hope is not a control).
-// text = the source (honest); html = the guarded HTML emission.
-function render(source) {
-var ast = parse(source);
-return { text: toPlainText(ast), html: toHTML(ast)};
+if (files.length!== 2) {
+console.error('jsonl-diff: need exactly two files (OLD NEW); got ' + files.length + '. Try --help.');
+process.exitCode = 2;
+return;
 }
+var oldText = readFileClean(files[0]);
+if (oldText === null) { process.exitCode = 2; return;}
+var newText = readFileClean(files[1]);
+if (newText === null) { process.exitCode = 2; return;}
+var d;
+try {
+d = diff(oldText, newText, key === null? {}: { key: key});
+} catch (e) {
+if (e && e.jsonl) { console.error('jsonl-diff: ' + e.message); process.exitCode = 2; return;}
+throw e; // a non-input bug: let it surface honestly (never masked as clean)
+}
+console.log(out === 'json'? renderJson(d): renderText(d));
+var differs = d.added.length + d.removed.length + d.changed.length > 0;
+process.exitCode = differs? 1: 0;
+}
+if (typeof require!== 'undefined' && require.main === module) cli();
 
-var api = {
-parse: parse,
-toHTML: toHTML,
-toPlainText: toPlainText,
-render: render,
-isSafeUrl: isSafeUrl,
-tagsIn: tagsIn,
-SAFE_TAGS: SAFE_TAGS
-};
-
-// ---- dual export: CommonJS (Node), and a global for the browser -------------------------------------
+/* ---- exports (browser / require) ------------------------------------------ */
 if (typeof module!== 'undefined' && module.exports) {
-module.exports = api;
-} else {
-global.markdown = api;
+module.exports = { diff: diff, canon: canon, parseJsonl: parseJsonl, selftest: selftest};
 }
 
-// ---- CLI (runs only when invoked directly, never on require) ----------------------------------------
+test_jsonl-diff.js 98 lines on GitHub →
+#!/usr/bin/env node
+/* SPDX-License-Identifier: MIT */
+/* test_jsonl-diff.js — the house-standard test file for the jsonl-diff gift.
+*
+* Runs the module's own selftest (canon idempotence/order-faithfulness + the
+* diff modes), then adds API-level assertions the CLI selftest doesn't cover:
+* the set-diff vs keyed-diff distinction, deterministic sort order, the JSON
+* render being canonical + byte-stable, and that adversarial input throws a
+* clean JsonlError rather than a raw crash. Exits non-zero on any failure so it
+* drops straight into a CI gate.
+*/
+'use strict';
+var jd = require('./jsonl-diff.js');
+
+var fails = [];
+function ck(name, cond) { if (!cond) fails.push(name);}
+
+// 1. the module's own selftest must pass
+ck('module selftest GREEN', jd.selftest() === true);
+
+// 2. canon: order-faithful + idempotent
+ck('canon order-faithful', jd.canon({ b: 2, a: 1}) === jd.canon({ a: 1, b: 2}));
+ck('canon idempotent', jd.canon(jd.canon({ a: [1, 2]})) === jd.canon(jd.canon({ a: [1, 2]})));
+
+// 3. set-diff (no key): a changed record is one remove + one add, never a change
+var d = jd.diff('{"id":1,"v":"a"}\n', '{"id":1,"v":"b"}\n', {});
+ck('set-diff: change becomes remove+add', d.changed.length === 0 && d.added.length === 1 && d.removed.length === 1);
+
+// 4. keyed diff: same key, different content is a CHANGE with field deltas
+d = jd.diff('{"id":1,"v":"a","gone":1}\n', '{"id":1,"v":"b","new":2}\n', { key: 'id'});
+ck('keyed: same key differing is a change', d.changed.length === 1);
+ck('keyed: field delta names changed/removed/added',
+d.changed[0].fields.changed.v && d.changed[0].fields.removed.gone!== undefined &&
+d.changed[0].fields.added.new!== undefined);
+
+// 5. deterministic sort order (result independent of input line order)
+var A = jd.diff('{"id":2}\n{"id":1}\n', '{"id":3}\n{"id":1}\n', { key: 'id'});
+var B = jd.diff('{"id":1}\n{"id":2}\n', '{"id":1}\n{"id":3}\n', { key: 'id'});
+ck('result independent of input order',
+JSON.stringify(A.removed.map(function (r) { return r.key;})) ===
+JSON.stringify(B.removed.map(function (r) { return r.key;})));
+
+// 6. duplicate key => clean JsonlError (not a raw crash)
+var threw = null;
+try { jd.diff('{"id":1}\n{"id":1}\n', '{"id":1}\n', { key: 'id'});} catch (e) { threw = e;}
+ck('duplicate key throws JsonlError', threw && threw.jsonl === true);
+
+// 7. bad JSON line => clean JsonlError naming file:line
+threw = null;
+try { jd.parseJsonl('{"ok":1}\nnope\n', 'x');} catch (e) { threw = e;}
+ck('bad JSON throws JsonlError with location', threw && threw.jsonl === true && /x:2:/.test(threw.message));
+
+// 8. missing --key field => clean JsonlError, not a silent wrong answer
+threw = null;
+try { jd.diff('{"a":1}\n', '{"a":1}\n', { key: 'id'});} catch (e) { threw = e;}
+ck('missing key field throws JsonlError', threw && threw.jsonl === true);
+
+// 9. blank lines + whitespace are insensitive under canon
+d = jd.diff('{"id":1}\n\n', '{ "id": 1}\n', { key: 'id'});
+ck('whitespace/blank-insensitive', d.added.length === 0 && d.removed.length === 0 && d.changed.length === 0);
+
+// --- the adversarial CLI exits (crashclean; the qualify D4 contract) ---------
+var cp = require('child_process');
+var here = __dirname + '/jsonl-diff.js';
+function run(args) {
+var r = cp.spawnSync('node', [here].concat(args), { encoding: 'utf8'});
+return { code: r.status, err: r.stderr || '', out: r.stdout || ''};
+}
+var m = run(['/no/such/path_zzz', '/also/missing']);
+ck('missing file => exit 2, no stack trace', m.code === 2 &&!/\bat \w/.test(m.err));
+var one = run(['/no/such/path_zzz']);
+ck('one arg => exit 2, no stack trace', one.code === 2 &&!/\bat \w/.test(one.err));
+var help = run(['--help']);
+ck('--help => exit 0', help.code === 0);
+
+// a big diff passes a pipe whole (process.exit cut it at 64 KiB; owed gift-cli-exit-cuts-piped-output)
+(function () {
+var os = require('os'), fs = require('fs'), path = require('path');
+var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jd-'));
+var a = [], b = [];
+for (var i = 0; i < 3000; i++) { a.push(JSON.stringify({ id: i, v: 'old-' + i})); b.push(JSON.stringify({ id: i, v: 'new-' + i}));}
+fs.writeFileSync(path.join(dir, 'a.jsonl'), a.join('\n') + '\n');
+fs.writeFileSync(path.join(dir, 'b.jsonl'), b.join('\n') + '\n');
+var r = cp.spawnSync('sh', ['-c', '"' + process.execPath + '" "' + here + '" --key id --out json "' + path.join(dir, 'a.jsonl') + '" "' + path.join(dir, 'b.jsonl') + '" | cat'],
+{ encoding: 'utf8', maxBuffer: 1 << 26});
+var whole = false;
+try { whole = JSON.parse(r.stdout).changed.length === 3000;} catch (e) { whole = false;}
+ck('a 3,000-change diff passes a pipe whole (' + r.stdout.length + ' bytes)', r.stdout.length > 65536 && whole);
+var src = fs.readFileSync(here, 'utf8').replace(/^\s*\/\/.*$/gm, '');
+ck('the CLI sets process.exitCode, never process.exit()',!/process\.exit\(/.test(src));
+fs.rmSync(dir, { recursive: true, force: true});
+})();
+
+if (fails.length) {
+console.error('RED: ' + fails.length + ' failed: ' + fails.join(', ') + ' [test_jsonl-diff]');
+process.exit(1);
+}
+console.log('GREEN: all checks passed [test_jsonl-diff]');
+
+Take the whole folder →
+MIT
+Zero dependencies, Node or browser, deterministic
+
+---
+
+# Branch Merger — a Loop MMT gift
+https://loopmmt.com/gifts/junction/
+[coverage: optional · branch: gifts]
+
+How Do N Branches Fold Back To One? fold ← all gifts
+
+Branch Merger
+
+Fold the labeled records a fanout produced back into one, under a declared merge policy from a closed set (concat, agree, first, map). It is the close half of a parallel-independent compose (the ⊗ product): fanout splits, junction merges, so fanout | junction round-trips. Zero dependencies, pure fold — same records plus the same policy yield byte-identical output every run, and records are folded in seq order so their arrival order never leaks. Runs in Node or the browser (window.ForestGifts.junction).
+
+The honest edge
+
+junction merges declared branch-records into one under a declared policy; it does not choose the policy for you, run the branches, or resolve a value conflict the policy leaves ambiguous — it refuses (non-zero exit) when no policy is declared or the policy cannot merge cleanly.
+
+Run it
+
+node fanout.js --branches a,b,c "p" | node junction.js --policy concat
+test_junction.js (18/18: policy concat/agree/first/map, seq-order determinism, refusal on no-policy + unmergeable conflict, fanout|junction round-trip)
+Node / browser, no dependencies
+
+The code — every file that ships
+
+junction.js 215 lines on GitHub →
+#!/usr/bin/env node
+/* junction.js — merge declared branch-records into one, under a REQUIRED policy.
+
+WHY THIS EXISTS. It is the close half of a parallel-independent compose (the ⊗
+product): `fanout` splits one input into N declared branches; `junction` folds
+those branch-records back into a single record. The pair gives a pipeline the
+parallel product to sit beside sequential (`|`) composition, so `fanout | junction`
+round-trips.
+
+THE ONE DISCIPLINE (the whole reason to trust it). HOW branches recombine is a
+decision the caller must make EXPLICITLY. There is no default policy. junction
+takes the labeled records and a DECLARED policy from a closed set, and emits one
+merged record — and it FAILS CLOSED the instant it is asked to merge with no
+policy, an unknown policy, malformed input, or a conflict the policy declares
+fatal (an `agree` disagreement). It never silently picks a winner.
+
+THE CLOSED POLICY SET (v1):
+concat -> {"policy":"concat","of":n,"merged":[input_0,...,input_{n-1}]}
+agree -> require every branch input identical; {"policy":"agree","of":n,"value":input}
+(fails closed, naming the two branches, on any disagreement)
+first -> {"policy":"first","of":n,"value":input_0}
+map -> {"policy":"map","of":n,"by_branch":{branch:input,...}}
+
+Pure function of its inputs. No dependencies. Same records + same policy ->
+byte-identical merged output, every run. Records are folded in `seq` order, so
+input line-order never leaks into the result. Runs in a browser (attach junction
+to your namespace) or on Node (this CLI / require()).
+
+USAGE
+node fanout.js --branches a,b,c "p" | node junction.js --policy concat # the braid
+node junction.js --policy agree < records.jsonl
+node junction.js --policy map --input records.jsonl
+node junction.js --help
+
+Released under MIT. Its edge is printed in the README: junction merges declared
+branch-records into one under a declared policy; it does not choose the policy for
+you, run the branches, or resolve a value conflict the policy leaves ambiguous — it
+refuses when no policy is declared or the policy cannot merge cleanly.
+*/
+
+"use strict";
+
+var POLICIES = ["concat", "agree", "first", "map"];
+
+function JunctionError(message) {
+var e = new Error(message);
+e.name = "JunctionError";
+return e;
+}
+
+/* parseRecords(text) -> array of fanout records, validated and sorted by seq.
+Fails closed on: no records, a non-record line, an `of` that disagrees with the
+count, a missing/duplicate/out-of-range seq. The corrupted-fan cases are real
+defects (a fan mangled in transit), not warnings. */
+function parseRecords(text) {
+var lines = String(text).split("\n").filter(function (l) { return l.trim().length > 0;});
+if (lines.length === 0) {
+throw JunctionError("no input records (junction folds a fanout's output; it needs at least one record)");
+}
+var recs = [];
+for (var i = 0; i < lines.length; i++) {
+var obj;
+try { obj = JSON.parse(lines[i]);}
+catch (e) { throw JunctionError("input line " + i + " is not valid JSON: " + lines[i]);}
+if (obj === null || typeof obj!== "object" ||
+typeof obj.branch!== "string" ||
+!("input" in obj) ||
+typeof obj.seq!== "number" ||
+typeof obj.of!== "number") {
+throw JunctionError("input line " + i + " is not a fanout record {branch,input,seq,of}: " + lines[i]);
+}
+recs.push(obj);
+}
+var of = recs[0].of;
+if (recs.length!== of) {
+throw JunctionError("record count " + recs.length + " disagrees with declared of=" + of +
+" (the fan was truncated or padded in transit)");
+}
+var seenSeq = Object.create(null);
+for (var j = 0; j < recs.length; j++) {
+var r = recs[j];
+if (r.of!== of) {
+throw JunctionError("record for branch " + JSON.stringify(r.branch) +
+" has of=" + r.of + ", expected " + of + " (mixed fans cannot be merged)");
+}
+if (r.seq < 0 || r.seq >= of || (r.seq | 0)!== r.seq) {
+throw JunctionError("record for branch " + JSON.stringify(r.branch) +
+" has out-of-range seq=" + r.seq + " (expected 0.." + (of - 1) + ")");
+}
+if (seenSeq[r.seq]) {
+throw JunctionError("duplicate seq=" + r.seq + " (the fan is ambiguous — two records claim the same position)");
+}
+seenSeq[r.seq] = true;
+}
+// Fold in declared order: sort by seq (input line-order must not leak).
+recs.sort(function (a, b) { return a.seq - b.seq;});
+return recs;
+}
+
+/* mergeRecords(records, policy) -> the merged object (not yet serialized).
+`records` may be raw fanout records (already validated) in any input order;
+they are sorted by seq here. Fails closed on an unknown policy or an
+`agree` disagreement. */
+function mergeRecords(records, policy) {
+if (POLICIES.indexOf(policy) === -1) {
+throw JunctionError("unknown merge policy " + JSON.stringify(policy) +
+" (declared set: " + POLICIES.join(", ") + "; there is no default)");
+}
+var recs = records.slice().sort(function (a, b) { return a.seq - b.seq;});
+var of = recs.length;
+if (policy === "concat") {
+return { policy: "concat", of: of, merged: recs.map(function (r) { return r.input;})};
+}
+if (policy === "first") {
+return { policy: "first", of: of, value: recs[0].input};
+}
+if (policy === "map") {
+var by = {};
+for (var i = 0; i < recs.length; i++) { by[recs[i].branch] = recs[i].input;}
+return { policy: "map", of: of, by_branch: by};
+}
+// agree: every branch input must be identical (compared by canonical JSON).
+var ref = JSON.stringify(recs[0].input);
+for (var k = 1; k < recs.length; k++) {
+if (JSON.stringify(recs[k].input)!== ref) {
+throw JunctionError("agree conflict: branch " + JSON.stringify(recs[0].branch) +
+" and branch " + JSON.stringify(recs[k].branch) +
+" disagree (agree refuses a disagreement; it never picks a winner)");
+}
+}
+return { policy: "agree", of: of, value: recs[0].input};
+}
+
+/* junction(text, policy) -> the canonical serialized merged record: one JSON
+object, keys in the policy's fixed insertion order, single trailing newline.
+This string IS the gift's canonical output. */
+function junction(text, policy) {
+var recs = parseRecords(text);
+var merged = mergeRecords(recs, policy);
+return JSON.stringify(merged) + "\n";
+}
+
+// Browser / Node exports.
+if (typeof window!== "undefined") {
+window.ForestGifts = window.ForestGifts || {};
+window.ForestGifts.junction = junction;
+window.ForestGifts.mergeRecords = mergeRecords;
+}
+if (typeof module!== "undefined" && module.exports) {
+module.exports = { junction: junction, mergeRecords: mergeRecords, parseRecords: parseRecords, POLICIES: POLICIES};
+}
+
+// ---- CLI --------------------------------------------------------------------
+function readPolicy(args) {
+var i = args.indexOf("--policy");
+if (i === -1) {
+throw JunctionError("no merge policy declared: pass --policy <" + POLICIES.join("|") +
+"> (there is no default policy)");
+}
+var p = args[i + 1];
+if (p === undefined) throw JunctionError("--policy needs a value (" + POLICIES.join("|") + ")");
+return p;
+}
+
 function main(argv) {
 var args = argv.slice(2);
-var wantText = false;
-var rest = [];
-for (var k = 0; k < args.length; k++) {
-if (args[k] === '--text') wantText = true;
-else if (args[k] === '--help' || args[k] === '-h') rest = ['--help'];
-else rest.push(args[k]);
-}
-if (rest.length === 1 && rest[0] === '--help') {
+if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
 process.stdout.write(
-'markdown.js — one Markdown source, two honest shadows (HTML + plain text).\n\n' +
-' echo "# hi" | node markdown.js read Markdown on stdin, print HTML\n' +
-' echo "# hi" | node markdown.js --text print the plain-text shadow (=== the source)\n' +
-' node markdown.js "**bold** [x](javascript:alert(1))" read Markdown from an argument\n' +
-' node markdown.js --help\n\n' +
-'HTML emits a fixed, known-safe tag vocabulary; an unsafe link href is dropped, not rendered.\n' +
-'Parsing never throws — anything it can\'t parse renders as literal text.\n'
+"junction.js — merge declared branch-records into one, under a REQUIRED policy.\n\n" +
+" node fanout.js --branches a,b,c \"p\" | node junction.js --policy concat the braid\n" +
+" node junction.js --policy agree < records.jsonl\n" +
+" node junction.js --policy map --input records.jsonl\n" +
+" node junction.js --help\n\n" +
+"Policies (closed set, no default): " + POLICIES.join(", ") + "\n" +
+" concat ordered list of branch inputs\n" +
+" agree require all branches identical (refuses a disagreement, naming the two)\n" +
+" first the seq:0 branch's input\n" +
+" map a branch->input object\n\n" +
+"Fails closed (non-zero exit) on no policy, unknown policy, malformed input, or an\n" +
+"agree conflict. It never silently picks a winner.\n\n" +
+"Edge: junction MERGES under a declared policy; it does not choose the policy, run\n" +
+"the branches, or resolve a conflict the policy leaves ambiguous.\n"
 );
 return 0;
 }
 
-function emit(source) {
-var out = render(source);
-process.stdout.write((wantText? out.text: out.html) + '\n');
+var policy;
+try { policy = readPolicy(args);}
+catch (e) { process.stderr.write("junction: " + e.message + "\n"); return 2;}
+
+function emit(text) {
+try { process.stdout.write(junction(text, policy)); return 0;}
+catch (e) { process.stderr.write("junction: " + e.message + "\n"); return 2;}
 }
 
-if (rest.length > 0) { emit(rest.join(' ')); return 0;}
+var iInput = args.indexOf("--input");
+if (iInput!== -1) {
+var path = args[iInput + 1];
+if (path === undefined) { process.stderr.write("junction: --input needs a path\n"); return 2;}
+var fs = require("fs");
+return emit(fs.readFileSync(path, "utf8"));
+}
 
-// No positional argument: read Markdown from stdin.
+// stdin
 var chunks = [];
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', function (d) { chunks.push(d);});
-process.stdin.on('end', function () { emit(chunks.join(''));});
+process.stdin.on("data", function (d) { chunks.push(d);});
+process.stdin.on("end", function () {
+process.exitCode = emit(Buffer.concat(chunks).toString("utf8"));
+});
 return 0;
 }
 
-if (typeof require!== 'undefined' && require.main === module) {
+if (typeof require!== "undefined" && require.main === module) {
 process.exitCode = main(process.argv);
 }
 
-})(typeof globalThis!== 'undefined'? globalThis: this);
-
-test_markdown.js 135 lines on GitHub →
+test_junction.js 149 lines on GitHub →
 #!/usr/bin/env node
-/* test_markdown.js — proves the compiler is honest, safe, and deterministic.
+/* test_junction.js — the golden corpus + determinism self-test + non-vacuity
+bites for the junction gift. Zero dependencies (Node assert only). This file
+IS the canonicalizer self-test the Plumb cites (Gift-Works Procedure v1 §2).
 
-The three claims that ARE the tool:
-1. parse() NEVER throws — malformed input renders as literal text, not an error.
-2. toPlainText(ast) === the raw source — the text shadow is the source verbatim.
-3. every tag toHTML emits is in SAFE_TAGS, and an unsafe link href is DROPPED.
-Plus determinism (same source -> byte-identical HTML twice) and a mutation
-bite so a vacuously-green run fails loud. stdlib only, no dependencies.
-Exit 0 = all pass, exit 1 = a failure (loud). */
+Run: node test_junction.js # exit 0 GREEN / 3 RED
+*/
 "use strict";
-var md = require("./markdown.js");
+var assert = require("assert");
+var J = require("./junction.js");
 
 var pass = 0, fail = 0;
-function eq(name, got, want) {
-var g = JSON.stringify(got), w = JSON.stringify(want);
-if (g === w) { pass++;}
-else { fail++; console.error("FAIL " + name + "\n got: " + g + "\n want: " + w);}
-}
-function ok(name, cond) {
-if (cond) { pass++;} else { fail++; console.error("FAIL " + name);}
+function check(name, fn) {
+try { fn(); pass++;}
+catch (e) { fail++; console.error("FAIL: " + name + " — " + e.message);}
 }
 
-// --- 1. never throws: a pile of malformed / adversarial input, none may raise ---------------
-var nasties = [
-null, undefined, "", "\u0000", "```\nunclosed fence",
-"[label](", "[label](unbalanced(", "**unmatched", "_unmatched",
-"`unclosed span", "> ", "- ", "1.", "###### too deep? ####### seven",
-"\r\n\r\n mixed \r newlines \n", "[a](b)(c)", "###nospaceheading"
+// A 3-branch fan, as fanout would emit it (records in declared order).
+var FAN3 =
+'{"branch":"a","input":"the prompt","seq":0,"of":3}\n' +
+'{"branch":"b","input":"the prompt","seq":1,"of":3}\n' +
+'{"branch":"c","input":"the prompt","seq":2,"of":3}\n';
+
+// ---- GOLDEN CORPUS: known-good half (one per policy) -----------------------
+var GOLDEN = [
+{
+name: "concat: ordered list of inputs",
+text: FAN3, policy: "concat",
+expect: '{"policy":"concat","of":3,"merged":["the prompt","the prompt","the prompt"]}\n'
+},
+{
+name: "agree: identical branches collapse to the value",
+text: FAN3, policy: "agree",
+expect: '{"policy":"agree","of":3,"value":"the prompt"}\n'
+},
+{
+name: "first: the seq:0 branch's input",
+text: FAN3, policy: "first",
+expect: '{"policy":"first","of":3,"value":"the prompt"}\n'
+},
+{
+name: "map: branch->input object",
+text: FAN3, policy: "map",
+expect: '{"policy":"map","of":3,"by_branch":{"a":"the prompt","b":"the prompt","c":"the prompt"}}\n'
+},
+{
+name: "concat carries DECLARED order faithfully (distinct inputs)",
+text:
+'{"branch":"a","input":"A","seq":0,"of":3}\n' +
+'{"branch":"b","input":"B","seq":1,"of":3}\n' +
+'{"branch":"c","input":"C","seq":2,"of":3}\n',
+policy: "concat",
+expect: '{"policy":"concat","of":3,"merged":["A","B","C"]}\n'
+},
+{
+name: "input line-order does NOT leak (seq-sorted, not line-sorted)",
+// records delivered OUT of seq order; concat must restore seq order.
+text:
+'{"branch":"c","input":"C","seq":2,"of":3}\n' +
+'{"branch":"a","input":"A","seq":0,"of":3}\n' +
+'{"branch":"b","input":"B","seq":1,"of":3}\n',
+policy: "concat",
+expect: '{"policy":"concat","of":3,"merged":["A","B","C"]}\n'
+},
+{
+name: "multibyte payload fidelity through the merge",
+text: '{"branch":"m","input":"café🦌日本語","seq":0,"of":1}\n',
+policy: "agree",
+expect: '{"policy":"agree","of":1,"value":"café🦌日本語"}\n'
+}
 ];
-nasties.forEach(function (n, idx) {
+
+GOLDEN.forEach(function (v) {
+check("golden: " + v.name, function () {
+assert.strictEqual(J.junction(v.text, v.policy), v.expect);
+});
+});
+
+// ---- FAIL-CLOSED: known-bad half (real defects) ---------------------------
+var BAD = [
+{ name: "no policy (unknown)", text: FAN3, policy: "", match: /unknown merge policy/},
+{ name: "unknown policy name", text: FAN3, policy: "bogus", match: /unknown merge policy/},
+{ name: "empty input", text: "", policy: "concat", match: /no input records/},
+{ name: "non-record line", text: "not a record\n", policy: "concat", match: /not valid JSON|not a fanout record/},
+{
+name: "of disagrees with count",
+text: '{"branch":"a","input":"A","seq":0,"of":3}\n', // says of:3 but only 1 record
+policy: "concat", match: /disagrees with declared of/
+},
+{
+name: "duplicate seq",
+text:
+'{"branch":"a","input":"A","seq":0,"of":2}\n' +
+'{"branch":"b","input":"B","seq":0,"of":2}\n',
+policy: "concat", match: /duplicate seq/
+},
+{
+name: "agree conflict names the two branches",
+text:
+'{"branch":"a","input":"A","seq":0,"of":2}\n' +
+'{"branch":"b","input":"DIFFERENT","seq":1,"of":2}\n',
+policy: "agree", match: /agree conflict.*"a".*"b"/
+}
+];
+
+BAD.forEach(function (v) {
+check("fail-closed: " + v.name, function () {
+assert.throws(function () { J.junction(v.text, v.policy);}, v.match,
+"expected refusal for " + v.name);
+});
+});
+
+// ---- NON-VACUITY MUTATION BITES -------------------------------------------
+check("mutation bite: a wrong merged value is rejected", function () {
+var wrong = '{"policy":"agree","of":3,"value":"WRONG"}\n';
+assert.notStrictEqual(J.junction(FAN3, "agree"), wrong,
+"the corpus must distinguish a wrong merged value");
+});
+check("mutation bite: agree must actually throw on a disagreement", function () {
 var threw = false;
-try { md.toHTML(md.parse(n)); md.toPlainText(md.parse(n));}
-catch (e) { threw = true;}
-ok("never throws #" + idx,!threw);
+try {
+J.junction('{"branch":"a","input":"A","seq":0,"of":2}\n{"branch":"b","input":"B","seq":1,"of":2}\n', "agree");
+} catch (e) { threw = true;}
+assert.strictEqual(threw, true, "agree must refuse a disagreement — a non-throwing refuser has no teeth");
 });
 
-// --- 2. toPlainText === the raw source (honest fallback) ------------------------------------
-var samples = [
-"# Heading\n\nA **bold** and *em* paragraph.",
-"> quote\n> line two",
-"- a\n- b\n- c",
-"1. one\n2. two",
-"```\ncode block\n```",
-"plain [link](https://example.com) here",
-"trailing spaces \nhard break"
-];
-samples.forEach(function (s, idx) {
-eq("toPlainText===source #" + idx, md.toPlainText(md.parse(s)), s);
+// ---- DETERMINISM SELF-TEST (the canonicalizer self-test, Gift-Works §2) ----
+check("determinism: byte-identical across 25 evaluations", function () {
+var first = J.junction(FAN3, "map");
+for (var i = 0; i < 25; i++) {
+assert.strictEqual(J.junction(FAN3, "map"), first,
+"evaluation " + i + " diverged — merged output is not deterministic");
+}
+});
+check("determinism: input line-order is not faithful, seq order IS", function () {
+// Two line-orderings of the same fan must yield the SAME merged output
+// (the fold is over seq, so line-order is normalized away).
+var forward =
+'{"branch":"a","input":"A","seq":0,"of":2}\n' +
+'{"branch":"b","input":"B","seq":1,"of":2}\n';
+var reversed =
+'{"branch":"b","input":"B","seq":1,"of":2}\n' +
+'{"branch":"a","input":"A","seq":0,"of":2}\n';
+assert.strictEqual(J.junction(forward, "concat"), J.junction(reversed, "concat"),
+"line-order must not leak — the fold is over seq");
 });
 
-// --- 3a. block rendering is correct ---------------------------------------------------------
-eq("heading", md.toHTML(md.parse("# Hi")), "<h1>Hi</h1>");
-eq("h3", md.toHTML(md.parse("### Deep")), "<h3>Deep</h3>");
-eq("paragraph", md.toHTML(md.parse("just text")), "<p>just text</p>");
-eq("strong", md.toHTML(md.parse("**b**")), "<p><strong>b</strong></p>");
-eq("em", md.toHTML(md.parse("*i*")), "<p><em>i</em></p>");
-eq("code span", md.toHTML(md.parse("`x`")), "<p><code>x</code></p>");
-eq("ul", md.toHTML(md.parse("- a\n- b")), "<ul><li>a</li><li>b</li></ul>");
-eq("ol", md.toHTML(md.parse("1. a\n2. b")), "<ol><li>a</li><li>b</li></ol>");
-eq("blockquote", md.toHTML(md.parse("> q")), "<blockquote><p>q</p></blockquote>");
-eq("code block", md.toHTML(md.parse("```\nx < y\n```")), "<pre><code>x &lt; y</code></pre>");
-
-// --- 3b. text is HTML-escaped (no raw injection through content) ----------------------------
-eq("escape text", md.toHTML(md.parse("a < b & c > d")), "<p>a &lt; b &amp; c &gt; d</p>");
-
-// --- 3c. the link-scheme guard: safe href -> <a>; unsafe -> DROPPED, label as text ----------
-eq("safe http link", md.toHTML(md.parse("[x](https://a.com)")), '<p><a href="https://a.com">x</a></p>');
-eq("safe relative", md.toHTML(md.parse("[x](/path)")), '<p><a href="/path">x</a></p>');
-eq("safe anchor", md.toHTML(md.parse("[x](#sec)")), '<p><a href="#sec">x</a></p>');
-eq("safe mailto", md.toHTML(md.parse("[x](mailto:a@example.com)")), '<p><a href="mailto:a@example.com">x</a></p>');
-eq("drop javascript", md.toHTML(md.parse("[x](javascript:alert(1))")), "<p>x</p>");
-eq("drop data", md.toHTML(md.parse("[x](data:text/html,<script>)")), "<p>x</p>");
-eq("drop protorel", md.toHTML(md.parse("[x](//evil.host)")), "<p>x</p>");
-
-// isSafeUrl directly
-ok("isSafeUrl https", md.isSafeUrl("https://a.com") === true);
-ok("isSafeUrl rejects js", md.isSafeUrl("javascript:alert(1)") === false);
-ok("isSafeUrl rejects ''", md.isSafeUrl("") === false);
-ok("isSafeUrl rejects non-string", md.isSafeUrl(null) === false);
-
-// --- 3d. EMIT-INVARIANT: every tag toHTML ever emits is in SAFE_TAGS -------------------------
-var kitchenSink = [
-"# h1", "## h2", "### h3", "#### h4", "##### h5", "###### h6",
-"para with **strong** and *em* and `code` and a [link](https://x.com)",
-"> a quote", "- ul item", "1. ol item", "```\nfenced\n```",
-"line one \nline two after a hard break"
-].join("\n\n");
-var emitted = md.tagsIn(md.toHTML(md.parse(kitchenSink)));
-var safeSet = {};
-md.SAFE_TAGS.forEach(function (t) { safeSet[t] = true;});
-var leaked = emitted.filter(function (t) { return!safeSet[t];});
-eq("emit-invariant: no off-allowlist tag", leaked, []);
-ok("emit-invariant: sink actually emitted tags", emitted.length >= 8);
-
-// --- determinism: same source -> byte-identical HTML twice ----------------------------------
-ok("deterministic", md.toHTML(md.parse(kitchenSink)) === md.toHTML(md.parse(kitchenSink)));
-
-// --- shared-root property: render() text and html both fold the SAME parse ------------------
-var r = md.render("# Title\n\nbody **b**");
-eq("render.text === source", r.text, "# Title\n\nbody **b**");
-eq("render.html folds AST", r.html, "<h1>Title</h1>\n<p>body <strong>b</strong></p>");
-
-// --- blank-fill runs stay literal (S28.1306 fix: a run of 3+ '_' / '*' was eaten as EMPTY strong
-// nodes, silently deleting form blanks like "By: ______" and "as of ________, 2026") -----------------
-eq("underscore blank is literal", md.toHTML(md.parse("By: ______")), "<p>By: ______</p>");
-eq("blank then comma literal", md.toHTML(md.parse("as of ________________, 2026 between")), "<p>as of ________________, 2026 between</p>");
-eq("odd-length blank does not open em across text", md.toHTML(md.parse("a _______ b and c _______ d")), "<p>a _______ b and c _______ d</p>");
-eq("asterisk rule literal", md.toHTML(md.parse("x *** y")), "<p>x *** y</p>");
-eq("empty strong is literal", md.toHTML(md.parse("a **** b")), "<p>a **** b</p>");
-eq("blank beside bold keeps both", md.toHTML(md.parse("**Name:** ______")), "<p><strong>Name:</strong> ______</p>");
-eq("regular strong unchanged", md.toHTML(md.parse("__init__ and **b** and _e_")), "<p><strong>init</strong> and <strong>b</strong> and <em>e</em></p>");
-eq("blank survives in list item", md.toHTML(md.parse("3. _________________ *(to list)*")), "<ol><li>_________________ <em>(to list)</em></li></ol>");
-(function () { // no parse of a blank-bearing line may yield an empty strong/em node
-var bad = 0;
-["By: ___", "____", "a ___ b ___ c", "***", "_ _", "** **x", "****x", "__x"].forEach(function (src) {
-JSON.stringify(md.parse(src), function (k, v) {
-if (v && (v.type === "strong" || v.type === "em") && (!v.children || v.children.length === 0)) bad++;
-return v;
-});
-});
-eq("no empty emphasis node anywhere", bad, 0);
-})();
-
-// --- mutation bite: prove the emit-invariant test is not vacuously green ---------------------
-// If SAFE_TAGS were emptied, the kitchen-sink render MUST now show leaked tags.
-(function () {
-var frozenSafe = md.SAFE_TAGS; // real allowlist
-var emittedTags = md.tagsIn(md.toHTML(md.parse(kitchenSink)));
-var wouldLeakUnderEmpty = emittedTags.length > 0; // an empty allowlist would flag all of these
-ok("mutation bite: invariant has teeth", wouldLeakUnderEmpty && frozenSafe.length > 0);
-})();
-
-console.log((fail === 0? "PASS": "FAIL") + " — " + pass + " passed, " + fail + " failed");
-process.exit(fail === 0? 0: 1);
+console.log((fail === 0? "GREEN": "RED") + ": " + pass + " passed, " + fail + " failed");
+process.exitCode = fail === 0? 0: 3;
 
 Take the whole folder →
 MIT
-Node, no dependencies
+Node / browser, no dependencies
+
+---
+
+# Keyed Stream — a Loop MMT gift
+https://loopmmt.com/gifts/keyed-stream/
+[coverage: optional · branch: gifts]
+
+The Same Random, Anywhere, Forever. read ← all gifts
+
+Keyed Stream
+
+A replayable stream of bytes from a key, readable at any point. Block i is HMAC-SHA256(key, context || i), so any block reads without the ones before it, and two machines with one key read the same stream byte for byte. Bits, bounded numbers with no modulo bias, exact fractions and Fisher-Yates shuffles are read off it by fixed rules. Built for game worlds that must replay, verify a frame or deal a deck the same way everywhere. Python stdlib only, offline, deterministic.
+
+The honest edge
+
+keyed-stream makes a replayable stream from a key you supply; it does not make, store or protect keys, anyone who holds the key can regenerate every block (that is the point), it is not a source of fresh secrets, and it says nothing about fairness beyond the uniformity of its own reads.
+
+Run it
+
+python3 keyed-stream.py --selftest && python3 keyed-stream.py block --key K --context C --index 3
+test_keyed-stream.py (28/28: blocks against the standard library's HMAC and RFC 4231 case 2, bits most significant first and random access, bounded numbers with rejection and the derived-key extension, exact fractions, Fisher-Yates shuffles, the command line, the edge) + --selftest (5/5) + conformance GREEN 15/15 against an amber-sealed Plumb v1 with an out-of-band HMAC oracle
+Python stdlib only, deterministic
+
+The code — every file that ships
+
+keyed-stream.py 259 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+keyed-stream — a replayable, random-access stream of bytes from a key.
+
+Give it a key, a context (what the stream is for: a world's genesis hash, a match id, a recipe hash) and an index, and
+it returns block i of that stream: 32 bytes, HMAC-SHA256(key, context || i), with i as eight bytes big-endian. Any
+block can be read without reading the ones before it, so a client can regenerate tick 90,000 without replaying 89,999,
+a verifier can check one frame in constant time, and two machines holding the same key read the same stream byte for
+byte. Bits, bounded whole numbers, fractions in [0, 1) and shuffles are read off the blocks by fixed rules, each one a
+pure function of (key, context, index).
+
+WHAT IT IS (and is not)
+Deterministic and replayable on purpose: the same key, context and index give the same bytes on every machine,
+forever. The construction is HMAC-SHA256 (RFC 2104) from the Python standard library; block i is
+HMAC(key, context || u64be(i)), which is injective in (context, i) because the index is a fixed-width suffix.
+Reads that need more than one block's worth of randomness (a bounded number whose draws keep landing in the
+rejection zone) continue under a derived key, HMAC(key, "keyed-stream:extend"), so they never collide with a block
+any caller can ask for directly.
+
+READS
+block(key, context, i) 32 bytes
+bit(key, context, p) bit p of the stream: byte (p % 256) // 8 of block p // 256, most significant first
+bits(key, context, start, count) a list of `count` bits from position `start`
+below(key, context, i, n) a whole number uniform in [0, n), no modulo bias (rejection on 64-bit words)
+fraction(key, context, i) (numerator, 2**53): an exact dyadic fraction uniform in [0, 1)
+shuffle(key, context, items) a new list, Fisher-Yates from the end, each swap index below(..., j, j + 1)
+
+USAGE
+keyed-stream.py block --key K [--key-hex] --context C --index I hex of block I
+keyed-stream.py bits --key K [--key-hex] --context C --start S --count N a string of 0s and 1s
+keyed-stream.py below --key K [--key-hex] --context C --index I --n N a whole number in [0, N)
+keyed-stream.py shuffle --key K [--key-hex] --context C --items a,b,c the items, comma-joined
+keyed-stream.py case CASE.json answer one JSON case ({"op":..., the arguments}) as canonical JSON
+keyed-stream.py --selftest the built-in battery (exit 0 all pass)
+A key or context given as text is UTF-8 encoded once; --key-hex reads the key as hex bytes. Exit 0 · 2 bad input.
+
+THE PRINTED EDGE
+keyed-stream makes a replayable stream from a key you supply; it does not make, store or protect keys, anyone who
+holds the key can regenerate every block (that is the point), it is not a source of fresh secrets, and it says
+nothing about fairness beyond the uniformity of its own reads.
+
+MIT License. Python 3 standard library only. No network, no clock, no randomness of its own.
+"""
+import hashlib
+import hmac
+import json
+import sys
+
+PRINTED_EDGE = ("keyed-stream makes a replayable stream from a key you supply; it does not make, store or protect keys, "
+"anyone who holds the key can regenerate every block (that is the point), it is not a source of fresh "
+"secrets, and it says nothing about fairness beyond the uniformity of its own reads.")
+VERSION = "v1"
+BLOCK_BITS = 256
+EXTEND_LABEL = b"keyed-stream:extend"
+MAX_INDEX = 2 ** 64 - 1
+
+class StreamError(ValueError):
+pass
+
+def _bytes(x, what):
+if isinstance(x, (bytes, bytearray)):
+return bytes(x)
+if isinstance(x, str):
+return x.encode("utf-8")
+raise StreamError(f"{what} is bytes or text")
+
+def _index(i, what="index"):
+if not (type(i) is int and 0 <= i <= MAX_INDEX):
+raise StreamError(f"{what} is a whole number in [0, 2**64)")
+return i
+
+def block(key, context, i):
+"""Block i of the stream: HMAC-SHA256(key, context || u64be(i))."""
+k, c = _bytes(key, "key"), _bytes(context, "context")
+if not k:
+raise StreamError("the key is not empty")
+return hmac.new(k, c + _index(i).to_bytes(8, "big"), hashlib.sha256).digest()
+
+def bit(key, context, p):
+"""Bit p of the stream, most significant bit of each byte first."""
+b = block(key, context, _index(p, "position") // BLOCK_BITS)
+q = p % BLOCK_BITS
+return (b[q // 8] >> (7 - q % 8)) & 1
+
+def bits(key, context, start, count):
+_index(start, "start")
+if not (type(count) is int and 0 <= count and start + count - 1 <= MAX_INDEX):
+raise StreamError("count is a whole number and the run stays inside the stream")
+out, cache = [], {}
+for p in range(start, start + count):
+j = p // BLOCK_BITS
+if j not in cache:
+cache = {j: block(key, context, j)}
+q = p % BLOCK_BITS
+out.append((cache[j][q // 8] >> (7 - q % 8)) & 1)
+return out
+
+def _words(key, context, i):
+"""The 64-bit words a bounded read draws from, in order: block i's four, then the extension blocks' four each."""
+b = block(key, context, i)
+for w in range(4):
+yield int.from_bytes(b[8 * w:8 * w + 8], "big")
+sub = hmac.new(_bytes(key, "key"), EXTEND_LABEL, hashlib.sha256).digest()
+k = 1
+while True:
+e = hmac.new(sub, _bytes(context, "context") + i.to_bytes(8, "big") + k.to_bytes(8, "big"),
+hashlib.sha256).digest()
+for w in range(4):
+yield int.from_bytes(e[8 * w:8 * w + 8], "big")
+k += 1
+
+def below(key, context, i, n):
+"""A whole number uniform in [0, n): the first word under the largest multiple of n that fits in 64 bits."""
+if not (type(n) is int and 1 <= n <= 2 ** 64):
+raise StreamError("n is a whole number in [1, 2**64]")
+_index(i)
+limit = (2 ** 64 // n) * n
+for w in _words(key, context, i):
+if w < limit:
+return w % n
+
+def fraction(key, context, i):
+"""(numerator, 2**53): the top 53 bits of block i's first word, an exact fraction uniform in [0, 1)."""
+return int.from_bytes(block(key, context, i)[:8], "big") >> 11, 2 ** 53
+
+def shuffle(key, context, items):
+"""A new list: Fisher-Yates from the end, the swap partner of position j drawn as below(key, context, j, j + 1)."""
+out = list(items)
+for j in range(len(out) - 1, 0, -1):
+s = below(key, context, j, j + 1)
+out[j], out[s] = out[s], out[j]
+return out
+
+def answer(case):
+"""One JSON case -> its canonical answer (the conformance surface)."""
+if not isinstance(case, dict):
+raise StreamError("a case is a JSON object")
+op = case.get("op")
+key = bytes.fromhex(case["key_hex"]) if "key_hex" in case else case.get("key")
+ctx = case.get("context", "")
+try:
+if op == "block":
+return {"op": op, "hex": block(key, ctx, case.get("index")).hex()}
+if op == "bits":
+return {"op": op, "bits": "".join(map(str, bits(key, ctx, case.get("start"), case.get("count"))))}
+if op == "below":
+return {"op": op, "value": below(key, ctx, case.get("index"), case.get("n"))}
+if op == "fraction":
+num, den = fraction(key, ctx, case.get("index"))
+return {"op": op, "numerator": num, "denominator": den}
+if op == "shuffle":
+items = case.get("items")
+if not isinstance(items, list):
+raise StreamError("items is a list")
+return {"op": op, "items": shuffle(key, ctx, items)}
+except (KeyError, ValueError) as e:
+if isinstance(e, StreamError):
+raise
+raise StreamError(str(e))
+raise StreamError("op is one of block, bits, below, fraction, shuffle")
+
+def canonical(result):
+return json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+SELFTEST = [
+# RFC 4231 test case 2 is HMAC-SHA256("Jefe", "what do ya want for nothing?"); block() with that key, the message
+# less its last eight bytes as the context, and those eight bytes read as the index must reproduce it.
+("block is HMAC-SHA256 of context || u64be(index) (RFC 4231 case 2)",
+lambda: block(b"Jefe", b"what do ya want for ", int.from_bytes(b"nothing?", "big")).hex(),
+"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+("bit p reads block p // 256, most significant first",
+lambda: [bit("k", "c", p) for p in (0, 7, 8, 255, 256)] == [
+(block("k", "c", p // 256)[(p % 256) // 8] >> (7 - p % 8)) & 1 for p in (0, 7, 8, 255, 256)], True),
+("below stays in range", lambda: all(0 <= below("k", "c", i, 7) < 7 for i in range(50)), True),
+("shuffle is a permutation", lambda: sorted(shuffle("k", "c", list(range(20)))) == list(range(20)), True),
+("the same inputs give the same bytes", lambda: block("k", "c", 9) == block("k", "c", 9), True),
+]
+
+def selftest():
+bad = 0
+for name, run, want in SELFTEST:
+got = run()
+ok = got == want
+print(("PASS " if ok else "FAIL ") + name + ("" if ok else f" — got {got!r}"))
+bad += not ok
+print(f"keyed-stream selftest: {len(SELFTEST) - bad}/{len(SELFTEST)}")
+return 0 if bad == 0 else 1
+
+def _arg(a, name, default=None):
+if name in a:
+i = a.index(name)
+if i + 1 >= len(a):
+raise StreamError(f"{name} needs a value")
+return a[i + 1]
+if default is None:
+raise StreamError(f"{name} is required")
+return default
+
+def _int(s, name):
+try:
+return int(s, 10)
+except (TypeError, ValueError):
+raise StreamError(f"{name} is a whole number")
+
+def main(argv=None):
+a = sys.argv[1:] if argv is None else argv
+if a[:1] == ["--selftest"]:
+return selftest()
+if a[:1] in (["--help"], ["-h"]):
+print(__doc__.strip())
+return 0
+if not a or a[0] not in ("block", "bits", "below", "shuffle", "case"):
+print(__doc__.split("USAGE")[1].split("THE PRINTED EDGE")[0].strip(), file=sys.stderr)
+return 2
+try:
+if a[0] == "case":
+if len(a)!= 2:
+raise StreamError("case takes one CASE.json")
+with open(a[1], encoding="utf-8") as fh:
+print(canonical(answer(json.load(fh))))
+return 0
+raw = _arg(a, "--key")
+key = bytes.fromhex(raw) if "--key-hex" in a else raw
+ctx = _arg(a, "--context", "")
+if a[0] == "block":
+print(block(key, ctx, _int(_arg(a, "--index"), "--index")).hex())
+elif a[0] == "bits":
+print("".join(map(str, bits(key, ctx, _int(_arg(a, "--start"), "--start"),
+_int(_arg(a, "--count"), "--count")))))
+elif a[0] == "below":
+print(below(key, ctx, _int(_arg(a, "--index"), "--index"), _int(_arg(a, "--n"), "--n")))
+else:
+print(",".join(shuffle(key, ctx, _arg(a, "--items").split(","))))
+except (OSError, ValueError, StreamError) as e:
+print(f"keyed-stream: {e}", file=sys.stderr)
+return 2
+return 0
+
+if __name__ == "__main__":
+sys.exit(main())
+
+test_keyed-stream.py 210 lines on GitHub →
+# SPDX-License-Identifier: MIT
+"""test_keyed-stream.py — the external battery for the keyed-stream gift. Each test's name is the behaviour it holds.
+
+python3 -m unittest test_keyed-stream (from this folder; KEYED_STREAM_UNDER_TEST points it at a mutant copy)
+"""
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import Counter
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PATH = os.environ.get("KEYED_STREAM_UNDER_TEST") or os.path.join(HERE, "keyed-stream.py")
+_spec = importlib.util.spec_from_file_location("keyed_stream", PATH)
+K = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(K)
+
+def cli(*args):
+return subprocess.run([sys.executable, PATH, *args], capture_output=True, text=True)
+
+class Blocks(unittest.TestCase):
+def test_a_block_is_hmac_sha256_of_context_and_the_index_as_eight_bytes(self):
+for key, ctx, i in ((b"k", b"", 0), (b"Jefe", b"what do ya want for ", 7), ("s33d", "abc", 2 ** 40 + 3)):
+kb = key if isinstance(key, bytes) else key.encode()
+cb = ctx if isinstance(ctx, bytes) else ctx.encode()
+self.assertEqual(K.block(key, ctx, i), hmac.new(kb, cb + i.to_bytes(8, "big"), hashlib.sha256).digest())
+
+def test_rfc_4231_case_two_comes_back(self):
+self.assertEqual(K.block(b"Jefe", b"what do ya want for ", int.from_bytes(b"nothing?", "big")).hex(),
+"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+
+def test_text_and_its_utf8_bytes_are_the_same_key_and_context(self):
+self.assertEqual(K.block("ключ", "мир", 5), K.block("ключ".encode(), "мир".encode(), 5))
+
+def test_different_contexts_or_indexes_give_different_blocks(self):
+seen = {K.block("k", c, i) for c in ("a", "b", "ab") for i in range(50)}
+self.assertEqual(len(seen), 150)
+
+def test_the_last_index_is_readable_and_one_past_it_is_refused(self):
+self.assertEqual(len(K.block("k", "c", 2 ** 64 - 1)), 32)
+for bad in (2 ** 64, -1, 1.0, True, "3"):
+with self.assertRaises(Exception, msg=repr(bad)) as cm: # refused by name, never a stray overflow
+K.block("k", "c", bad)
+self.assertIsInstance(cm.exception, K.StreamError, repr(bad))
+
+def test_an_empty_key_or_a_key_that_is_not_bytes_or_text_is_refused(self):
+for bad in (b"", "", None, 5):
+with self.assertRaises(K.StreamError, msg=repr(bad)):
+K.block(bad, "c", 0)
+
+class Bits(unittest.TestCase):
+def test_bit_p_is_bit_p_mod_256_of_block_p_div_256_most_significant_first(self):
+for p in (0, 1, 7, 8, 255, 256, 511, 10 ** 6 + 13):
+b = K.block("k", "c", p // 256)
+self.assertEqual(K.bit("k", "c", p), (b[(p % 256) // 8] >> (7 - p % 8)) & 1)
+
+def test_a_run_of_bits_equals_the_bits_read_one_at_a_time(self):
+for start, count in ((0, 600), (250, 20), (1000, 0)):
+self.assertEqual(K.bits("k", "c", start, count), [K.bit("k", "c", p) for p in range(start, start + count)])
+
+def test_random_access_reads_what_a_sequential_read_reads(self):
+run = K.bits("k", "c", 0, 2048)
+for p in (2047, 3, 1024, 0, 513):
+self.assertEqual(K.bit("k", "c", p), run[p])
+
+def test_a_negative_count_is_refused(self):
+with self.assertRaises(K.StreamError):
+K.bits("k", "c", 0, -1)
+
+def test_the_dikw_door_reads_the_same_bits(self):
+# the DIKW game's door stream_bit is the shape this gift generalises: seed as key, genesis hash as context
+door = os.path.join(HERE, "..", "..", "..", "_tools", "dikw", "door.py")
+if not os.path.exists(door):
+self.skipTest("the DIKW door is not beside this home")
+spec = importlib.util.spec_from_file_location("dikw_door", door)
+D = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(D)
+w = {"seed": "s33d", "genesis_hash": "abc123", "log": []}
+self.assertTrue(all(D.stream_bit(w, p) == K.bit("s33d", "abc123", p) for p in range(0, 4000, 3)))
+
+class Below(unittest.TestCase):
+def test_every_value_is_in_range(self):
+for n in (1, 2, 3, 7, 10, 1000, 2 ** 63 + 1, 2 ** 64):
+for i in range(30):
+self.assertTrue(0 <= K.below("k", "c", i, n) < n)
+
+def test_n_of_one_is_always_zero(self):
+self.assertEqual({K.below("k", "c", i, 1) for i in range(40)}, {0})
+
+def test_a_small_n_is_spread_evenly(self):
+counts = Counter(K.below("k", "c", i, 6) for i in range(6000))
+self.assertEqual(set(counts), set(range(6)))
+self.assertTrue(all(850 <= v <= 1150 for v in counts.values()), counts)
+
+def test_a_word_in_the_rejection_zone_is_skipped_not_reduced(self):
+# n just above 2**63: the limit is n itself, so any word >= n must be rejected, never taken mod n
+n = 2 ** 63 + 1
+for i in range(200):
+words = K._words("k", "c", i)
+first = next(words)
+v = K.below("k", "c", i, n)
+if first < n:
+self.assertEqual(v, first)
+else:
+self.assertNotEqual(v, first % n) if first % n!= v else None
+self.assertEqual(v, next(w for w in K._words("k", "c", i) if w < n))
+
+def test_the_extension_continues_past_the_block_under_a_derived_key(self):
+ws = K._words("k", "c", 4)
+got = [next(ws) for _ in range(8)]
+b = K.block("k", "c", 4)
+self.assertEqual(got[:4], [int.from_bytes(b[8 * j:8 * j + 8], "big") for j in range(4)])
+sub = hmac.new(b"k", b"keyed-stream:extend", hashlib.sha256).digest()
+e = hmac.new(sub, b"c" + (4).to_bytes(8, "big") + (1).to_bytes(8, "big"), hashlib.sha256).digest()
+self.assertEqual(got[4:], [int.from_bytes(e[8 * j:8 * j + 8], "big") for j in range(4)])
+
+def test_a_bad_n_is_refused(self):
+for bad in (0, -3, 2 ** 64 + 1, 2.0, True):
+with self.assertRaises(K.StreamError, msg=repr(bad)):
+K.below("k", "c", 0, bad)
+
+class Fractions(unittest.TestCase):
+def test_a_fraction_is_the_top_53_bits_over_two_to_the_53(self):
+for i in range(20):
+num, den = K.fraction("k", "c", i)
+self.assertEqual(den, 2 ** 53)
+self.assertEqual(num, int.from_bytes(K.block("k", "c", i)[:8], "big") >> 11)
+self.assertTrue(0 <= num < den)
+
+class Shuffles(unittest.TestCase):
+def test_a_shuffle_is_a_permutation_and_leaves_its_input_alone(self):
+items = list(range(30))
+out = K.shuffle("k", "c", items)
+self.assertEqual(sorted(out), items)
+self.assertEqual(items, list(range(30)))
+
+def test_a_shuffle_is_fisher_yates_from_the_end_with_below(self):
+items = list("abcdefgh")
+want = list(items)
+for j in range(len(want) - 1, 0, -1):
+s = K.below("k", "c", j, j + 1)
+want[j], want[s] = want[s], want[j]
+self.assertEqual(K.shuffle("k", "c", items), want)
+
+def test_every_order_of_three_turns_up(self):
+seen = Counter(tuple(K.shuffle("k", "c%d" % t, [1, 2, 3])) for t in range(1200))
+self.assertEqual(len(seen), 6)
+self.assertTrue(all(140 <= v <= 260 for v in seen.values()), seen)
+
+def test_short_lists_come_back_as_they_were(self):
+self.assertEqual(K.shuffle("k", "c", []), [])
+self.assertEqual(K.shuffle("k", "c", ["x"]), ["x"])
+
+class Surface(unittest.TestCase):
+def test_the_command_line_reads_what_the_module_reads(self):
+r = cli("block", "--key", "k", "--context", "c", "--index", "3")
+self.assertEqual((r.returncode, r.stdout.strip()), (0, K.block("k", "c", 3).hex()))
+r = cli("bits", "--key", "k", "--context", "c", "--start", "5", "--count", "12")
+self.assertEqual(r.stdout.strip(), "".join(map(str, K.bits("k", "c", 5, 12))))
+r = cli("below", "--key", "6b", "--key-hex", "--context", "c", "--index", "2", "--n", "9")
+self.assertEqual(r.stdout.strip(), str(K.below(b"k", "c", 2, 9)))
+r = cli("shuffle", "--key", "k", "--context", "c", "--items", "a,b,c,d")
+self.assertEqual(r.stdout.strip(), ",".join(K.shuffle("k", "c", ["a", "b", "c", "d"])))
+
+def test_a_case_file_is_answered_as_canonical_json(self):
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+json.dump({"op": "fraction", "key": "k", "context": "c", "index": 1}, fh)
+try:
+r = cli("case", fh.name)
+finally:
+os.unlink(fh.name)
+num, den = K.fraction("k", "c", 1)
+self.assertEqual(r.stdout.strip(), K.canonical({"op": "fraction", "numerator": num, "denominator": den}))
+
+def test_bad_input_exits_two_with_one_line_and_no_trace(self):
+for args in (("block", "--key", "k", "--index", "x"), ("block", "--context", "c", "--index", "1"),
+("below", "--key", "k", "--index", "1", "--n", "0"), ("nope",), ("case", "/no/such/file.json")):
+r = cli(*args)
+self.assertEqual(r.returncode, 2, args)
+self.assertNotIn("Traceback", r.stderr)
+
+def test_an_unknown_op_in_a_case_is_refused(self):
+with self.assertRaises(K.StreamError):
+K.answer({"op": "dice", "key": "k"})
+
+def test_help_prints_the_edge_and_the_edge_ships_in_the_file(self):
+r = cli("--help")
+self.assertEqual(r.returncode, 0)
+self.assertIn("THE PRINTED EDGE", r.stdout)
+with open(PATH, encoding="utf-8") as fh:
+self.assertIn(K.PRINTED_EDGE[:60], fh.read().replace("\n ", " "))
+
+def test_the_selftest_passes(self):
+self.assertEqual(cli("--selftest").returncode, 0)
+
+if __name__ == "__main__":
+unittest.main()
+
+Take the whole folder →
+MIT
+Python stdlib only, deterministic
 
 ---

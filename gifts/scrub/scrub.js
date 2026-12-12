@@ -350,7 +350,7 @@ if (typeof require !== 'undefined' && require.main === module) {
       var found = scan(text, opts);
       found.forEach(function (f) { console.log(f.kind + ':' + f.line + ':' + f.col + '  ' + f.preview); });
       console.error('\n' + CEILING);
-      process.exit(found.length ? 1 : 0);
+      process.exitCode = found.length ? 1 : 0;   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
     }
   });
 }

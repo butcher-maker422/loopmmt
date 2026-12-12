@@ -508,5 +508,123 @@ class Outlets(unittest.TestCase):
                 W.settle(h, w, outlets=bad)
 
 
+def hip_roof(cells):
+    """An exact hip roof over a set of unit cells, sampled at the cell corners: each corner's height is its L-infinity
+    distance to the nearest cell outside the outline (0 on and off the outline's edge). Every 0 is an eave or ground."""
+    xs, ys = [x for x, _ in cells], [y for _, y in cells]
+    x0, y0, x1, y1 = min(xs) - 1, min(ys) - 1, max(xs) + 2, max(ys) + 2
+    ext = [(x, y) for x in range(x0, x1) for y in range(y0, y1) if (x, y) not in cells]
+    h = []
+    for py in range(y0, y1 + 1):
+        row = []
+        for px in range(x0, x1 + 1):
+            if not any(cx <= px <= cx + 1 and cy <= py <= cy + 1 for cx, cy in cells):
+                row.append(0)
+                continue
+            row.append(min(max(max(ex - px, 0, px - ex - 1), max(ey - py, 0, py - ey - 1)) for ex, ey in ext))
+        h.append(row)
+    return h
+
+
+L_SHAPE = {(x, y) for x in range(6) for y in range(6)} - {(x, y) for x in range(3, 6) for y in range(3, 6)}
+
+
+def eight_connected(cells):
+    cells = {tuple(c) for c in cells}
+    start = min(cells)
+    seen, todo = {start}, [start]
+    while todo:
+        r, c = todo.pop()
+        for n in ((r + a, c + b) for a in (-1, 0, 1) for b in (-1, 0, 1)):
+            if n in cells and n not in seen:
+                seen.add(n)
+                todo.append(n)
+    return seen == cells
+
+
+class EightNeighbours(unittest.TestCase):
+    """Plumb v6: with neighbours=8 the diagonals count as ways, rim cells and touching water."""
+
+    def test_without_neighbours_or_with_four_the_answer_is_v5_s(self):
+        for h, w in Properties.CASES[:120]:
+            base = W.canonical(W.settle(h, w))
+            self.assertEqual(W.canonical(W.settle(h, w, neighbours=None)), base)
+            self.assertEqual(W.canonical(W.settle(h, w, neighbours=4)), base)
+
+    def test_a_hip_roof_drains_with_eight_and_four_alike_and_stands_no_water(self):
+        h = hip_roof(L_SHAPE)
+        eaves = [[r, c] for r, row in enumerate(h) for c, v in enumerate(row) if v == 0]
+        rain = [[1] * len(h[0]) for _ in h]
+        for nb in (4, 8):
+            r = W.settle(h, rain, outlets=eaves, neighbours=nb)
+            self.assertEqual((r["out"], r["lakes"]), (sum(map(sum, rain)), []), nb)
+
+    def test_a_wall_that_touches_only_at_a_corner_leaks_with_eight_and_holds_with_four(self):
+        h = [[1, 1, 9, 9, 9], [1, 2, 9, 9, 9], [9, 9, 0, 9, 9], [9] * 5, [9] * 5]
+        w = wet(5, {(2, 2): 5})
+        self.assertEqual(summary(W.settle(h, w, neighbours=8)), (3, [(2, "2", True)]))
+        self.assertEqual(summary(W.settle(h, w, neighbours=4)), (0, [(5, "5", False)]))
+
+    def test_two_pits_touching_only_at_a_corner_are_one_lake_with_eight(self):
+        h = [[5, 5, 5, 5], [5, 0, 5, 5], [5, 5, 0, 5], [5, 5, 5, 5]]
+        w = wet(4, {(1, 1): 3})
+        self.assertEqual(summary(W.settle(h, w, neighbours=8)), (0, [(3, "3/2", False)]))
+        self.assertEqual(summary(W.settle(h, w, neighbours=4)), (0, [(3, "3", False)]))
+
+    def test_a_peak_whose_only_ways_are_its_diagonals_deals_them_round_robin(self):
+        h = [[9] * 5, [9, 1, 6, 1, 9], [9, 6, 5, 6, 9], [9, 1, 6, 1, 9], [9] * 5]
+        r = W.settle(h, wet(5, {(2, 2): 7}), neighbours=8)
+        self.assertEqual([(x["cells"], x["stock"]) for x in r["lakes"]],
+                         [([[1, 1]], 2), ([[1, 3]], 2), ([[3, 1]], 2), ([[3, 3]], 1)])
+
+    def test_every_lake_is_one_eight_connected_body_and_water_is_never_made_or_lost(self):
+        for h, w in Properties.CASES:
+            r = W.settle(h, w, neighbours=8)
+            self.assertEqual(sum(x["stock"] for x in r["lakes"]) + r["out"], sum(map(sum, w)))
+            for lake in r["lakes"]:
+                self.assertTrue(eight_connected(lake["cells"]), (h, w))
+
+    def test_with_eight_the_answer_does_not_depend_on_order_or_batching(self):
+        for i, (h, w) in enumerate(Properties.CASES[:120]):
+            base = W.canonical(W.settle(h, w, neighbours=8))
+            cells = [(r, c) for r in range(len(h)) for c in range(len(h[0]))]
+            random.Random(i).shuffle(cells)
+            self.assertEqual(W.canonical(W.settle(h, w, list(cells), neighbours=8)), base, (h, w))
+            units = [(r, c, 1) for r in range(len(h)) for c in range(len(h[0])) for _ in range(w[r][c])]
+            random.Random(i + 1).shuffle(units)
+            self.assertEqual(W.canonical(W.settle(h, w, parcels=units, neighbours=8)), base, (h, w))
+
+    def test_with_eight_splitting_water_across_two_days_never_changes_where_it_rests(self):
+        rng = random.Random(8188)
+        for _ in range(120):
+            R, C = rng.randint(3, 7), rng.randint(3, 7)
+            h = [[rng.randint(0, 6) for _ in range(C)] for _ in range(R)]
+            A = [[rng.choice([0, 0, rng.randint(0, 3)]) for _ in range(C)] for _ in range(R)]
+            B = [[rng.choice([0, 0, rng.randint(0, 3)]) for _ in range(C)] for _ in range(R)]
+            AB = [[A[i][j] + B[i][j] for j in range(C)] for i in range(R)]
+            d1 = W.settle(h, A, pointers={}, neighbours=8)
+            d2 = W.settle(h, _held_next(h, d1, B), pointers=d1["pointers"], neighbours=8)
+            one = W.settle(h, AB, pointers={}, neighbours=8)
+            self.assertEqual((d2["lakes"], d1["out"] + d2["out"]), (one["lakes"], one["out"]))
+
+    def test_the_command_line_reads_neighbours(self):
+        import json, subprocess, sys, tempfile
+        h = [[1, 1, 9, 9, 9], [1, 2, 9, 9, 9], [9, 9, 0, 9, 9], [9] * 5, [9] * 5]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump({"heights": h, "water": wet(5, {(2, 2): 5}), "neighbours": 8}, fh)
+        try:
+            r = subprocess.run([sys.executable, _spec.origin, "settle", fh.name], capture_output=True, text=True)
+        finally:
+            os.unlink(fh.name)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(summary(json.loads(r.stdout)), (3, [(2, "2", True)]))
+
+    def test_neighbours_other_than_four_or_eight_are_refused(self):
+        h, w = ring(3, {(1, 1): 0}), wet(3, {})
+        for bad in (6, 0, 3, True, 8.0, "8", [8], -8):
+            with self.assertRaises(W.CaseError, msg=repr(bad)):
+                W.settle(h, w, neighbours=bad)
+
+
 if __name__ == "__main__":
     unittest.main()

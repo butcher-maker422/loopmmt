@@ -73,6 +73,24 @@ ck('one arg => exit 2, no stack trace', one.code === 2 && !/\bat \w/.test(one.er
 var help = run(['--help']);
 ck('--help => exit 0', help.code === 0);
 
+// a big diff passes a pipe whole (process.exit cut it at 64 KiB; owed gift-cli-exit-cuts-piped-output)
+(function () {
+  var os = require('os'), fs = require('fs'), path = require('path');
+  var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jd-'));
+  var a = [], b = [];
+  for (var i = 0; i < 3000; i++) { a.push(JSON.stringify({ id: i, v: 'old-' + i })); b.push(JSON.stringify({ id: i, v: 'new-' + i })); }
+  fs.writeFileSync(path.join(dir, 'a.jsonl'), a.join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, 'b.jsonl'), b.join('\n') + '\n');
+  var r = cp.spawnSync('sh', ['-c', '"' + process.execPath + '" "' + here + '" --key id --out json "' + path.join(dir, 'a.jsonl') + '" "' + path.join(dir, 'b.jsonl') + '" | cat'],
+    { encoding: 'utf8', maxBuffer: 1 << 26 });
+  var whole = false;
+  try { whole = JSON.parse(r.stdout).changed.length === 3000; } catch (e) { whole = false; }
+  ck('a 3,000-change diff passes a pipe whole (' + r.stdout.length + ' bytes)', r.stdout.length > 65536 && whole);
+  var src = fs.readFileSync(here, 'utf8').replace(/^\s*\/\/.*$/gm, '');
+  ck('the CLI sets process.exitCode, never process.exit()', !/process\.exit\(/.test(src));
+  fs.rmSync(dir, { recursive: true, force: true });
+})();
+
 if (fails.length) {
   console.error('RED: ' + fails.length + ' failed: ' + fails.join(', ') + '  [test_jsonl-diff]');
   process.exit(1);

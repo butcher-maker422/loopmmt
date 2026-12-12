@@ -422,7 +422,7 @@ function main() {
     process.stderr.write('\n(' + CEILING + ')\n');
   }
   // exit code: 0 on a clean quorum, 2 on no-quorum/tie (so it gates in a pipe)
-  process.exit(r.verdict === 'quorum' ? 0 : 2);
+  process.exitCode = r.verdict === 'quorum' ? 0 : 2;   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
 }
 
 /* ---- exports (browser attach + Node require) ------------------------------ */

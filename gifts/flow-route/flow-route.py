@@ -33,6 +33,7 @@ tick; a tick counts transfers, never time.
 USAGE
     flow-route.py settle CASE.json      the settled state as canonical JSON (exit 0; 2 a malformed case)
     flow-route.py trace CASE.json       the same with every transfer, in order
+    flow-route.py reading CASE.json     v6: the design-storm reading commission-predicates reads (exit 0; 2 malformed)
     flow-route.py --selftest            the built-in battery (exit 0 all pass)
     CASE.json: {"heights": [[int, ...], ...], "water": [[int >= 0, ...], ...]}  (same rectangular shape)
                optional "pointers": {...} (v3: carried tie pointers) · optional "outlets": [[row, column], ...]
@@ -40,6 +41,31 @@ USAGE
                optional "pointers": {"cell r,c|w;w": int, "lake r,c|s;s": int, ...}  (v3: carried tie pointers; the
                answer then carries them out for the next lot-day, read off the replay through the settled network —
                the same names and the same rule as water-oracle Plumb v4, held to it by conformance)
+               optional "neighbours": 4 | 8  (v5: eight for a roof, as water-oracle Plumb v6; four, the default)
+
+THE READING (v6, Plumb v6)
+    READING CASE: {"heights", "storm": int >= 0 poured on every cell, "covers": [[name, ...], ...] (the heights' shape,
+    names [a-z0-9-] of 1 to 32 characters), optional "outlets", "side_m" (metres per cell side, default 1), "per_m"
+    (height units per metre, default 1)}. It settles the storm and reads the settled network as commission-predicates'
+    runoff reading {"cells": {cover: n}, "stored": int, "path": {"m", "drop", "drop_units", "per_m", "covers"}}:
+      cells   the contributing cells by cover: water set down on one can reach the point (the edge or an outlet) on
+              some branch, through depressions the storm filled. The catchment of a hollow it did not fill drains to
+              that hollow and is not contributing. Edge cells always contribute.
+      stored  the water held in the filled depressions on the contributing area (any > 0 is not a dry site).
+      path    the most remote route to the point: at a tie the longer branch (then the one ending higher, then rank
+              order); through a filled depression the shortest route over its cells to a spill. m = cells on the route
+              x side_m; drop_units = start - end in height units, a submerged start at its water's level (v7: the
+              fall exactly, at the grain the land is held); per_m = the case's; drop = floor(drop_units / per_m) whole
+              metres; covers = every cover on the route. Longest route wins; a tie goes to the smaller drop, then the first
+              start in row-major order. Four neighbours only (a diagonal's length is irrational).
+
+EIGHT NEIGHBOURS (Plumb v5)
+    Pass `neighbours` = 8 and every cell has eight neighbours: the diagonals are ways down, rim cells, catchment and
+    touching water, so a lake is an eight-connected body. A roof needs it: a hip roof's valley runs on the diagonal,
+    and with four neighbours each valley point has no lower neighbour, so the terrain pass lists a hollow there (of
+    capacity 0: it holds nothing and passes on what it gets) and the stream steps around it instead of running down
+    the valley. Terrain keeps four: with eight, water slips diagonally between two wall cells that touch only at a
+    corner. Only 4 and 8 are accepted; without `neighbours` (or with 4) the answer is v4's, save its version.
 
 THE PRINTED EDGE
     flow-route says where still water comes to rest on a grid of heights and which transfers took it there; it does
@@ -56,7 +82,7 @@ from fractions import Fraction
 PRINTED_EDGE = ("flow-route says where still water comes to rest on a grid of heights and which transfers took it "
                 "there; it does not model how fast water moves, rain rates, soaking into the ground, evaporation or "
                 "ice, and its ticks count transfers, not time.")
-VERSION = "v4"
+VERSION = "v6"
 OFF = "edge"
 
 
@@ -90,11 +116,13 @@ def validate(heights, water):
 class Land:
     """The heights, read only. Cells are (row, column)."""
 
-    def __init__(self, heights, outlets=frozenset()):
+    def __init__(self, heights, outlets=frozenset(), neighbours=4):
         self.h = heights
         self.rows, self.cols = len(heights), len(heights[0])
         self.outlets = outlets    # v4: interior cells that drain like the edge (a sea); empty by default
         self.ways_memo = {}       # a cell's unrestricted ways: the heights never change, so each is found once
+        if neighbours == 8:       # v5: a roof. The four-neighbour around() below is left exactly as shipped
+            self.around = self._around8
 
     def z(self, c):
         return self.h[c[0]][c[1]]
@@ -117,6 +145,12 @@ class Land:
         if r + 1 < self.rows:
             out.append((r + 1, k))
         return out
+
+    def _around8(self, c):
+        """v5: the eight neighbours in row-major order (the four-neighbour order with the corners in their places)."""
+        r, k = c
+        return [(r + a, k + b) for a in (-1, 0, 1) for b in (-1, 0, 1)
+                if (a or b) and 0 <= r + a < self.rows and 0 <= k + b < self.cols]
 
     def cells(self):
         return [(r, k) for r in range(self.rows) for k in range(self.cols)]
@@ -251,9 +285,10 @@ def deal(rotor, node, outs, v):
     return [(o, n) for i, o in enumerate(outs) for n in ((v + k - 1 - (i - p) % k) // k,) if n]
 
 
-def depressions(heights, outlets=None):
-    """The terrain pass alone: {depression name: (sorted region cells, spill height, spill cells, capacity)}."""
-    land = Land(heights, _outlets(heights, outlets))
+def depressions(heights, outlets=None, neighbours=None):
+    """The terrain pass alone: {depression name: (sorted region cells, spill height, spill cells, capacity)}.
+    `neighbours` (v5) is 4 (the default) or 8."""
+    land = Land(heights, _outlets(heights, outlets), _neighbours(neighbours))
     groups, pits = sinks(land)
     out = {}
     for g in groups:
@@ -269,8 +304,8 @@ def _name(x):
 
 
 class Router:
-    def __init__(self, heights, keep_trace, order=None, outlets=frozenset()):
-        self.land = Land(heights, outlets)
+    def __init__(self, heights, keep_trace, order=None, outlets=frozenset(), neighbours=4):
+        self.land = Land(heights, outlets, neighbours)
         groups, self.pits = sinks(self.land)
         self.dep, self.owner, self.into = {}, {}, {}
         for i, g in enumerate(groups):
@@ -750,19 +785,30 @@ def _outlets(heights, outlets):
     return frozenset(out)
 
 
-def settle(heights, water, trace=False, order=None, pointers=None, outlets=None, passing=True):
+def _neighbours(neighbours):
+    """v5: 4 (the default, for None) or 8, as a whole number (the same rule as water-oracle Plumb v6). The type decides:
+    8.0 compares equal to 8 and True to 1, so a float or a bool is refused however it compares."""
+    if neighbours is None:
+        return 4
+    if type(neighbours) is not int or neighbours not in (4, 8):
+        raise CaseError("neighbours is 4 or 8")
+    return neighbours
+
+
+def settle(heights, water, trace=False, order=None, pointers=None, outlets=None, passing=True, neighbours=None):
     """-> the settled state (plain JSON types). With trace=True, also every transfer in order and every merge.
     `order` (depression ids) is for the battery's order-independence check; the answer must not depend on it.
     `pointers` (v3) carries the tie pointers in from the last lot-day; the answer then carries them out (`pointers`),
     read off the replay through the settled network (the tie note v1.3); without it the answer is v2's.
     `outlets` (v4) names interior cells that drain like the grid's edge, as water-oracle Plumb v5 does; without it (or
     with []) the answer is v3's.
+    `neighbours` (v5) is 4 or 8, as water-oracle Plumb v6; without it (or with 4) the answer is v4's.
     `passing=False` leaves the passing water out of the answer and never computes it, for a caller that reads only
     the lakes, the trace or `out` (it is most of a big pour's time); every other field is the same bytes."""
     validate(heights, water)
     if type(passing) is not bool:                     # 0 and 1 compare equal to False and True: the type decides
         raise CaseError(f"passing is True or False, not {passing!r}")
-    r = Router(heights, trace, order, _outlets(heights, outlets))
+    r = Router(heights, trace, order, _outlets(heights, outlets), _neighbours(neighbours))
     if pointers is not None:
         for name, p in pointers.items():
             if not isinstance(p, int) or isinstance(p, bool) or p < 0 or not isinstance(name, str):
@@ -774,6 +820,296 @@ def settle(heights, water, trace=False, order=None, pointers=None, outlets=None,
     if pointers is not None:
         res["pointers"] = r.carried_out()
     return res
+
+
+# ── the reading (v6) ────────────────────────────────────────────────────────────────────────────────────────────────
+
+SCALE_MAX = 1 << 20
+
+
+def _cover_name(x):
+    return isinstance(x, str) and 1 <= len(x) <= 32 and all(ch in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in x)
+
+
+def reading(heights, storm, covers, outlets=None, side_m=1, per_m=1, neighbours=None):
+    """v6: the design-storm reading. Pour `storm` units on every cell, settle, and read the settled network as
+    commission-predicates' runoff reading {cells, stored, path}."""
+    if neighbours is not None:
+        raise CaseError("the reading runs on four neighbours, as terrain does: leave neighbours out")
+    if type(storm) is not int or storm < 0:
+        raise CaseError("storm is a whole number of water units >= 0, poured on every cell")
+    for name, v in (("side_m", side_m), ("per_m", per_m)):
+        if type(v) is not int or not 1 <= v <= SCALE_MAX:
+            raise CaseError(f"{name} is a whole number from 1 to {SCALE_MAX}")
+    zeros = [[0] * len(row) if isinstance(row, list) else [] for row in heights] if isinstance(heights, list) else []
+    validate(heights, zeros)
+    rows, cols = len(heights), len(heights[0])
+    if not isinstance(covers, list) or len(covers) != rows or not all(
+            isinstance(row, list) and len(row) == cols for row in covers):
+        raise CaseError("covers has the same shape as heights")
+    if not all(_cover_name(x) for row in covers for x in row):
+        raise CaseError("every cover is a name of 1 to 32 characters from a-z, 0-9 and '-'")
+    r = Router(heights, False, None, _outlets(heights, outlets), 4)
+    r.run([[storm] * cols for _ in range(rows)])
+    while True:                                        # full depressions with no way out but each other: the settle
+        ring = None                                    # merges them only when water must pass, so a storm that fills
+        for i in sorted(r.dep):                        # them exactly leaves them apart. One more unit would merge
+            if r.full(i):                              # them, as here (the same merge, re-flooded from the union)
+                ring = r.trapped(i)
+                if ring:
+                    break
+        if not ring:
+            break
+        r.merge(ring)
+    land = r.land
+    owner = {c: r.live(i) for c, i in r.owner.items()}
+
+    # where water set down at each cell first comes to rest, over every branch (ways run strictly downhill)
+    term = {}
+    for c in sorted(land.cells(), key=land.rank):
+        if land.on_edge(c):
+            term[c] = (OFF,)
+        elif c in owner:
+            term[c] = (owner[c],)
+        else:
+            w = ways(land, c)
+            if not w:
+                raise AssertionError("an interior cell with no way down outside every depression")
+            term[c] = tuple(sorted(set().union(*(term[x] for x in w)), key=str))
+
+    def spill_terms(i, s):
+        if land.on_edge(s):
+            return (OFF,)
+        if s in owner:
+            return (owner[s],)
+        return tuple(t for w in ways(land, s, r.dep[i].region) for t in term[w])
+
+    full = sorted(i for i, d in r.dep.items() if d.stock >= d.cap)
+    feeds = {}                                         # target -> the full depressions spilling into it
+    for i in full:
+        for s in r.dep[i].spills:
+            for t in spill_terms(i, s):
+                feeds.setdefault(t, set()).add(i)
+    reach, todo = set(), [OFF]                         # reverse search from the point over full depressions
+    while todo:
+        for i in sorted(feeds.get(todo.pop(), ()), key=str):
+            if i not in reach:
+                reach.add(i)
+                todo.append(i)
+
+    def drains(c):
+        return any(t == OFF or t in reach for t in term[c])
+
+    cells = {}
+    for c in land.cells():
+        if drains(c):
+            k = covers[c[0]][c[1]]
+            cells[k] = cells.get(k, 0) + 1
+    stored = sum(r.dep[i].stock for i in reach)
+
+    names = sorted({x for row in covers for x in row})
+    bit = {n: 1 << j for j, n in enumerate(names)}
+
+    def cb(c):
+        return bit[covers[c[0]][c[1]]]
+
+    # depressions on the contributing area that spill into each other stand as one body: condense them (Tarjan),
+    # so a route crosses each body once and leaves it by a spill that goes somewhere else
+    into = {i: sorted({t for s in r.dep[i].spills for t in spill_terms(i, s) if t in reach}, key=str) for i in reach}
+    comp, low, idx, stk, onstk, counter = {}, {}, {}, [], set(), [0]
+    for root in sorted(reach, key=str):
+        if root in idx:
+            continue
+        work = [(root, 0)]
+        while work:
+            v, k = work.pop()
+            if k == 0:
+                idx[v] = low[v] = counter[0]
+                counter[0] += 1
+                stk.append(v)
+                onstk.add(v)
+            if k < len(into[v]):
+                work.append((v, k + 1))
+                u = into[v][k]
+                if u not in idx:
+                    work.append((u, 0))
+                elif u in onstk:
+                    low[v] = min(low[v], idx[u])
+                continue
+            for u in into[v]:
+                if u in onstk and idx[u] > idx[v]:
+                    low[v] = min(low[v], low[u])
+            if low[v] == idx[v]:
+                members = []
+                while True:
+                    u = stk.pop()
+                    onstk.discard(u)
+                    members.append(u)
+                    if u == v:
+                        break
+                key = min(members, key=str)
+                for u in members:
+                    comp[u] = key
+    body = {}
+    for i in reach:
+        body.setdefault(comp[i], set()).update(r.dep[i].region)
+
+    def inside(k, cell):
+        return any(t in reach and comp[t] == k for t in term[cell])
+
+    for i in sorted(reach, key=str):                   # the dry cells water crosses between one body's depressions
+        k = comp[i]
+        for s0 in r.dep[i].spills:
+            if not any(t in reach and comp[t] == k for t in spill_terms(i, s0)) or land.on_edge(s0):
+                continue
+            todo = [(s0, True)]
+            while todo:
+                x, first = todo.pop()
+                if x in owner or x in body[k] and not first:
+                    continue
+                body[k].add(x)
+                for w in (ways(land, x, r.dep[i].region) if first else ways(land, x)):
+                    if w not in body[k] and inside(k, w):
+                        todo.append((w, False))
+    exits = {}
+    for i in reach:
+        k = comp[i]
+        for s in r.dep[i].spills:
+            if any(t == OFF or (t in reach and comp[t] != k) for t in spill_terms(i, s)):   # an edge spill's terms are OFF
+                exits.setdefault(k, set()).add(s)
+        for x in body[k]:                              # a transfer cell whose ways also leave the body
+            if x not in owner and any(drains(w) and not inside(k, w) for w in ways(land, x)):
+                exits.setdefault(k, set()).add(x)
+
+    crossing = {}
+
+    def cross(k, s):
+        """The shortest route over body k's cells to its exit s: {cell: (cells on it, covers)}. Breadth-first, seeded
+        from the cells beside s in row-major order, neighbours in land.around order."""
+        key = (k, s)
+        if key not in crossing:
+            region = body[k] - {s}
+            got, q = {}, []
+            for n in sorted(land.around(s)):
+                if n in region and n not in got:
+                    got[n] = (1, cb(n))
+                    q.append(n)
+            for c in q:
+                n0, m0 = got[c]
+                for n in land.around(c):
+                    if n in region and n not in got:
+                        got[n] = (n0 + 1, m0 | cb(n))
+                        q.append(n)
+            crossing[key] = got
+        return crossing[key]
+
+    def exit_drains(k, s):
+        if land.on_edge(s):
+            return True
+        if s in owner:
+            j = owner[s]
+            return j in reach and comp[j] != k
+        return any(drains(w) for w in ways(land, s, body[k]))
+
+    def better(a, b):
+        return b is None or (a[0], a[1]) > (b[0], b[1])
+
+    memo = {}
+
+    def succ(node):
+        if node[0] == "c":
+            c = node[1]
+            if land.on_edge(c):
+                return []
+            if c in owner:
+                k = comp[owner[c]]
+                return [("s", k, s) for s in sorted(exits.get(k, ()), key=land.rank) if exit_drains(k, s)]
+            return [("c", w) for w in ways(land, c) if drains(w)]
+        _, k, s = node
+        if land.on_edge(s):
+            return []
+        if s in owner:
+            return [("c", s)]
+        return [("c", w) for w in ways(land, s, body[k]) if drains(w)]
+
+    def compute(node):
+        nxt = succ(node)
+        if node[0] == "c":
+            c = node[1]
+            if not nxt:
+                return (1, land.z(c), cb(c))
+            best = None
+            if c in owner:
+                for sn in nxt:
+                    got = cross(sn[1], sn[2]).get(c)
+                    if got is None:
+                        continue
+                    L, ez, m = memo[sn]
+                    cand = (got[0] + L, ez, got[1] | m)
+                    if better(cand, best):
+                        best = cand
+            else:
+                for w in nxt:
+                    L, ez, m = memo[w]
+                    cand = (1 + L, ez, cb(c) | m)
+                    if better(cand, best):
+                        best = cand
+            if best is None:
+                raise AssertionError("a contributing cell with no route to the point")
+            return best
+        _, k, s = node
+        if not nxt:
+            return (1, land.z(s), cb(s))
+        if nxt[0] == ("c", s):
+            return memo[nxt[0]]
+        best = None
+        for w in nxt:
+            L, ez, m = memo[w]
+            cand = (1 + L, ez, cb(s) | m)
+            if better(cand, best):
+                best = cand
+        return best
+
+    def value(start):
+        stack, on = [start], set()
+        while stack:
+            node = stack[-1]
+            if node in memo:
+                stack.pop()
+                on.discard(node)
+                continue
+            missing = [x for x in succ(node) if x not in memo]
+            if missing:
+                if node in on:
+                    raise AssertionError("a route that returns to where it was")
+                on.add(node)
+                for x in missing:
+                    if x in on:
+                        raise AssertionError("a route that returns to where it was")
+                    stack.append(x)
+                continue
+            memo[node] = compute(node)
+            on.discard(node)
+            stack.pop()
+        return memo[start]
+
+    top = None
+    for c in sorted(land.cells()):
+        if not drains(c):
+            continue
+        L, ez, m = value(("c", c))
+        start = land.z(c)
+        if c in owner and r.dep[owner[c]].spill_z > start:
+            start = r.dep[owner[c]].spill_z
+        if start < ez:
+            raise AssertionError("a route that ends above where it starts")
+        key = (L, -(start - ez))
+        if top is None or key > top[0]:
+            top = (key, L, start - ez, m)
+    _, L, d, m = top
+    return {"cells": {k: cells[k] for k in sorted(cells)}, "stored": stored,
+            "path": {"m": L * side_m, "drop": d // per_m, "drop_units": d, "per_m": per_m,
+                     "covers": [n for n in names if m & bit[n]]}}
 
 
 def canonical(result):
@@ -813,7 +1149,7 @@ def main(argv=None):
     if a[:1] in (["--help"], ["-h"]):
         print(__doc__.strip())
         return 0
-    if len(a) != 2 or a[0] not in ("settle", "trace"):
+    if len(a) != 2 or a[0] not in ("settle", "trace", "reading"):
         print(__doc__.split("USAGE")[1].split("THE PRINTED EDGE")[0].strip(), file=sys.stderr)
         return 2
     try:
@@ -821,11 +1157,19 @@ def main(argv=None):
             case = json.load(fh)
         if not isinstance(case, dict):
             raise CaseError("a case is a JSON object with heights and water")
+        if a[0] == "reading":
+            extra = set(case) - {"heights", "storm", "covers", "outlets", "side_m", "per_m", "neighbours"}
+            if extra:
+                raise CaseError(f"a reading case has no field {sorted(extra)[0]!r}")
+            print(canonical(reading(case.get("heights"), case.get("storm"), case.get("covers"),
+                                    outlets=case.get("outlets"), side_m=case.get("side_m", 1),
+                                    per_m=case.get("per_m", 1), neighbours=case.get("neighbours"))))
+            return 0
         ptr = case.get("pointers")
         if ptr is not None and not isinstance(ptr, dict):
             raise CaseError("pointers is a JSON object of carried tie pointers")
         print(canonical(settle(case.get("heights"), case.get("water"), trace=(a[0] == "trace"), pointers=ptr,
-                                outlets=case.get("outlets"))))
+                                outlets=case.get("outlets"), neighbours=case.get("neighbours"))))
     except (OSError, ValueError, CaseError) as e:
         print(f"flow-route: {e}", file=sys.stderr)
         return 2

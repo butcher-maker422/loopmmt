@@ -471,11 +471,11 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
     if (useStdin) {
       var chunks = [];
       process.stdin.on('data', function (d) { chunks.push(d); });
-      process.stdin.on('end', function () { emit(Buffer.concat(chunks).toString('utf8')); process.exit(0); });
+      process.stdin.on('end', function () { emit(Buffer.concat(chunks).toString('utf8')); process.exitCode = 0; });   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
     } else {
       if (!inFile) throw new Error('no input file (use - for stdin, or --help)');
       emit(fs.readFileSync(inFile, 'utf8'));
-      process.exit(0);
+      process.exitCode = 0;   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
     }
   } catch (e) {
     process.stderr.write('dialect: ' + (e && e.message ? e.message : String(e)) + '\n');
