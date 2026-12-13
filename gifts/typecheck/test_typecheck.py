@@ -132,6 +132,60 @@ def golden_checks(m):
     os.unlink(path)
     out.append(("a JSON Lines manifest loads slug -> port_verb", loaded == {"a": "source", "b": "sink"}))
 
+    # --- v3 ports: a declared port decides, field by field, over the role (the Joinery R9) ---
+    PV = dict(VERBS, isnk="sink", rep="fold", txt="transform", arg="transform", fil="filter", none_out="transform")
+    PORTS = {"isnk": {"in": "stdin", "out": "stdout-text"}, "rep": {"in": "repo"},
+             "txt": {"in": "stdin", "out": "stdout-text"}, "arg": {"in": "argv"},
+             "fil": {"out": "file"}, "none_out": {"out": "none"}}
+    hops, ok = m.typecheck_pipeline(["src", "isnk", "txt"], PV, PORTS)
+    tail = [h for h in hops if h["kind"] == "hop" and h["from"] == "isnk"][0]
+    out.append(("a sink whose port writes stdout-text feeds a stdin stage (the published iso-sink | porch)",
+                ok is True and tail.get("carries") == "text" and "unproven" in tail["reason"]))
+    hops, ok = m.typecheck_pipeline(["src", "rep"], PV, PORTS)
+    st = [h for h in hops if h["kind"] == "stage" and h["slug"] == "rep"][0]
+    out.append(("a port reading the repo is refused after the first stage, on the port's word",
+                ok is False and st["role_ok"] is False and "reads repo" in st["reason"]))
+    hops, ok = m.typecheck_pipeline(["src", "arg"], PV, PORTS)
+    hop = [h for h in hops if h["kind"] == "hop"][0]
+    out.append(("an argv port drops the stream: the hop fails on the accept side",
+                ok is False and hop["typechecks"] is False and "reads argv" in hop["reason"]))
+    hops, ok = m.typecheck_pipeline(["rep", "xf"], PV, PORTS)
+    out.append(("a port declaring only in: its out falls back to the role (a fold emits)", ok is True))
+    hops, ok = m.typecheck_pipeline(["fil", "snk"], PV, PORTS)
+    out.append(("an out: file stage feeds nothing", ok is False))
+    hops, ok = m.typecheck_pipeline(["none_out", "snk"], PV, PORTS)
+    out.append(("an out: none stage feeds nothing", ok is False))
+    hops, ok = m.typecheck_pipeline(["src", "fil"], PV, PORTS)
+    out.append(("an out: file stage is legal last (its in falls back to the role)", ok is True))
+    hops, ok = m.typecheck_pipeline(["src", "xf", "snk"], PV, PORTS)
+    out.append(("stages with no port read exactly as before, with no port key",
+                ok is True and all("port" not in h and "carries" not in h for h in hops)))
+    out.append(("a declared stdout-jsonl head carries jsonl",
+                m.typecheck_pipeline(["src", "xf"], dict(PV), {"src": {"out": "stdout-jsonl"}})[0][-1].get("carries") == "jsonl"))
+    for bad in ({"in": "pigeon"}, {"out": "stdout-yaml"}, {"in": "stdin", "colour": "red"}, {}, "stdin"):
+        hops, ok = m.typecheck_pipeline(["src", "xf"], PV, {"xf": bad})
+        st = [h for h in hops if h["kind"] == "stage" and h["slug"] == "xf"][0]
+        out.append((f"a malformed port {bad!r} is UNRESOLVED, never guessed",
+                    ok is False and st["reason"].startswith("UNRESOLVED — malformed port")))
+    hops, ok = m.typecheck_pipeline(["src", "txt*3", "snk"], PV, PORTS)
+    out.append(("a stdin-to-stdout port can be looped", ok is True))
+    hops, ok = m.typecheck_pipeline(["arg*2", "snk"], PV, PORTS)
+    out.append(("a port that reads no stdin cannot be looped", ok is False))
+    fd, path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w") as fh:
+        fh.write('{"slug": "a", "port_verb": "fold", "port": {"in": "repo"}}\n{"slug": "b", "port_verb": "sink"}\n')
+    try:
+        loaded = m.load_manifest(path)
+    except Exception:
+        loaded = None
+    os.unlink(path)
+    out.append(("load_manifest returns verbs and declared ports",
+                loaded == ({"a": "fold", "b": "sink"}, {"a": {"in": "repo"}})))
+    s_rec = m.summary_record(["rep", "xf"], *m.typecheck_pipeline(["rep", "xf"], PV, PORTS))
+    s_bare = m.summary_record(["src", "xf"], *m.typecheck_pipeline(["src", "xf"], PV, PORTS))
+    out.append(("the summary says how many ports it read, and says nothing when none were declared",
+                s_rec.get("ports_read") == 1 and "ports_read" not in s_bare))
+
     out.append(("EMITS(sink) False / EMITS(source) True", (m.EMITS("sink") is False) and (m.EMITS("source") is True)))
     out.append(("ACCEPTS(source) False / ACCEPTS(sink) True", (m.ACCEPTS("source") is False) and (m.ACCEPTS("sink") is True)))
 
@@ -146,18 +200,30 @@ MUTATIONS = [
     ("EMITS inverted", 'return v != "sink"', 'return v == "sink"'),
     ("conformsTo always True", "return candidate in subtypes(required)", "return True"),
     ("endpoint ACCEPTS check disabled",
-     'if pos in ("middle", "last") and not ACCEPTS(verb):',
-     'if False and pos in ("middle", "last") and not ACCEPTS(verb):'),
+     'if pos in ("middle", "last") and not accepts:',
+     'if False and pos in ("middle", "last") and not accepts:'),
     ("endpoint EMITS check disabled",
-     'if pos in ("first", "middle") and not EMITS(verb):',
-     'if False and pos in ("first", "middle") and not EMITS(verb):'),
+     'if pos in ("first", "middle") and not emits:',
+     'if False and pos in ("first", "middle") and not emits:'),
     ("unresolved slug silently guessed transform",
      "verb = verbs.get(slug)",
      'verb = verbs.get(slug) or "transform"'),
     ("gate ignores ACCEPTS", "passes = emits and accepts", "passes = emits"),
     ("loop bound not enforced", "    if passes < 1 or passes > MAX_PASSES:", "    if False:"),
     ("unclosed fold loopable", 'if verb == "fold" and not loop["closed"]:', "if False:"),
-    ("loop refusal ignored", "if loop_error or (loop is not None and loop_refusal(verb, loop)):", "if False:"),
+    ("loop refusal ignored", "        if refusal:\n", "        if False:\n"),
+    ("port in ignored", 'if port and "in" in port:\n        return port["in"] == "stdin", "port"', 'if False:\n        pass'),
+    ("port in accepts anything", 'return port["in"] == "stdin", "port"', 'return True, "port"'),
+    ("port out ignored", 'if port and "out" in port:\n        carries', 'if False:\n        carries'),
+    ("text out not a pipe", 'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}', 'PIPE_OUTS = {"stdout-jsonl": "jsonl"}'),
+    ("file out treated as a pipe", 'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}',
+     'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text", "file": "jsonl"}'),
+    ("malformed port guessed", 'if slug in ports and port_problem(port):', 'if False:'),
+    ("unknown port key allowed", '    if extra:\n        return "unknown', '    if False:\n        return "unknown'),
+    ("ports never handed to the walk", "    ports = ports or {}", "    ports = {}"),
+    ("port loop check off", 'if refusal is None and loop is not None and not (accepts and emits):', 'if False:'),
+    ("text hop not labelled", '        if e_basis == "port":\n            record["carries"]', '        if False:\n            record["carries"]'),
+    ("ports_read silent", '    if ports_read:\n', '    if False:\n'),
     ("JSON Lines fallback removed", "    except json.JSONDecodeError:\n        # JSON Lines", "    except KeyError:\n        # JSON Lines"),
 ]
 

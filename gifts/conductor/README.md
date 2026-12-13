@@ -90,6 +90,20 @@ pass is its own ledger record, and a `loop-end` record says why the loop stopped
 asked to run `until fixed` that hits its bound first is recorded `settled: false`: the output still flows on, and the
 record says it never settled.
 
+## Ports — when the verb doesn't say how data arrives
+
+A stage piped in on stdin may say how data really reaches it, beside its verb:
+
+```json
+{"slug": "worklog",  "port_verb": "fold", "port": {"in": "repo"},  "cmd": ["python3", "worklog.py"]}
+{"slug": "iso-sink", "port_verb": "sink", "port": {"in": "stdin", "out": "stdout-text"}, "cmd": ["node", "iso-sink.js"]}
+```
+
+A declared `in` decides whether the stage can be fed (only `stdin` can); a declared `out` decides whether it feeds
+the next stage (`stdout-jsonl` or `stdout-text` can). A field you leave out falls back to the verb, so a score with no
+port runs exactly as before. A port conductor can't read is refused before anything runs (exit 4). It is the same
+rule `typecheck` uses, so the two always agree on a pipe.
+
 ## The honest ceiling
 
 conductor **runs the commands you give it** — it is exactly as safe as the

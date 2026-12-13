@@ -146,6 +146,130 @@ class TestManifestShapes(unittest.TestCase):
         os.unlink(path)
 
 
+def _write(text):
+    fd, path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return path
+
+
+def _run_main(argv):
+    out, err = io.StringIO(), io.StringIO()
+    so, se = sys.stdout, sys.stderr
+    try:
+        sys.stdout, sys.stderr = out, err
+        code = M.main(argv)
+    finally:
+        sys.stdout, sys.stderr = so, se
+    return code, out.getvalue(), err.getvalue()
+
+
+class TestV2HouseManifest(unittest.TestCase):
+    """v2 (S12.2143): the house manifest is JSON Lines; map reads it (Blueprint B3.2.1, B6.1)."""
+    def test_json_lines_manifest_with_a_header_line_is_read(self):
+        lines = [{"_comment": "header, no slug"}, {"slug": "s", "port_verb": "source"}, {"slug": "k", "port_verb": "sink"}]
+        path = _write("\n".join(json.dumps(x) for x in lines) + "\n")
+        declared, undeclared, ports, reasons = M.read_manifest(path)
+        os.unlink(path)
+        self.assertEqual(sorted(declared), [("k", "sink"), ("s", "source")])
+        self.assertEqual((undeclared, ports, reasons), ([], {}, {}))
+
+    def test_a_line_that_is_not_json_is_refused_with_exit_2(self):
+        path = _write('{"slug": "s", "port_verb": "source"}\nnot json\n')
+        code, out, err = _run_main(["summary", "--manifest", path])
+        os.unlink(path)
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.startswith("map: ") and "line 2" in err)
+
+    def test_a_document_with_no_entry_list_is_refused_with_exit_2_not_a_traceback(self):
+        path = _write('{"nope": 1}')
+        code, out, err = _run_main(["read", "--manifest", path])
+        os.unlink(path)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("no entry list", err)
+
+
+class TestV2DeclaredPorts(unittest.TestCase):
+    """v2: a declared in/out decides its side over the role, field by field (B3.2.2; typecheck v3's rule)."""
+    def setUp(self):
+        self.decl = [("lat", "fold"), ("iso", "sink"), ("porch", "transform"), ("wl", "fold"), ("src", "source")]
+        self.ports = {"iso": {"in": "stdin", "out": "stdout-text"}, "porch": {"in": "stdin", "out": "stdout-text"},
+                      "wl": {"in": "repo"}}
+
+    def test_a_declared_in_other_than_stdin_is_fed_by_nobody(self):
+        cm = M.compose_map(self.decl, self.ports)
+        self.assertFalse([p for p in cm["pairs"] if p[1] == "wl"])
+
+    def test_an_undeclared_out_falls_back_to_the_role(self):
+        cm = M.compose_map(self.decl, self.ports)
+        self.assertIn(("wl", "porch"), cm["pairs"])
+
+    def test_a_sink_that_declares_a_text_out_feeds_and_its_pairs_carry_text(self):
+        cm = M.compose_map(self.decl, self.ports)
+        self.assertIn(("iso", "porch"), cm["pairs"])
+        buf = io.StringIO()
+        M.emit_read(cm, [], buf)
+        recs = [json.loads(x) for x in buf.getvalue().splitlines()]
+        iso = [r for r in recs if r.get("from") == "iso"]
+        self.assertTrue(iso and all(r["carries"] == "text" for r in iso))
+        self.assertTrue(all("carries" not in r for r in recs if r.get("from") == "lat"))
+
+    def test_a_declared_file_or_none_out_feeds_nobody(self):
+        cm = M.compose_map([("w", "transform"), ("x", "transform"), ("t", "transform")],
+                           {"w": {"out": "file"}, "x": {"out": "none"}})
+        self.assertFalse([p for p in cm["pairs"] if p[0] in ("w", "x")])
+        self.assertIn(("t", "w"), cm["pairs"])
+
+    def test_the_closed_form_still_counts_the_pairs_with_ports(self):
+        cm = M.compose_map(self.decl, self.ports)
+        self.assertTrue(cm["closed_form_matches"])
+        self.assertEqual(cm["closed_form"], len(cm["pairs"]))
+
+    def test_a_malformed_port_makes_the_tool_undeclared_with_its_reason(self):
+        path = _manifest([{"slug": "a", "port_verb": "transform", "port": {"in": "socket"}},
+                          {"slug": "b", "port_verb": "transform", "port": "stdin"},
+                          {"slug": "c", "port_verb": "transform", "port": {"err": "x"}},
+                          {"slug": "d", "port_verb": "transform", "port": {}},
+                          {"slug": "e", "port_verb": "transform"}])
+        declared, undeclared, ports, reasons = M.read_manifest(path)
+        os.unlink(path)
+        self.assertEqual(declared, [("e", "transform")])
+        self.assertEqual(undeclared, ["a", "b", "c", "d"])
+        self.assertTrue(all(reasons[k].startswith("malformed port") for k in "abcd"))
+
+    def test_no_port_means_no_new_summary_fields(self):
+        rec = M.summary_record(M.compose_map([("a", "source"), ("b", "sink")]), [])
+        self.assertNotIn("ports_read", rec)
+        self.assertNotIn("undeclared_reasons", rec)
+
+
+class TestV2OneNameOneTool(unittest.TestCase):
+    """v2: an entry is one tool, named once (B3.2.6, B6.3)."""
+    def test_every_occurrence_of_a_duplicated_slug_is_undeclared_and_never_pairs_with_itself(self):
+        path = _manifest([{"slug": "a", "port_verb": "transform"}, {"slug": "a", "port_verb": "transform"},
+                          {"slug": "b", "port_verb": "sink"}])
+        declared, undeclared, _, reasons = M.read_manifest(path)
+        os.unlink(path)
+        self.assertEqual(declared, [("b", "sink")])
+        self.assertEqual(undeclared, ["a", "a"])
+        self.assertEqual(reasons, {"a": "duplicate slug"})
+
+    def test_an_entry_with_no_slug_is_named_by_its_place_not_crashed_on(self):
+        path = _manifest([{"slug": "a", "port_verb": "transform"}, {"port_verb": "sink"}, "loose"])
+        code, out, _ = _run_main(["summary", "--manifest", path])
+        os.unlink(path)
+        rec = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual(rec["undeclared"], ["<entry 2>", "<entry 3>"])
+        self.assertEqual(rec["undeclared_reasons"], {"<entry 2>": "no slug", "<entry 3>": "not an object"})
+
+    def test_load_declared_keeps_v1s_two_part_answer_for_callers(self):
+        path = _manifest([{"slug": "a", "port_verb": "source"}])
+        loaded = M.load_declared(path)
+        os.unlink(path)
+        self.assertEqual(loaded, ([("a", "source")], []))
+
+
 class TestMutationIsDetected(unittest.TestCase):
     """Prove the suite is not a no-op: a planted mutation must break a test."""
     def test_mutation_is_detected(self):

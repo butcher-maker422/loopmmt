@@ -70,6 +70,35 @@ has a `slug` and a `port_verb`. A slug you name in the pipeline that isn't in th
 no valid port-verb, is reported as **UNRESOLVED** and fails the check — it is
 never guessed.
 
+## Ports — when the verb doesn't say how data arrives
+
+A verb says what a tool does; it doesn't say how data reaches it. A `fold` that
+reads a git repository, not stdin, is still a fold, and a sink that prints text
+a person (or a next stage) can read is still a sink. An entry may say so
+directly with a **port**, beside its `port_verb`:
+
+```json
+{"slug": "worklog",  "port_verb": "fold", "port": {"in": "repo"}}
+{"slug": "iso-sink", "port_verb": "sink", "port": {"in": "stdin", "out": "stdout-text"}}
+```
+
+`in` is one of `stdin`, `argv`, `file`, `repo`, `none`; `out` is one of
+`stdout-jsonl`, `stdout-text`, `file`, `none`. A declared field decides that
+side: a stage **accepts** the stream only if its `in` is `stdin`, and **emits**
+one only if its `out` is `stdout-jsonl` or `stdout-text`. A field you leave out
+falls back to the verb, so an entry with no port reads exactly as it always
+did. A port with a key or value outside those lists is **UNRESOLVED** — never
+guessed.
+
+```
+typecheck text --pipeline lattice,iso-sink,porch --manifest gifts-manifest.json
+```
+
+passes even though `iso-sink` is a sink, because its port says it writes text to
+stdout; that hop is marked as carrying text, and whether `porch` reads text is
+left unproven (see below). Put anything after `worklog` and the check fails:
+its port reads the repo, so it would ignore what you piped in.
+
 ## Loops
 
 A stage can also be a **bounded loop** of itself, written `slug*N` (run the
@@ -89,7 +118,8 @@ typecheck text --pipeline 'life-fold*200:closed,svg-sink' --manifest gifts-manif
 `typecheck` validates the **port type**, not the **record shape**. Two tools can
 both speak JSON-lines (so the ports agree) while the *records* one emits are not
 the records the other expects. That pipeline typechecks clean here and still
-fails at runtime. `typecheck` is honest about this: it tells you the ports agree,
+fails at runtime. The same goes for text: a hop whose head writes text says so,
+and does not claim the next stage reads it. `typecheck` is honest about this: it tells you the ports agree,
 and it explicitly flags that the record-shape fit is **unproven**. It never
 claims the deeper semantic compatibility it cannot decide.
 

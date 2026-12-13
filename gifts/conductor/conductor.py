@@ -123,14 +123,44 @@ PORT_VERBS = {
 }
 
 
-def emits(verb):
-    """True iff a stage with this verb produces pipeable stdout (can feed right)."""
+PORT_INS = ("stdin", "argv", "file", "repo", "none")
+PORT_OUTS = ("stdout-jsonl", "stdout-text", "file", "none")
+PIPE_OUTS = ("stdout-jsonl", "stdout-text")   # an out a pipe carries
+
+
+def emits(verb, port=None):
+    """True iff a stage produces pipeable stdout (can feed right): a declared port.out decides (a stdout out
+    only), else the verb does (not a sink). The same rule as typecheck v3, restated (gifts never import)."""
+    if port and "out" in port:
+        return port["out"] in PIPE_OUTS
     return verb != "sink"
 
 
-def accepts(verb):
-    """True iff a stage with this verb consumes stdin (can be fed from the left)."""
+def accepts(verb, port=None):
+    """True iff a stage consumes stdin (can be fed from the left): a declared port.in decides (stdin only),
+    else the verb does (not a source)."""
+    if port and "in" in port:
+        return port["in"] == "stdin"
     return verb != "source"
+
+
+def port_problem(port):
+    """Why a declared port is malformed, or None: only {in, out} with the listed values; never guessed."""
+    if not isinstance(port, dict) or not port:
+        return "a port is an object with 'in' and/or 'out'"
+    extra = sorted(k for k in port if k not in ("in", "out"))
+    if extra:
+        return "unknown port key(s): " + ", ".join(extra)
+    if "in" in port and port["in"] not in PORT_INS:
+        return "in: %r is not one of %s" % (port["in"], " | ".join(PORT_INS))
+    if "out" in port and port["out"] not in PORT_OUTS:
+        return "out: %r is not one of %s" % (port["out"], " | ".join(PORT_OUTS))
+    return None
+
+
+def _port(st):
+    """A stage's declared port (the fifth element, absent on a token stage), or None."""
+    return st[4] if len(st) > 4 else None
 
 
 def typecheck_stages(stages):
@@ -145,19 +175,26 @@ def typecheck_stages(stages):
                 "stage '%s' declares port_verb '%s', not one of the five (%s) — "
                 "cannot decide" % (slug, verb, ", ".join(sorted(PORT_VERBS)))
             )
+        if _port(st) is not None and port_problem(_port(st)):
+            raise ValueError("stage '%s' declares a malformed port (%s) — cannot decide"
+                             % (slug, port_problem(_port(st))))
     broken = []
     for i in range(len(stages) - 1):
-        a_slug, a_verb = stages[i][0], stages[i][1]
-        b_slug, b_verb = stages[i + 1][0], stages[i + 1][1]
+        a_slug, a_verb, a_port = stages[i][0], stages[i][1], _port(stages[i])
+        b_slug, b_verb, b_port = stages[i + 1][0], stages[i + 1][1], _port(stages[i + 1])
         reasons = []
-        if not emits(a_verb):
+        if not emits(a_verb, a_port):
             reasons.append({"side": "from", "slug": a_slug, "verb": a_verb,
-                            "why": "a sink emits nothing to feed the next stage — "
-                                   "a sink is only legal as the last stage"})
-        if not accepts(b_verb):
+                            "why": ("a sink emits nothing to feed the next stage — "
+                                    "a sink is only legal as the last stage")
+                            if not (a_port and "out" in a_port) else
+                            ("its port writes %s, not a pipe — it is only legal as the last stage" % a_port["out"])})
+        if not accepts(b_verb, b_port):
             reasons.append({"side": "to", "slug": b_slug, "verb": b_verb,
-                            "why": "a source accepts nothing from the previous stage — "
-                                   "a source is only legal as the first stage"})
+                            "why": ("a source accepts nothing from the previous stage — "
+                                    "a source is only legal as the first stage")
+                            if not (b_port and "in" in b_port) else
+                            ("its port reads %s, not stdin — it is only legal as the first stage" % b_port["in"])})
         if reasons:
             broken.append({"index": i, "from": a_slug, "to": b_slug, "reasons": reasons})
     return (len(broken) == 0, broken)
@@ -254,7 +291,10 @@ def _collect_stages(args):
                 except ValueError as exc:
                     sys.stderr.write("conductor: %s\n" % exc)
                     return None, 2
-            stages.append((slug, obj.get("port_verb", ""), obj.get("cmd"), loop))
+            if "port" in obj:
+                stages.append((slug, obj.get("port_verb", ""), obj.get("cmd"), loop, obj["port"]))
+            else:
+                stages.append((slug, obj.get("port_verb", ""), obj.get("cmd"), loop))
     if not stages:
         sys.stderr.write("conductor: no stages (use --stage, or --stdin with JSON-lines)\n")
         return None, 2
@@ -271,8 +311,11 @@ def _typecheck_or_report(stages):
     if not ok:
         _emit({"kind": "refused", "reason": "pipeline does not typecheck", "broken_joins": broken})
         return 3
-    for index, (slug, verb, _cmd, loop) in enumerate(stages):
+    for index, st in enumerate(stages):
+        slug, verb, _cmd, loop = st[:4]
         why = loop_refusal(verb, loop) if loop is not None else None
+        if why is None and loop is not None and not (accepts(verb, _port(st)) and emits(verb, _port(st))):
+            why = "its port does not both read stdin and write a pipe, so its output cannot be fed back to it"
         if why:
             _emit({"kind": "refused", "reason": "loop refused", "index": index, "slug": slug, "why": why})
             return 3
@@ -309,7 +352,7 @@ def cmd_run(args):
     if code != 0:
         return code
     # Every stage must carry a cmd to be run.
-    for slug, verb, cmd, _loop in stages:
+    for slug, verb, cmd, _loop in (st[:4] for st in stages):
         if not cmd:
             sys.stderr.write("conductor: stage '%s' has no cmd — cannot run "
                              "(use slug:verb:cmd)\n" % slug)
@@ -329,7 +372,7 @@ def cmd_run(args):
     _append_ledger(ledger_path, {"kind": "run-start", "trace_id": trace_id,
                                  "n_stages": len(stages)})
     failed_index = None
-    for i, (slug, verb, cmd, loop) in enumerate(stages):
+    for i, (slug, verb, cmd, loop) in enumerate(st[:4] for st in stages):
         if failed_index is not None:
             _append_ledger(ledger_path, {"kind": "stage", "trace_id": trace_id,
                                          "index": i, "slug": slug, "cmd": cmd,

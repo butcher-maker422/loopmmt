@@ -25,6 +25,19 @@ a non-first position) is an error — it ignores the stream handed to it; and a
 mid-pipeline stage that does not EMIT (a sink before the end) is an error — it
 swallows the stream the downstream stage needs.
 
+PORTS (v3) — how data reaches a stage, declared apart from what it does
+    A manifest entry may carry  port: {in: ..., out: ...}  beside port_verb,
+    which keeps the role. in is one of stdin | argv | file | repo | none; out is
+    one of stdout-jsonl | stdout-text | file | none. A declared field decides:
+        ACCEPTS  iff  in == "stdin"
+        EMITS    iff  out is "stdout-jsonl" or "stdout-text"
+    A field not declared falls back to the role (each field on its own), so a
+    manifest with no port reads exactly as v2 did, byte for byte. A port with an
+    unknown key or value is UNRESOLVED and fails — never guessed.
+    A hop whose head declares stdout-text carries text, not JSON lines; it still
+    typechecks (stdin declares no format), and its verdict says whether the tail
+    reads text is unproven — the record layer this gift never claims.
+
 WHAT THIS IS A STRIP OF
     An internal tree-spec validator (AGPL-3.0) carried a subtype relation `<:` +
     type lattice + conformance check (conformsTo, seeded FLAT: SUBTYPE_EDGES={},
@@ -76,6 +89,9 @@ import json
 import sys
 
 VALID_VERBS = {"source", "transform", "filter", "fold", "sink"}
+VALID_INS = ("stdin", "argv", "file", "repo", "none")
+VALID_OUTS = ("stdout-jsonl", "stdout-text", "file", "none")
+PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}  # an out that a pipe carries, and what it carries
 
 # -------------------------------------------------------------------
 # THE SUBTYPE RELATION (<:), seeded FLAT — the kept lattice seam.
@@ -115,7 +131,29 @@ def ACCEPTS(v):
 
 
 def load_verbs(path):
-    """Return {slug: port_verb} for every manifest entry with a valid port_verb.
+    """Return {slug: port_verb} for every manifest entry with a valid port_verb (load_manifest's first half)."""
+    return load_manifest(path)[0]
+
+
+def port_problem(port):
+    """Why a declared port is malformed, or None. Only {in, out} with the listed values; never guessed."""
+    if not isinstance(port, dict) or not port:
+        return "a port is an object with 'in' and/or 'out'"
+    extra = sorted(k for k in port if k not in ("in", "out"))
+    if extra:
+        return "unknown port key(s): " + ", ".join(extra)
+    if "in" in port and port["in"] not in VALID_INS:
+        return "in: %r is not one of %s" % (port["in"], " | ".join(VALID_INS))
+    if "out" in port and port["out"] not in VALID_OUTS:
+        return "out: %r is not one of %s" % (port["out"], " | ".join(VALID_OUTS))
+    return None
+
+
+def load_manifest(path):
+    """Return ({slug: port_verb}, {slug: port}) for the manifest's entries.
+
+    verbs holds every entry with a valid port_verb; ports holds every entry that
+    declares a port at all, malformed or not (the walk refuses a malformed one).
 
     Accepts a bare JSON list of entries or an object with a
     'gifts'/'tools'/'entries' list. Raises ValueError if no entry list can be
@@ -154,12 +192,15 @@ def load_verbs(path):
         raise ValueError(f"{path}: not a JSON list or object")
 
     verbs = {}
+    ports = {}
     for e in entries:
         slug = e.get("slug")
         pv = e.get("port_verb")
         if pv in VALID_VERBS:
             verbs[slug] = pv
-    return verbs
+        if "port" in e:
+            ports[slug] = e["port"]
+    return verbs, ports
 
 
 MAX_PASSES = 1_000_000
@@ -197,11 +238,29 @@ def loop_refusal(verb, loop):
     return None
 
 
-def typecheck_pipeline(pipeline, verbs):
+def stage_accepts(verb, port):
+    """(accepts, basis): a declared `in` decides (stdin only); else the role does."""
+    if port and "in" in port:
+        return port["in"] == "stdin", "port"
+    return ACCEPTS(verb), "role"
+
+
+def stage_emits(verb, port):
+    """(emits, carries, basis): a declared `out` decides (a stdout out only); else the role does.
+    carries is what the pipe gets — "jsonl", "text", or None when nothing is emitted."""
+    if port and "out" in port:
+        carries = PIPE_OUTS.get(port["out"])
+        return carries is not None, carries, "port"
+    emits = EMITS(verb)
+    return emits, ("jsonl" if emits else None), "role"
+
+
+def typecheck_pipeline(pipeline, verbs, ports=None):
     """Walk a declared pipeline and check every adjacent pair + the endpoints.
 
     pipeline : ordered list of slugs [A, B, C]
     verbs    : {slug: port_verb} resolved from the manifest
+    ports    : {slug: port} — the declared ports (v3); a stage with none reads by its role
 
     Returns (hops, ok):
       hops : list of per-hop verdict dicts, in pipeline order. Two kinds:
@@ -211,12 +270,13 @@ def typecheck_pipeline(pipeline, verbs):
       ok   : True iff every stage resolved AND every endpoint role is valid AND
              every hop passes the emit/accept gate.
     """
+    ports = ports or {}
     n = len(pipeline)
     hops = []
     ok = True
 
     # Resolve every stage first; an unresolved stage is a hard fail (never guessed).
-    resolved = []
+    resolved = []   # per stage: None (unresolved) or (verb, port, accepts, accepts_basis, emits, carries, emits_basis)
     for i, element in enumerate(pipeline):
         slug, loop, loop_error = parse_element(element)
         verb = verbs.get(slug)
@@ -230,14 +290,33 @@ def typecheck_pipeline(pipeline, verbs):
             })
             resolved.append(None)
             continue
-        if loop_error or (loop is not None and loop_refusal(verb, loop)):
+        port = ports.get(slug)
+        if slug in ports and port_problem(port):
             ok = False
             hops.append({
+                "kind": "stage", "pos": i, "slug": slug, "verb": verb, "port": port,
+                "role": pos, "role_ok": False,
+                "reason": "UNRESOLVED — malformed port (" + port_problem(port) + "); not guessed",
+            })
+            resolved.append(None)
+            continue
+        accepts, a_basis = stage_accepts(verb, port)
+        emits, carries, e_basis = stage_emits(verb, port)
+        refusal = loop_error or (loop_refusal(verb, loop) if loop is not None else None)
+        if refusal is None and loop is not None and not (accepts and emits):
+            refusal = "its port %s, so its output cannot be fed back to it" % (
+                "reads %s, not stdin" % port["in"] if not accepts else "writes %s, not a pipe" % port["out"])
+        if refusal:
+            ok = False
+            record = {
                 "kind": "stage", "pos": i, "slug": slug, "verb": verb,
                 "role": pos, "role_ok": False, "loop": loop,
-                "reason": "LOOP REFUSED — " + (loop_error or loop_refusal(verb, loop)),
-            })
-            resolved.append(verb)
+                "reason": "LOOP REFUSED — " + refusal,
+            }
+            if port is not None:
+                record["port"] = port
+            hops.append(record)
+            resolved.append((verb, port, accepts, a_basis, emits, carries, e_basis))
             continue
 
         # Endpoint rule. A stage in a non-first position must ACCEPT (else it
@@ -245,52 +324,68 @@ def typecheck_pipeline(pipeline, verbs):
         # EMIT (else it swallows the stream the next stage needs).
         role_ok = True
         reason = "ok"
-        if pos in ("middle", "last") and not ACCEPTS(verb):
+        if pos in ("middle", "last") and not accepts:
             role_ok = False
-            reason = f"a {verb} accepts no stdin, but it is not the first stage — it would ignore its input"
-        if pos in ("first", "middle") and not EMITS(verb):
+            reason = (f"a {verb} accepts no stdin, but it is not the first stage — it would ignore its input"
+                      if a_basis == "role" else
+                      f"its port reads {port['in']}, not stdin, but it is not the first stage — it would ignore its input")
+        if pos in ("first", "middle") and not emits:
             role_ok = False
-            reason = f"a {verb} emits no stdout, but it is not the last stage — downstream gets nothing"
+            reason = (f"a {verb} emits no stdout, but it is not the last stage — downstream gets nothing"
+                      if e_basis == "role" else
+                      f"its port writes {port['out']}, not a pipe, but it is not the last stage — downstream gets nothing")
         if not role_ok:
             ok = False
         record = {
             "kind": "stage", "pos": i, "slug": slug, "verb": verb,
             "role": pos, "role_ok": role_ok, "reason": reason,
         }
+        if port is not None:
+            record["port"] = port
         if loop is not None:
             record["loop"] = loop
         hops.append(record)
-        resolved.append(verb)
+        resolved.append((verb, port, accepts, a_basis, emits, carries, e_basis))
 
     # The gate on each adjacent pair.
     for i in range(n - 1):
         a_slug, b_slug = pipeline[i], pipeline[i + 1]
-        a_verb, b_verb = resolved[i], resolved[i + 1]
-        if a_verb is None or b_verb is None:
+        a, b = resolved[i], resolved[i + 1]
+        if a is None or b is None:
             hops.append({
                 "kind": "hop", "pos": i, "from": a_slug, "to": b_slug,
-                "from_verb": a_verb, "to_verb": b_verb,
+                "from_verb": a[0] if a else None, "to_verb": b[0] if b else None,
                 "typechecks": False,
                 "reason": "UNRESOLVED — one endpoint has no resolved port_verb",
             })
             ok = False
             continue
-        emits = EMITS(a_verb)
-        accepts = ACCEPTS(b_verb)
+        a_verb, a_port, _, _, emits, carries, e_basis = a
+        b_verb, b_port, accepts, a_basis, _, _, _ = b
         passes = emits and accepts
         if not passes:
             ok = False
         if not emits:
-            reason = f"{a_slug} is a {a_verb} — it emits no stdout, so {b_slug} has nothing to read"
+            reason = (f"{a_slug} is a {a_verb} — it emits no stdout, so {b_slug} has nothing to read"
+                      if e_basis == "role" else
+                      f"{a_slug}'s port writes {a_port['out']}, not a pipe, so {b_slug} has nothing to read")
         elif not accepts:
-            reason = f"{b_slug} is a {b_verb} — it ignores stdin, so {a_slug}'s output is dropped"
+            reason = (f"{b_slug} is a {b_verb} — it ignores stdin, so {a_slug}'s output is dropped"
+                      if a_basis == "role" else
+                      f"{b_slug}'s port reads {b_port['in']}, not stdin, so {a_slug}'s output is dropped")
+        elif carries == "text":
+            reason = (f"ok — emitter feeds an acceptor; {a_slug} writes text, not JSON lines, and whether "
+                      f"{b_slug} reads text is unproven (TYPE gate only; record shape unproven)")
         else:
             reason = "ok — emitter feeds an acceptor (TYPE gate only; record shape unproven)"
-        hops.append({
+        record = {
             "kind": "hop", "pos": i, "from": a_slug, "to": b_slug,
             "from_verb": a_verb, "to_verb": b_verb,
             "typechecks": passes, "reason": reason,
-        })
+        }
+        if e_basis == "port":
+            record["carries"] = carries
+        hops.append(record)
 
     return hops, ok
 
@@ -306,7 +401,7 @@ SEMANTIC_FLAG = (
 def summary_record(pipeline, hops, ok):
     bad_hops = [h for h in hops if h["kind"] == "hop" and not h["typechecks"]]
     bad_stages = [h for h in hops if h["kind"] == "stage" and not h["role_ok"]]
-    return {
+    record = {
         "kind": "summary",
         "pipeline": list(pipeline),
         "stages": len(pipeline),
@@ -316,6 +411,10 @@ def summary_record(pipeline, hops, ok):
         "bad_stages": len(bad_stages),
         "semantic_layer": SEMANTIC_FLAG,
     }
+    ports_read = sum(1 for h in hops if h["kind"] == "stage" and "port" in h)
+    if ports_read:
+        record["ports_read"] = ports_read   # a port read is said, never silent (absent when none was declared)
+    return record
 
 
 def emit_jsonl(pipeline, hops, ok, out):
@@ -331,7 +430,10 @@ def emit_text(pipeline, hops, ok, out):
         if h["kind"] == "stage":
             mark = "  " if h["role_ok"] else "!!"
             verb = h["verb"] if h["verb"] is not None else "?"
-            out.write(f"{mark} stage {h['pos']}: {h['slug']} [{verb}] ({h['role']}) — {h['reason']}\n")
+            port = ""
+            if isinstance(h.get("port"), dict):
+                port = " port " + " ".join(f"{k}:{h['port'][k]}" for k in ("in", "out") if k in h["port"])
+            out.write(f"{mark} stage {h['pos']}: {h['slug']} [{verb}{port}] ({h['role']}) — {h['reason']}\n")
         else:
             mark = "ok" if h["typechecks"] else "XX"
             out.write(f"{mark} hop   {h['from']} -> {h['to']}  "
@@ -399,6 +501,18 @@ def _selftest():
     accept_hop = [h for h in hops if h["kind"] == "hop" and h["from"] == "xf" and h["to"] == "src"][0]
     checks.append(("accept-only-bad hop xf->src fails", accept_hop["typechecks"] is False))
 
+    # 6c. Ports (v3): a declared port decides, field by field, over the role.
+    pverbs = dict(verbs, isnk="sink", rep="fold", txf="transform")
+    ports = {"isnk": {"in": "stdin", "out": "stdout-text"}, "rep": {"in": "repo"}, "txf": {"in": "argv"}}
+    hops, ok = typecheck_pipeline(["src", "isnk", "xf"], pverbs, ports)
+    checks.append(("a sink whose port writes stdout feeds the next stage", ok is True))
+    hops, ok = typecheck_pipeline(["src", "rep"], pverbs, ports)
+    checks.append(("a port reading the repo after the first stage fails", ok is False))
+    hops, ok = typecheck_pipeline(["rep", "xf"], pverbs, ports)
+    checks.append(("an undeclared out falls back to the role (a fold emits)", ok is True))
+    hops, ok = typecheck_pipeline(["src", "xf"], pverbs, {"xf": {"in": "pigeon"}})
+    checks.append(("a malformed port fails, never guessed", ok is False))
+
     # 7. conformsTo is nominal equality at seed (flat lattice).
     checks.append(("conformsTo flat: transform~transform, not transform~filter",
                    conformsTo("transform", "transform") and not conformsTo("filter", "transform")))
@@ -439,12 +553,12 @@ def main(argv=None):
 
     try:
         pipeline = parse_pipeline(args.pipeline)
-        verbs = load_verbs(args.manifest)
+        verbs, ports = load_manifest(args.manifest)
     except (ValueError, OSError, json.JSONDecodeError) as e:
         sys.stderr.write(f"typecheck: {e}\n")
         return 2
 
-    hops, ok = typecheck_pipeline(pipeline, verbs)
+    hops, ok = typecheck_pipeline(pipeline, verbs, ports)
     if args.cmd == "check":
         emit_jsonl(pipeline, hops, ok, sys.stdout)
     else:

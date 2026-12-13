@@ -1,8 +1,8 @@
-# Loop MMT — corpus shard 111/116
+# Loop MMT — corpus shard 111/117
 
-> Bundle 111 of 116 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 111 of 117 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 3 (/gifts/typecheck/, /gifts/undo-stack-kernel/, /gifts/uniq-filter/)
+Nodes in this shard: 2 (/gifts/typecheck/, /gifts/undo-stack-kernel/)
 
 ---
 
@@ -14,7 +14,7 @@ Composition Typecheck check ← all gifts
 
 typecheck
 
-Give it a pipeline of small JSONL tools you mean to chain — A,B,C — and, before you run anything and with no side effects, typecheck says whether it is well-formed: does each stage EMIT what the next one ACCEPTS. It walks the adjacent pairs and the endpoints, names the exact hop that breaks (a sink piped into a transform, a source stranded mid-pipeline), and exits non-zero so you can gate on it.
+Give it a pipeline of small JSONL tools you mean to chain — A,B,C — and, before you run anything and with no side effects, typecheck says whether it is well-formed: does each stage EMIT what the next one ACCEPTS, reading each tool's port-verb and, where a tool declares one, its port (how data really reaches it). It walks the adjacent pairs and the endpoints, names the exact hop that breaks (a sink piped into a transform, a source stranded mid-pipeline), and exits non-zero so you can gate on it.
 
 The honest edge
 
@@ -23,12 +23,12 @@ It validates the PORT type — can the pipe carry data at all — NOT the RECORD
 Run it
 
 python3 typecheck.py text --pipeline A,B,C --manifest gifts-manifest.json
-test_typecheck.py (28/28 golden, 12/12 mutations caught; bounded loops and JSON Lines manifests)
+test_typecheck.py (46/46 golden, 23/23 mutations caught; bounded loops, JSON Lines manifests, declared ports)
 Python 3, standard library only
 
 The code — every file that ships
 
-typecheck.py 456 lines on GitHub →
+typecheck.py 570 lines on GitHub →
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
@@ -55,6 +55,19 @@ Plus the endpoint rule: a mid-pipeline stage that does not ACCEPT (a source in
 a non-first position) is an error — it ignores the stream handed to it; and a
 mid-pipeline stage that does not EMIT (a sink before the end) is an error — it
 swallows the stream the downstream stage needs.
+
+PORTS (v3) — how data reaches a stage, declared apart from what it does
+A manifest entry may carry port: {in:..., out:...} beside port_verb,
+which keeps the role. in is one of stdin | argv | file | repo | none; out is
+one of stdout-jsonl | stdout-text | file | none. A declared field decides:
+ACCEPTS iff in == "stdin"
+EMITS iff out is "stdout-jsonl" or "stdout-text"
+A field not declared falls back to the role (each field on its own), so a
+manifest with no port reads exactly as v2 did, byte for byte. A port with an
+unknown key or value is UNRESOLVED and fails — never guessed.
+A hop whose head declares stdout-text carries text, not JSON lines; it still
+typechecks (stdin declares no format), and its verdict says whether the tail
+reads text is unproven — the record layer this gift never claims.
 
 WHAT THIS IS A STRIP OF
 An internal tree-spec validator (AGPL-3.0) carried a subtype relation `<:` +
@@ -107,6 +120,9 @@ import json
 import sys
 
 VALID_VERBS = {"source", "transform", "filter", "fold", "sink"}
+VALID_INS = ("stdin", "argv", "file", "repo", "none")
+VALID_OUTS = ("stdout-jsonl", "stdout-text", "file", "none")
+PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"} # an out that a pipe carries, and what it carries
 
 # -------------------------------------------------------------------
 # THE SUBTYPE RELATION (<:), seeded FLAT — the kept lattice seam.
@@ -141,7 +157,27 @@ def ACCEPTS(v):
 return v!= "source"
 
 def load_verbs(path):
-"""Return {slug: port_verb} for every manifest entry with a valid port_verb.
+"""Return {slug: port_verb} for every manifest entry with a valid port_verb (load_manifest's first half)."""
+return load_manifest(path)[0]
+
+def port_problem(port):
+"""Why a declared port is malformed, or None. Only {in, out} with the listed values; never guessed."""
+if not isinstance(port, dict) or not port:
+return "a port is an object with 'in' and/or 'out'"
+extra = sorted(k for k in port if k not in ("in", "out"))
+if extra:
+return "unknown port key(s): " + ", ".join(extra)
+if "in" in port and port["in"] not in VALID_INS:
+return "in: %r is not one of %s" % (port["in"], " | ".join(VALID_INS))
+if "out" in port and port["out"] not in VALID_OUTS:
+return "out: %r is not one of %s" % (port["out"], " | ".join(VALID_OUTS))
+return None
+
+def load_manifest(path):
+"""Return ({slug: port_verb}, {slug: port}) for the manifest's entries.
+
+verbs holds every entry with a valid port_verb; ports holds every entry that
+declares a port at all, malformed or not (the walk refuses a malformed one).
 
 Accepts a bare JSON list of entries or an object with a
 'gifts'/'tools'/'entries' list. Raises ValueError if no entry list can be
@@ -180,12 +216,15 @@ else:
 raise ValueError(f"{path}: not a JSON list or object")
 
 verbs = {}
+ports = {}
 for e in entries:
 slug = e.get("slug")
 pv = e.get("port_verb")
 if pv in VALID_VERBS:
 verbs[slug] = pv
-return verbs
+if "port" in e:
+ports[slug] = e["port"]
+return verbs, ports
 
 MAX_PASSES = 1_000_000
 
@@ -219,11 +258,27 @@ if verb == "fold" and not loop["closed"]:
 return "a fold narrows to an aggregate; loop it only if closed under its own I/O (slug*N:closed)"
 return None
 
-def typecheck_pipeline(pipeline, verbs):
+def stage_accepts(verb, port):
+"""(accepts, basis): a declared `in` decides (stdin only); else the role does."""
+if port and "in" in port:
+return port["in"] == "stdin", "port"
+return ACCEPTS(verb), "role"
+
+def stage_emits(verb, port):
+"""(emits, carries, basis): a declared `out` decides (a stdout out only); else the role does.
+carries is what the pipe gets — "jsonl", "text", or None when nothing is emitted."""
+if port and "out" in port:
+carries = PIPE_OUTS.get(port["out"])
+return carries is not None, carries, "port"
+emits = EMITS(verb)
+return emits, ("jsonl" if emits else None), "role"
+
+def typecheck_pipeline(pipeline, verbs, ports=None):
 """Walk a declared pipeline and check every adjacent pair + the endpoints.
 
 pipeline: ordered list of slugs [A, B, C]
 verbs: {slug: port_verb} resolved from the manifest
+ports: {slug: port} — the declared ports (v3); a stage with none reads by its role
 
 Returns (hops, ok):
 hops: list of per-hop verdict dicts, in pipeline order. Two kinds:
@@ -233,12 +288,13 @@ endpoint role, and whether that role is valid at its position.
 ok: True iff every stage resolved AND every endpoint role is valid AND
 every hop passes the emit/accept gate.
 """
+ports = ports or {}
 n = len(pipeline)
 hops = []
 ok = True
 
 # Resolve every stage first; an unresolved stage is a hard fail (never guessed).
-resolved = []
+resolved = [] # per stage: None (unresolved) or (verb, port, accepts, accepts_basis, emits, carries, emits_basis)
 for i, element in enumerate(pipeline):
 slug, loop, loop_error = parse_element(element)
 verb = verbs.get(slug)
@@ -252,14 +308,33 @@ hops.append({
 })
 resolved.append(None)
 continue
-if loop_error or (loop is not None and loop_refusal(verb, loop)):
+port = ports.get(slug)
+if slug in ports and port_problem(port):
 ok = False
 hops.append({
+"kind": "stage", "pos": i, "slug": slug, "verb": verb, "port": port,
+"role": pos, "role_ok": False,
+"reason": "UNRESOLVED — malformed port (" + port_problem(port) + "); not guessed",
+})
+resolved.append(None)
+continue
+accepts, a_basis = stage_accepts(verb, port)
+emits, carries, e_basis = stage_emits(verb, port)
+refusal = loop_error or (loop_refusal(verb, loop) if loop is not None else None)
+if refusal is None and loop is not None and not (accepts and emits):
+refusal = "its port %s, so its output cannot be fed back to it" % (
+"reads %s, not stdin" % port["in"] if not accepts else "writes %s, not a pipe" % port["out"])
+if refusal:
+ok = False
+record = {
 "kind": "stage", "pos": i, "slug": slug, "verb": verb,
 "role": pos, "role_ok": False, "loop": loop,
-"reason": "LOOP REFUSED — " + (loop_error or loop_refusal(verb, loop)),
-})
-resolved.append(verb)
+"reason": "LOOP REFUSED — " + refusal,
+}
+if port is not None:
+record["port"] = port
+hops.append(record)
+resolved.append((verb, port, accepts, a_basis, emits, carries, e_basis))
 continue
 
 # Endpoint rule. A stage in a non-first position must ACCEPT (else it
@@ -267,52 +342,68 @@ continue
 # EMIT (else it swallows the stream the next stage needs).
 role_ok = True
 reason = "ok"
-if pos in ("middle", "last") and not ACCEPTS(verb):
+if pos in ("middle", "last") and not accepts:
 role_ok = False
-reason = f"a {verb} accepts no stdin, but it is not the first stage — it would ignore its input"
-if pos in ("first", "middle") and not EMITS(verb):
+reason = (f"a {verb} accepts no stdin, but it is not the first stage — it would ignore its input"
+if a_basis == "role" else
+f"its port reads {port['in']}, not stdin, but it is not the first stage — it would ignore its input")
+if pos in ("first", "middle") and not emits:
 role_ok = False
-reason = f"a {verb} emits no stdout, but it is not the last stage — downstream gets nothing"
+reason = (f"a {verb} emits no stdout, but it is not the last stage — downstream gets nothing"
+if e_basis == "role" else
+f"its port writes {port['out']}, not a pipe, but it is not the last stage — downstream gets nothing")
 if not role_ok:
 ok = False
 record = {
 "kind": "stage", "pos": i, "slug": slug, "verb": verb,
 "role": pos, "role_ok": role_ok, "reason": reason,
 }
+if port is not None:
+record["port"] = port
 if loop is not None:
 record["loop"] = loop
 hops.append(record)
-resolved.append(verb)
+resolved.append((verb, port, accepts, a_basis, emits, carries, e_basis))
 
 # The gate on each adjacent pair.
 for i in range(n - 1):
 a_slug, b_slug = pipeline[i], pipeline[i + 1]
-a_verb, b_verb = resolved[i], resolved[i + 1]
-if a_verb is None or b_verb is None:
+a, b = resolved[i], resolved[i + 1]
+if a is None or b is None:
 hops.append({
 "kind": "hop", "pos": i, "from": a_slug, "to": b_slug,
-"from_verb": a_verb, "to_verb": b_verb,
+"from_verb": a[0] if a else None, "to_verb": b[0] if b else None,
 "typechecks": False,
 "reason": "UNRESOLVED — one endpoint has no resolved port_verb",
 })
 ok = False
 continue
-emits = EMITS(a_verb)
-accepts = ACCEPTS(b_verb)
+a_verb, a_port, _, _, emits, carries, e_basis = a
+b_verb, b_port, accepts, a_basis, _, _, _ = b
 passes = emits and accepts
 if not passes:
 ok = False
 if not emits:
-reason = f"{a_slug} is a {a_verb} — it emits no stdout, so {b_slug} has nothing to read"
+reason = (f"{a_slug} is a {a_verb} — it emits no stdout, so {b_slug} has nothing to read"
+if e_basis == "role" else
+f"{a_slug}'s port writes {a_port['out']}, not a pipe, so {b_slug} has nothing to read")
 elif not accepts:
-reason = f"{b_slug} is a {b_verb} — it ignores stdin, so {a_slug}'s output is dropped"
+reason = (f"{b_slug} is a {b_verb} — it ignores stdin, so {a_slug}'s output is dropped"
+if a_basis == "role" else
+f"{b_slug}'s port reads {b_port['in']}, not stdin, so {a_slug}'s output is dropped")
+elif carries == "text":
+reason = (f"ok — emitter feeds an acceptor; {a_slug} writes text, not JSON lines, and whether "
+f"{b_slug} reads text is unproven (TYPE gate only; record shape unproven)")
 else:
 reason = "ok — emitter feeds an acceptor (TYPE gate only; record shape unproven)"
-hops.append({
+record = {
 "kind": "hop", "pos": i, "from": a_slug, "to": b_slug,
 "from_verb": a_verb, "to_verb": b_verb,
 "typechecks": passes, "reason": reason,
-})
+}
+if e_basis == "port":
+record["carries"] = carries
+hops.append(record)
 
 return hops, ok
 
@@ -326,7 +417,7 @@ SEMANTIC_FLAG = (
 def summary_record(pipeline, hops, ok):
 bad_hops = [h for h in hops if h["kind"] == "hop" and not h["typechecks"]]
 bad_stages = [h for h in hops if h["kind"] == "stage" and not h["role_ok"]]
-return {
+record = {
 "kind": "summary",
 "pipeline": list(pipeline),
 "stages": len(pipeline),
@@ -336,6 +427,10 @@ return {
 "bad_stages": len(bad_stages),
 "semantic_layer": SEMANTIC_FLAG,
 }
+ports_read = sum(1 for h in hops if h["kind"] == "stage" and "port" in h)
+if ports_read:
+record["ports_read"] = ports_read # a port read is said, never silent (absent when none was declared)
+return record
 
 def emit_jsonl(pipeline, hops, ok, out):
 for h in hops:
@@ -349,7 +444,10 @@ for h in hops:
 if h["kind"] == "stage":
 mark = " " if h["role_ok"] else "!!"
 verb = h["verb"] if h["verb"] is not None else "?"
-out.write(f"{mark} stage {h['pos']}: {h['slug']} [{verb}] ({h['role']}) — {h['reason']}\n")
+port = ""
+if isinstance(h.get("port"), dict):
+port = " port " + " ".join(f"{k}:{h['port'][k]}" for k in ("in", "out") if k in h["port"])
+out.write(f"{mark} stage {h['pos']}: {h['slug']} [{verb}{port}] ({h['role']}) — {h['reason']}\n")
 else:
 mark = "ok" if h["typechecks"] else "XX"
 out.write(f"{mark} hop {h['from']} -> {h['to']} "
@@ -415,6 +513,18 @@ hops, ok = typecheck_pipeline(["xf", "src", "snk"], verbs)
 accept_hop = [h for h in hops if h["kind"] == "hop" and h["from"] == "xf" and h["to"] == "src"][0]
 checks.append(("accept-only-bad hop xf->src fails", accept_hop["typechecks"] is False))
 
+# 6c. Ports (v3): a declared port decides, field by field, over the role.
+pverbs = dict(verbs, isnk="sink", rep="fold", txf="transform")
+ports = {"isnk": {"in": "stdin", "out": "stdout-text"}, "rep": {"in": "repo"}, "txf": {"in": "argv"}}
+hops, ok = typecheck_pipeline(["src", "isnk", "xf"], pverbs, ports)
+checks.append(("a sink whose port writes stdout feeds the next stage", ok is True))
+hops, ok = typecheck_pipeline(["src", "rep"], pverbs, ports)
+checks.append(("a port reading the repo after the first stage fails", ok is False))
+hops, ok = typecheck_pipeline(["rep", "xf"], pverbs, ports)
+checks.append(("an undeclared out falls back to the role (a fold emits)", ok is True))
+hops, ok = typecheck_pipeline(["src", "xf"], pverbs, {"xf": {"in": "pigeon"}})
+checks.append(("a malformed port fails, never guessed", ok is False))
+
 # 7. conformsTo is nominal equality at seed (flat lattice).
 checks.append(("conformsTo flat: transform~transform, not transform~filter",
 conformsTo("transform", "transform") and not conformsTo("filter", "transform")))
@@ -454,12 +564,12 @@ return 2
 
 try:
 pipeline = parse_pipeline(args.pipeline)
-verbs = load_verbs(args.manifest)
+verbs, ports = load_manifest(args.manifest)
 except (ValueError, OSError, json.JSONDecodeError) as e:
 sys.stderr.write(f"typecheck: {e}\n")
 return 2
 
-hops, ok = typecheck_pipeline(pipeline, verbs)
+hops, ok = typecheck_pipeline(pipeline, verbs, ports)
 if args.cmd == "check":
 emit_jsonl(pipeline, hops, ok, sys.stdout)
 else:
@@ -469,7 +579,7 @@ return 0 if ok else 3
 if __name__ == "__main__":
 sys.exit(main())
 
-test_typecheck.py 208 lines on GitHub →
+test_typecheck.py 274 lines on GitHub →
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
@@ -601,6 +711,60 @@ loaded = None
 os.unlink(path)
 out.append(("a JSON Lines manifest loads slug -> port_verb", loaded == {"a": "source", "b": "sink"}))
 
+# --- v3 ports: a declared port decides, field by field, over the role (the Joinery R9) ---
+PV = dict(VERBS, isnk="sink", rep="fold", txt="transform", arg="transform", fil="filter", none_out="transform")
+PORTS = {"isnk": {"in": "stdin", "out": "stdout-text"}, "rep": {"in": "repo"},
+"txt": {"in": "stdin", "out": "stdout-text"}, "arg": {"in": "argv"},
+"fil": {"out": "file"}, "none_out": {"out": "none"}}
+hops, ok = m.typecheck_pipeline(["src", "isnk", "txt"], PV, PORTS)
+tail = [h for h in hops if h["kind"] == "hop" and h["from"] == "isnk"][0]
+out.append(("a sink whose port writes stdout-text feeds a stdin stage (the published iso-sink | porch)",
+ok is True and tail.get("carries") == "text" and "unproven" in tail["reason"]))
+hops, ok = m.typecheck_pipeline(["src", "rep"], PV, PORTS)
+st = [h for h in hops if h["kind"] == "stage" and h["slug"] == "rep"][0]
+out.append(("a port reading the repo is refused after the first stage, on the port's word",
+ok is False and st["role_ok"] is False and "reads repo" in st["reason"]))
+hops, ok = m.typecheck_pipeline(["src", "arg"], PV, PORTS)
+hop = [h for h in hops if h["kind"] == "hop"][0]
+out.append(("an argv port drops the stream: the hop fails on the accept side",
+ok is False and hop["typechecks"] is False and "reads argv" in hop["reason"]))
+hops, ok = m.typecheck_pipeline(["rep", "xf"], PV, PORTS)
+out.append(("a port declaring only in: its out falls back to the role (a fold emits)", ok is True))
+hops, ok = m.typecheck_pipeline(["fil", "snk"], PV, PORTS)
+out.append(("an out: file stage feeds nothing", ok is False))
+hops, ok = m.typecheck_pipeline(["none_out", "snk"], PV, PORTS)
+out.append(("an out: none stage feeds nothing", ok is False))
+hops, ok = m.typecheck_pipeline(["src", "fil"], PV, PORTS)
+out.append(("an out: file stage is legal last (its in falls back to the role)", ok is True))
+hops, ok = m.typecheck_pipeline(["src", "xf", "snk"], PV, PORTS)
+out.append(("stages with no port read exactly as before, with no port key",
+ok is True and all("port" not in h and "carries" not in h for h in hops)))
+out.append(("a declared stdout-jsonl head carries jsonl",
+m.typecheck_pipeline(["src", "xf"], dict(PV), {"src": {"out": "stdout-jsonl"}})[0][-1].get("carries") == "jsonl"))
+for bad in ({"in": "pigeon"}, {"out": "stdout-yaml"}, {"in": "stdin", "colour": "red"}, {}, "stdin"):
+hops, ok = m.typecheck_pipeline(["src", "xf"], PV, {"xf": bad})
+st = [h for h in hops if h["kind"] == "stage" and h["slug"] == "xf"][0]
+out.append((f"a malformed port {bad!r} is UNRESOLVED, never guessed",
+ok is False and st["reason"].startswith("UNRESOLVED — malformed port")))
+hops, ok = m.typecheck_pipeline(["src", "txt*3", "snk"], PV, PORTS)
+out.append(("a stdin-to-stdout port can be looped", ok is True))
+hops, ok = m.typecheck_pipeline(["arg*2", "snk"], PV, PORTS)
+out.append(("a port that reads no stdin cannot be looped", ok is False))
+fd, path = tempfile.mkstemp(suffix=".json")
+with os.fdopen(fd, "w") as fh:
+fh.write('{"slug": "a", "port_verb": "fold", "port": {"in": "repo"}}\n{"slug": "b", "port_verb": "sink"}\n')
+try:
+loaded = m.load_manifest(path)
+except Exception:
+loaded = None
+os.unlink(path)
+out.append(("load_manifest returns verbs and declared ports",
+loaded == ({"a": "fold", "b": "sink"}, {"a": {"in": "repo"}})))
+s_rec = m.summary_record(["rep", "xf"], *m.typecheck_pipeline(["rep", "xf"], PV, PORTS))
+s_bare = m.summary_record(["src", "xf"], *m.typecheck_pipeline(["src", "xf"], PV, PORTS))
+out.append(("the summary says how many ports it read, and says nothing when none were declared",
+s_rec.get("ports_read") == 1 and "ports_read" not in s_bare))
+
 out.append(("EMITS(sink) False / EMITS(source) True", (m.EMITS("sink") is False) and (m.EMITS("source") is True)))
 out.append(("ACCEPTS(source) False / ACCEPTS(sink) True", (m.ACCEPTS("source") is False) and (m.ACCEPTS("sink") is True)))
 
@@ -614,18 +778,30 @@ MUTATIONS = [
 ("EMITS inverted", 'return v!= "sink"', 'return v == "sink"'),
 ("conformsTo always True", "return candidate in subtypes(required)", "return True"),
 ("endpoint ACCEPTS check disabled",
-'if pos in ("middle", "last") and not ACCEPTS(verb):',
-'if False and pos in ("middle", "last") and not ACCEPTS(verb):'),
+'if pos in ("middle", "last") and not accepts:',
+'if False and pos in ("middle", "last") and not accepts:'),
 ("endpoint EMITS check disabled",
-'if pos in ("first", "middle") and not EMITS(verb):',
-'if False and pos in ("first", "middle") and not EMITS(verb):'),
+'if pos in ("first", "middle") and not emits:',
+'if False and pos in ("first", "middle") and not emits:'),
 ("unresolved slug silently guessed transform",
 "verb = verbs.get(slug)",
 'verb = verbs.get(slug) or "transform"'),
 ("gate ignores ACCEPTS", "passes = emits and accepts", "passes = emits"),
 ("loop bound not enforced", " if passes < 1 or passes > MAX_PASSES:", " if False:"),
 ("unclosed fold loopable", 'if verb == "fold" and not loop["closed"]:', "if False:"),
-("loop refusal ignored", "if loop_error or (loop is not None and loop_refusal(verb, loop)):", "if False:"),
+("loop refusal ignored", " if refusal:\n", " if False:\n"),
+("port in ignored", 'if port and "in" in port:\n return port["in"] == "stdin", "port"', 'if False:\n pass'),
+("port in accepts anything", 'return port["in"] == "stdin", "port"', 'return True, "port"'),
+("port out ignored", 'if port and "out" in port:\n carries', 'if False:\n carries'),
+("text out not a pipe", 'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}', 'PIPE_OUTS = {"stdout-jsonl": "jsonl"}'),
+("file out treated as a pipe", 'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}',
+'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text", "file": "jsonl"}'),
+("malformed port guessed", 'if slug in ports and port_problem(port):', 'if False:'),
+("unknown port key allowed", ' if extra:\n return "unknown', ' if False:\n return "unknown'),
+("ports never handed to the walk", " ports = ports or {}", " ports = {}"),
+("port loop check off", 'if refusal is None and loop is not None and not (accepts and emits):', 'if False:'),
+("text hop not labelled", ' if e_basis == "port":\n record["carries"]', ' if False:\n record["carries"]'),
+("ports_read silent", ' if ports_read:\n', ' if False:\n'),
 ("JSON Lines fallback removed", " except json.JSONDecodeError:\n # JSON Lines", " except KeyError:\n # JSON Lines"),
 ]
 
@@ -1332,489 +1508,5 @@ process.exit(verdict === "GREEN"? 0: 1);
 Take the whole folder →
 MIT
 Zero dependencies, Node or browser, deterministic
-
----
-
-# uniq-filter — a Loop MMT gift
-https://loopmmt.com/gifts/uniq-filter/
-[coverage: optional · branch: gifts]
-
-Collapse Adjacent Duplicate Runs in a JSONL Stream filter ← all gifts
-
-uniq-filter
-
-uniq-filter reads a JSONL record stream (a FILE arg, or stdin) and collapses each maximal run of CONSECUTIVE equal records to its first member — the `uniq` half of `sort | uniq`. It is ADJACENT, not global, and O(1) memory: it remembers only the previous record's key, so a duplicate that is not next to its twin is kept (A A B A -> A B A). By default equality is the CANONICAL record form (object key-order ignored, array order kept); --key FIELD compares one top-level field instead, and a record lacking that field breaks the run and is always kept. Output is a stable, verbatim SUBSET of the input in original order; --count reports the collapsed tally on stderr. It drops into a pipe after a source or a sort to compact runs without buffering the whole stream.
-
-The honest edge
-
-uniq-filter collapses ADJACENT runs only (O(1) memory) — it does NOT global-dedup (a duplicate not next to its twin is kept), does NOT sort the stream for you, and is NOT fuzzy/near matching. Use dedup-filter for whole-stream first-wins dedup; sort first if your runs are not already adjacent.
-
-Run it
-
-printf '%s\n' '{"v":"a"}' '{"v":"a"}' '{"v":"b"}' '{"v":"a"}' | node uniq-filter.js # -> a,b,a (adjacent collapse; far-apart 'a' kept)
-test_uniq-filter.js (16/16, independent adjacent-collapse deep-equal oracle) + Plumb conformance GREEN (15/15, non-vacuous: global-dedup mutant caught)
-Node / browser, no dependencies
-
-The code — every file that ships
-
-uniq-filter.js 259 lines on GitHub →
-#!/usr/bin/env node
-/* uniq-filter.js — collapse ADJACENT duplicate records in a JSONL stream.
-Dependency-free, deterministic, one pass, O(1) memory. Runs in Node or a
-browser. MIT.
-
-WHAT IT IS. Give it a stream of records — one JSON value per line (JSONL) — and
-it passes them through, collapsing every maximal run of CONSECUTIVE equal
-records down to its FIRST member. The output is a SUBSET of the input in the
-ORIGINAL ORDER: the first line of each adjacent run is kept verbatim, every
-immediately-following equal line is dropped. A record equal to one earlier in
-the stream but NOT adjacent to it is kept — the run was already broken. This is
-the `uniq` half of `sort | uniq`. Same stream in, byte-identical stream out, on
-every machine and every run. It is a FILTER: output ⊆ input, nothing is added,
-reordered, or rewritten — the kept lines are emitted exactly as they arrived.
-
-ADJACENT, NOT GLOBAL (the whole point). uniq-filter remembers only the PREVIOUS
-record's key — O(1) memory, whatever the stream size. It does not build a
-whole-stream seen-set and it does NOT sort. So a stream like
-A A B A
-collapses to
-A B A
-— the trailing A is a new run because a B interrupted it. If you want the
-whole-stream, first-wins, order-stable dedup instead (drop the second A too),
-that is a different tool: dedup-filter. This gift will not silently do that
-for you, and it will not sort your stream to make far-apart duplicates
-adjacent. Adjacency is the contract.
-
-WHAT COUNTS AS EQUAL (same key story as its sibling). Two modes, and the
-identity key is the only thing that differs:
-
-- DEFAULT (whole-record identity). A record's key is its CANONICAL JSON form:
-re-serialized with object keys sorted, recursively. So {"a":1,"b":2} and
-{"b":2,"a":1} are the SAME record (object key-order is not meaningful) and
-an adjacent second one is dropped — but [1,2] and [2,1] are DIFFERENT
-(array order IS meaningful). Canonicalizing the KEY, not the LINE, is what
-makes "same record written two ways" collapse while still emitting the
-original line untouched.
-
-- --key FIELD (compare by one field). The run key is the value of the named
-top-level field, canonicalized the same way. Adjacent records carrying the
-same field value collapse even if the rest of the record differs (the FIRST
-is kept verbatim). A record that LACKS the field breaks the run and is
-always kept — a missing key is not a value, so it never counts as "equal"
-to anything, including another missing key.
-
-FIRST-OF-RUN WINS, ORDER STABLE. The kept record for any run is always the
-FIRST one seen in that run; the relative order of the kept records is exactly
-their input order. A deliberate, pinned choice (not "last of run", not
-"sorted"): it keeps the filter one-pass, O(1), and the output a stable,
-re-derivable subset of the input.
-
-INPUT HONESTY (the character of this gift). A filter is only trustworthy if it
-refuses to quietly mishandle a line:
-- Every non-blank line must be valid JSON (any JSON value: object, array,
-string, number, bool, null). A line that is not valid JSON is a HARD ERROR
-(exit 2) naming the line — never a silent skip and never passed through as
-raw text.
-- Blank lines are skipped (not emitted, not counted as records). A trailing
-\r (CRLF files) is trimmed before parsing; the emitted line preserves the
-original body without the trailing \r.
-- --key names a TOP-LEVEL field only (no dotted paths); it is meaningful only
-for records that are JSON objects. A --key applied to a non-object record
-(a bare number, string, array) means "no such field" -> that record breaks
-the run and is kept.
-
-USAGE
-printf '%s\n' '{"id":1}' '{"id":1}' '{"id":2}' '{"id":1}' | node uniq-filter.js
-node uniq-filter.js --key id events.jsonl # collapse adjacent by id
-node uniq-filter.js --count < in.jsonl > out.jsonl # run tally on stderr
-node uniq-filter.js --help
-
-Each non-blank line is one JSON record. Output is the kept records (first of
-each adjacent run), one per line, each terminated by a newline, in input order.
-
-Exit codes: 0 success · 2 input error (missing file, a directory, an unknown
-option, or a line that is not valid JSON). Always a clean one-line message on
-stderr, never a stack trace. --count writes the tally of collapsed lines to
-stderr; it never changes the exit code or the emitted stream, so it is safe in
-a pipe.
-
-Released under MIT. Its edge is printed in the README: this collapses ADJACENT
-runs only (O(1) memory). It does NOT global-dedup (far-apart duplicates are
-kept), does NOT sort the stream for you, and is NOT fuzzy/near matching. For
-whole-stream first-wins dedup, use dedup-filter; sort first if your duplicates
-are not already adjacent.
-*/
-"use strict";
-
-// Canonical JSON: object keys sorted recursively, so key-order in objects does not
-// make two equal records look different. Arrays keep their order (order IS data).
-function canon(v) {
-if (v === null || typeof v!== "object") return JSON.stringify(v);
-if (Array.isArray(v)) {
-var parts = [];
-for (var i = 0; i < v.length; i++) parts.push(canon(v[i]));
-return "[" + parts.join(",") + "]";
-}
-var keys = Object.keys(v).sort();
-var out = [];
-for (var k = 0; k < keys.length; k++) {
-out.push(JSON.stringify(keys[k]) + ":" + canon(v[keys[k]]));
-}
-return "{" + out.join(",") + "}";
-}
-
-// Parse one input line into a JSON value, or throw a clean, line-named Error.
-function parseRecord(line, lineNo) {
-try { return JSON.parse(line);}
-catch (e) {
-throw new Error("line " + lineNo + " is not valid JSON: " + JSON.stringify(line.slice(0, 40)));
-}
-}
-
-// The public filter: JSONL text + {key} -> { lines: [kept lines], collapsed: N}.
-// Only the PREVIOUS record's key is remembered (O(1)): a line whose key equals the
-// previous kept run's key is dropped; any other line starts a new run and is kept.
-// A record with no --key field can never be "equal" to the previous key, so it
-// always breaks the run: each such record gets a FRESH object identity, which is
-// never === any earlier key (string keys or other fresh objects included).
-
-function filter(text, opts) {
-opts = opts || {};
-var keyField = opts.key; // undefined => whole-record identity
-
-var lines = String(text).split("\n");
-var kept = [];
-var collapsed = 0;
-var havePrev = false;
-var prevKey = null;
-var i, line, rec, k;
-
-for (i = 0; i < lines.length; i++) {
-line = lines[i];
-if (line.charCodeAt(line.length - 1) === 0x0d) line = line.slice(0, -1); // trim \r
-if (line.length === 0) continue; // blank line is not a record
-
-rec = parseRecord(line, i + 1);
-
-if (keyField === undefined) {
-k = canon(rec); // whole-record identity
-} else {
-// compare by one top-level field; a record lacking it never matches
-if (rec!== null && typeof rec === "object" &&!Array.isArray(rec) &&
-Object.prototype.hasOwnProperty.call(rec, keyField)) {
-k = "K:" + canon(rec[keyField]);
-} else {
-k = {}; // fresh object identity => never equal to the previous key
-}
-}
-
-// A run continues only when the key is a real (string) key equal to the
-// previous one. A fresh {} (missing-field record) is never === a string key
-// or another {}, so a missing-field record always breaks the run and is kept.
-if (havePrev && k === prevKey) { collapsed += 1; continue;}
-
-kept.push(line);
-prevKey = k;
-havePrev = true;
-}
-
-return { lines: kept, collapsed: collapsed};
-}
-
-/* ---- exports (browser + Node) ------------------------------------ */
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.uniqFilter = filter;
-window.ForestGifts.uniqCanon = canon;
-}
-if (typeof module!== "undefined" && module.exports) {
-module.exports = { filter: filter, canon: canon};
-}
-
-/* ---- CLI (runs only when invoked directly, never on require) ------ */
-function run(text, opts) {
-var r = filter(text, opts);
-var body = r.lines.length? r.lines.join("\n") + "\n": "";
-return { out: body, collapsed: r.collapsed};
-}
-
-function main(argv) {
-var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
-process.stdout.write(
-"uniq-filter.js — collapse ADJACENT duplicate records in a JSONL stream.\n\n" +
-" printf '%s\\n' '{\"id\":1}' '{\"id\":1}' '{\"id\":2}' | node uniq-filter.js\n" +
-" node uniq-filter.js --key id events.jsonl collapse adjacent by id\n" +
-" node uniq-filter.js --count < in > out run tally on stderr\n" +
-" node uniq-filter.js --help\n\n" +
-"Each non-blank line is one JSON record. A maximal run of CONSECUTIVE equal\n" +
-"records collapses to its FIRST member (kept verbatim). By DEFAULT equality is\n" +
-"the CANONICAL record form (object key-order ignored, array order kept);\n" +
-"--key FIELD compares one top-level field instead. Output is a stable SUBSET of\n" +
-"the input in original order.\n\n" +
-"Edge: ADJACENT runs only, O(1) memory. It does NOT global-dedup (far-apart\n" +
-"duplicates are kept), does NOT sort for you, and is NOT fuzzy matching. Use\n" +
-"dedup-filter for whole-stream dedup; sort first if runs aren't adjacent.\n" +
-"Invalid JSON is a hard error, never a silent skip.\n"
-);
-return 0;
-}
-
-var opts = {};
-var files = [];
-var countMode = false;
-var i;
-try {
-for (i = 0; i < args.length; i++) {
-if (args[i] === "--key") {
-opts.key = args[++i];
-if (opts.key === undefined || opts.key === "" || opts.key.charAt(0) === "-") {
-throw new Error("--key requires a field name");
-}
-}
-else if (args[i] === "--count") { countMode = true;}
-else if (args[i].charAt(0) === "-") { throw new Error("unknown option " + args[i]);}
-else { files.push(args[i]);}
-}
-} catch (e) {
-process.stderr.write("uniq-filter: " + e.message + "\n");
-return 2;
-}
-
-function emit(text) {
-try {
-var r = run(text, opts);
-process.stdout.write(r.out);
-if (countMode) process.stderr.write("uniq-filter: collapsed " + r.collapsed + " adjacent duplicate(s)\n");
-return 0;
-} catch (e) {
-process.stderr.write("uniq-filter: " + e.message + "\n");
-return 2;
-}
-}
-
-if (files.length > 0) {
-var fs = require("fs");
-var text;
-try { text = fs.readFileSync(files[0], "utf8");}
-catch (e) {
-process.stderr.write("uniq-filter: cannot read " + files[0] +
-" (" + (e.code === "EISDIR"? "is a directory": (e.code || "read error")) + ")\n");
-return 2;
-}
-return emit(text);
-}
-
-// stdin
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-process.exitCode = emit(Buffer.concat(chunks).toString("utf8"));
-});
-return 0;
-}
-
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
-}
-
-test_uniq-filter.js 193 lines on GitHub →
-#!/usr/bin/env node
-/* test_uniq-filter.js — golden battery for the uniq-filter gift.
-
-Out-of-band and self-verifying. The oracle is TWO independent things, neither a
-copy of the gift's canonical-string comparison:
-
-(1) A NAIVE reference — walk the records in order, keeping a record only if it
-is NOT structurally deep-equal to the PREVIOUS kept record (default mode),
-or does not share the previous kept record's key-field value (--key mode).
-deepEqual is written independently here (recursive, key-set compare); it
-does NOT canonicalize to a string, so it is a genuinely different way to
-decide "same record" than the gift's canon(). The two must agree on which
-lines survive.
-
-(2) FROZEN hand-picked golden outputs pinned from the spec — the
-adjacent-vs-global case (§1: A A B A -> A B A), object-key-order (§2),
-array-order sensitivity (§3), --key adjacency first-of-run (§4), and the
-missing-key breaks-the-run passthrough (§5).
-
-A planted mutation (the bite, §9) MUST be caught — if the suite passes with the
-mutation live, the suite proves nothing.
-
-Run: node test_uniq-filter.js -> exit 0 GREEN / non-zero RED
-*/
-"use strict";
-var uf = require("./uniq-filter.js");
-
-var pass = 0, fail = 0;
-function ok(name, cond) {
-if (cond) { pass++;}
-else { fail++; console.log(" FAIL " + name);}
-}
-function J(v) { return JSON.stringify(v);}
-function keptLines(records, opts) { return uf.filter(records.join("\n"), opts).lines;}
-
-/* ---- independent recursive deep-equal (NOT canon-string) ------------------ */
-function deepEqual(a, b) {
-if (a === b) return true;
-if (a === null || b === null) return a === b;
-if (typeof a!== "object" || typeof b!== "object") return a === b;
-var aArr = Array.isArray(a), bArr = Array.isArray(b);
-if (aArr!== bArr) return false;
-if (aArr) {
-if (a.length!== b.length) return false;
-for (var i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
-return true;
-}
-var ak = Object.keys(a), bk = Object.keys(b);
-if (ak.length!== bk.length) return false;
-for (var j = 0; j < ak.length; j++) {
-if (!Object.prototype.hasOwnProperty.call(b, ak[j])) return false;
-if (!deepEqual(a[ak[j]], b[ak[j]])) return false;
-}
-return true;
-}
-
-// naive adjacent-collapse oracle: returns the kept lines (strings), comparing only
-// to the previous KEPT record. A missing --key field always breaks the run.
-var MISSING = {};
-function fieldKey(rec, keyField) {
-if (keyField === undefined) return { kind: "rec", val: rec};
-if (rec!== null && typeof rec === "object" &&!Array.isArray(rec) &&
-Object.prototype.hasOwnProperty.call(rec, keyField)) {
-return { kind: "val", val: rec[keyField]};
-}
-return { kind: "missing", val: MISSING};
-}
-function oracleKept(records, keyField) {
-var out = [];
-var havePrev = false, prevKind = null, prevVal = null;
-for (var i = 0; i < records.length; i++) {
-var line = records[i];
-if (line.length === 0) continue;
-var rec = JSON.parse(line);
-var fk = fieldKey(rec, keyField);
-var same = false;
-if (havePrev && fk.kind!== "missing" && prevKind!== "missing" && fk.kind === prevKind) {
-same = deepEqual(fk.val, prevVal);
-}
-if (same) continue; // collapse into the current run
-out.push(line);
-havePrev = true; prevKind = fk.kind; prevVal = fk.val;
-}
-return out;
-}
-
-function agree(name, records, opts) {
-var got = keptLines(records, opts);
-var want = oracleKept(records, opts && opts.key);
-ok(name + " [gift==oracle]", J(got) === J(want));
-}
-
-/* ===================== §1 adjacent, not global ============================== */
-// A A B A -> A B A (the trailing A is a NEW run: a B broke it)
-(function () {
-var r = ['{"v":"a"}', '{"v":"a"}', '{"v":"b"}', '{"v":"a"}'];
-ok("§1 adjacent collapse, far-apart kept",
-J(keptLines(r)) === J(['{"v":"a"}', '{"v":"b"}', '{"v":"a"}']));
-agree("§1 vs oracle", r);
-// collapsed count = 1 (only the immediate repeat)
-ok("§1 collapsed count", uf.filter(r.join("\n")).collapsed === 1);
-})();
-
-/* ===================== §2 object key-order ignored ========================== */
-(function () {
-var r = ['{"a":1,"b":2}', '{"b":2,"a":1}', '{"a":1,"b":3}'];
-// first two are the same record (key-order); third differs
-ok("§2 key-order collapse", J(keptLines(r)) === J(['{"a":1,"b":2}', '{"a":1,"b":3}']));
-agree("§2 vs oracle", r);
-})();
-
-/* ===================== §3 array order IS meaningful ========================= */
-(function () {
-var r = ['[1,2]', '[2,1]', '[2,1]'];
-// [1,2]!= [2,1]; the two [2,1] are adjacent-equal -> collapse
-ok("§3 array order kept", J(keptLines(r)) === J(['[1,2]', '[2,1]']));
-agree("§3 vs oracle", r);
-})();
-
-/* ===================== §4 --key adjacency, first-of-run ===================== */
-(function () {
-var r = ['{"id":1,"v":"a"}', '{"id":1,"v":"b"}', '{"id":2,"v":"c"}', '{"id":1,"v":"d"}'];
-// by id: run of id=1 (first kept verbatim), then id=2, then a NEW id=1 run
-ok("§4 --key first-of-run + adjacency",
-J(keptLines(r, { key: "id"})) === J(['{"id":1,"v":"a"}', '{"id":2,"v":"c"}', '{"id":1,"v":"d"}']));
-agree("§4 vs oracle", r, { key: "id"});
-})();
-
-/* ===================== §5 missing --key breaks the run ====================== */
-(function () {
-var r = ['{"id":1}', '{"x":9}', '{"x":9}', '{"id":1}'];
-// by id: id=1 kept; {"x":9} has no id -> kept (breaks run); next {"x":9} also
-// missing -> a missing key is never equal to another missing key -> kept; id=1 kept.
-ok("§5 missing-key never collapses",
-J(keptLines(r, { key: "id"})) === J(['{"id":1}', '{"x":9}', '{"x":9}', '{"id":1}']));
-agree("§5 vs oracle", r, { key: "id"});
-})();
-
-/* ===================== §6 blank lines / CRLF / verbatim ===================== */
-(function () {
-var text = '{"v":1}\r\n{"v":1}\r\n\r\n{"v":2}\r\n';
-var got = uf.filter(text).lines;
-// CRLF trimmed before parse; blank skipped; kept bodies have no trailing \r
-ok("§6 crlf+blank", J(got) === J(['{"v":1}', '{"v":2}']));
-})();
-
-/* ===================== §7 non-object with --key passes ====================== */
-(function () {
-var r = ['5', '5', '"x"', '"x"'];
-// --key on bare values: no field -> every record breaks the run -> all kept
-ok("§7 --key on non-objects keeps all",
-J(keptLines(r, { key: "id"})) === J(['5', '5', '"x"', '"x"']));
-// default mode: adjacent equal bare values DO collapse
-ok("§7 default collapses bare values", J(keptLines(r)) === J(['5', '"x"']));
-})();
-
-/* ===================== §8 input honesty: invalid JSON throws ================ */
-(function () {
-var threw = false;
-try { uf.filter('{"v":1}\nnot json\n');} catch (e) { threw = /line 2/.test(e.message);}
-ok("§8 invalid JSON is a hard error naming the line", threw);
-})();
-
-/* ===================== §9 the bite (non-vacuity) =========================== */
-// Re-implement the gift's core with a GLOBAL seen-set (the classic wrong turn:
-// making uniq behave like dedup). The battery MUST reject it, or it proves nothing.
-(function () {
-function canonLocal(v) {
-if (v === null || typeof v!== "object") return JSON.stringify(v);
-if (Array.isArray(v)) return "[" + v.map(canonLocal).join(",") + "]";
-var ks = Object.keys(v).sort();
-return "{" + ks.map(function (k) { return JSON.stringify(k) + ":" + canonLocal(v[k]);}).join(",") + "}";
-}
-function globalFilter(text) { // MUTANT: global dedup, not adjacent
-var seen = Object.create(null), kept = [];
-String(text).split("\n").forEach(function (line) {
-if (line.charCodeAt(line.length - 1) === 0x0d) line = line.slice(0, -1);
-if (line.length === 0) return;
-var k = canonLocal(JSON.parse(line));
-if (seen[k]) return;
-seen[k] = true; kept.push(line);
-});
-return kept;
-}
-var r = ['{"v":"a"}', '{"v":"a"}', '{"v":"b"}', '{"v":"a"}'];
-var mutant = globalFilter(r.join("\n")); // -> a,b (drops the far A): WRONG
-var real = keptLines(r); // -> a,b,a
-ok("§9 bite: adjacent!= global (mutant caught)", J(mutant)!== J(real));
-})();
-
-/* ===================== summary ============================================= */
-console.log((fail === 0? "GREEN": "RED") + " uniq-filter " + pass + "/" + (pass + fail));
-process.exit(fail === 0? 0: 1);
-
-Take the whole folder →
-MIT
-Node / browser, no dependencies
 
 ---

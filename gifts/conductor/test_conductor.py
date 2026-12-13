@@ -294,5 +294,75 @@ class TestLoops(TmpCase):
         self.assertEqual(later[0]["verdict"], "skipped")
 
 
+
+def _stdin_stages(*objs):
+    return "\n".join(json.dumps(o) for o in objs) + "\n"
+
+
+class TestPorts(TmpCase):
+    """v3 (S12.2019, the Joinery R9): a stage's declared port decides, field by field, over its verb."""
+
+    def test_a_sink_whose_port_writes_stdout_text_feeds_the_next_stage(self):
+        code, out, _ = run(["check", "--stdin"], _stdin_stages(
+            {"slug": "lattice", "port_verb": "fold"},
+            {"slug": "iso-sink", "port_verb": "sink", "port": {"in": "stdin", "out": "stdout-text"}},
+            {"slug": "porch", "port_verb": "transform", "port": {"in": "stdin", "out": "stdout-text"}}))
+        self.assertEqual(code, 0)
+        self.assertTrue(out[-1]["typechecks"])
+
+    def test_a_port_reading_the_repo_is_refused_after_the_first_stage(self):
+        code, out, _ = run(["check", "--stdin"], _stdin_stages(
+            {"slug": "gitlog", "port_verb": "source"},
+            {"slug": "worklog", "port_verb": "fold", "port": {"in": "repo"}}))
+        self.assertEqual(code, 3)
+        why = out[-1]["broken_joins"][0]["reasons"][0]
+        self.assertEqual(why["side"], "to")
+        self.assertIn("reads repo", why["why"])
+
+    def test_a_file_out_feeds_nothing_and_says_so(self):
+        code, out, _ = run(["check", "--stdin"], _stdin_stages(
+            {"slug": "a", "port_verb": "transform", "port": {"out": "file"}},
+            {"slug": "b", "port_verb": "sink"}))
+        self.assertEqual(code, 3)
+        self.assertIn("writes file", out[-1]["broken_joins"][0]["reasons"][0]["why"])
+
+    def test_an_undeclared_field_falls_back_to_the_verb(self):
+        code, _, _ = run(["check", "--stdin"], _stdin_stages(
+            {"slug": "worklog", "port_verb": "fold", "port": {"in": "repo"}},
+            {"slug": "b", "port_verb": "sink"}))
+        self.assertEqual(code, 0)       # in:repo is legal first; its out is the fold's
+
+    def test_a_malformed_port_cannot_be_decided(self):
+        for bad in ({"in": "pigeon"}, {"out": "stdout-yaml"}, {"in": "stdin", "colour": "red"}, {}, "stdin"):
+            code, out, _ = run(["check", "--stdin"], _stdin_stages(
+                {"slug": "a", "port_verb": "source"}, {"slug": "b", "port_verb": "transform", "port": bad}))
+            self.assertEqual(code, 4, bad)
+            self.assertIn("malformed port", out[-1]["detail"])
+
+    def test_a_port_that_reads_no_stdin_cannot_be_looped(self):
+        code, out, _ = run(["check", "--stdin"], _stdin_stages(
+            {"slug": "a", "port_verb": "transform", "port": {"in": "argv"},
+             "loop": {"passes": 2, "closed": False}},
+            {"slug": "b", "port_verb": "sink"}))
+        self.assertEqual(code, 3)
+        self.assertEqual(out[-1]["reason"], "loop refused")
+
+    def test_a_port_refused_pipeline_launches_nothing(self):
+        marker = os.path.join(self.d, "ran")
+        cmd = [sys.executable, "-c", "open(%r,'w').write('x')" % marker]
+        code, _, _ = run(["run", "--stdin", "--ledger", self.ledger], _stdin_stages(
+            {"slug": "gitlog", "port_verb": "source", "cmd": cmd},
+            {"slug": "worklog", "port_verb": "fold", "port": {"in": "repo"}, "cmd": cmd}))
+        self.assertEqual(code, 3)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual([r for r in read_ledger(self.ledger) if r.get("kind") == "stage"], [])
+
+    def test_the_gate_functions_take_a_port(self):
+        self.assertTrue(cd.emits("sink", {"out": "stdout-text"}))
+        self.assertFalse(cd.emits("transform", {"out": "none"}))
+        self.assertFalse(cd.accepts("transform", {"in": "file"}))
+        self.assertTrue(cd.accepts("source", {"in": "stdin"}))
+        self.assertTrue(cd.emits("fold", {"in": "repo"}))
+
 if __name__ == "__main__":
     unittest.main()

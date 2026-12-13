@@ -56,7 +56,7 @@ import sys
 import json
 import re
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 # ---- the closed rule set (v1) -----------------------------------------------
 # Each entry declares the closed data a rule needs. The rule logic lives in the
@@ -359,6 +359,16 @@ def _cmd_twin(argv):
     return 0
 
 
+def _read_output_file(flag, path):
+    """A model output the user saved: read it, or refuse naming the path (never a traceback)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise DoppelgangerError("%s %s: cannot read it (%s)" % (
+            flag, path, getattr(e, "strerror", None) or e.__class__.__name__))
+
+
 def _cmd_diff(argv):
     threshold = 0.5
     original = None
@@ -366,17 +376,19 @@ def _cmd_diff(argv):
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a == "--threshold":
+        if a in ("--threshold", "--original", "--twin"):
             i += 1
-            threshold = float(argv[i])
-        elif a == "--original":
-            i += 1
-            with open(argv[i], "r", encoding="utf-8") as fh:
-                original = fh.read()
-        elif a == "--twin":
-            i += 1
-            with open(argv[i], "r", encoding="utf-8") as fh:
-                twin = fh.read()
+            if i >= len(argv):
+                raise DoppelgangerError("%s needs a value" % a)
+            if a == "--threshold":
+                try:
+                    threshold = float(argv[i])
+                except ValueError:
+                    raise DoppelgangerError("--threshold is a number in [0,1], got %r" % argv[i])
+            elif a == "--original":
+                original = _read_output_file(a, argv[i])
+            else:
+                twin = _read_output_file(a, argv[i])
         i += 1
     if original is None or twin is None:
         raw = _read_stdin()
@@ -384,7 +396,13 @@ def _cmd_diff(argv):
             raise DoppelgangerError(
                 "diff needs --original F --twin F, or a JSON object "
                 "{\"original\":..,\"twin\":..} on stdin")
-        obj = json.loads(raw)
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            raise DoppelgangerError("stdin is not JSON: diff reads {\"original\":..,\"twin\":..}")
+        if not isinstance(obj, dict) or (original is None and "original" not in obj) \
+                or (twin is None and "twin" not in obj):
+            raise DoppelgangerError("stdin JSON needs the keys it supplies: \"original\" and \"twin\"")
         original = obj["original"] if original is None else original
         twin = obj["twin"] if twin is None else twin
     res = divergence(original, twin, threshold)

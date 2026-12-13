@@ -9,12 +9,14 @@ set composes, and which tools light up the most pipelines.
 
 ```
 $ python3 map.py text --manifest gifts-manifest.json
-Composition map — 30 tool(s) with a declared port-verb
+Composition map — 144 tool(s) with a declared port-verb
 ========================================================
-composable ordered pairs (A can feed B): 701 / 870
-composition density: 80.6%
-closed-form check |E|*|A|-|E∩A| = 701  (matches: True)
-verb census: {'sink': 1, 'source': 5, 'filter': 6, 'transform': 13, 'fold': 5}
+composable ordered pairs (A can feed B): 16247 / 20592
+composition density: 78.9%
+closed-form check |E|*|A|-|E∩A| = 16247  (matches: True)
+verb census: {'fold': 34, 'transform': 55, 'sink': 12, 'source': 19, 'filter': 24}
+declared ports read: 5 (a declared in/out decides its side over the role)
+prints text, not JSON lines: conflict, grain, iso-sink, porch (whether the next tool reads text is unproven)
 ...
 ```
 
@@ -47,6 +49,32 @@ reported as **undeclared** and excluded from the map, with a count. It is never
 silently assigned a verb. The map is only ever as honest as the declarations
 beneath it, and it says so.
 
+## Declared ports (v2)
+
+A role is a good default and sometimes the wrong word. A `sink` may still print a
+report; a `fold` may read the repository, not stdin. A tool can say so with a
+`port`:
+
+```json
+{"slug": "iso-sink", "port_verb": "sink", "port": {"in": "stdin", "out": "stdout-text"}}
+{"slug": "worklog",  "port_verb": "fold", "port": {"in": "repo"}}
+```
+
+A declared field decides its side; an undeclared one falls back to the role.
+`in` accepts a pipe only if it is `stdin`; `out` feeds one only if it is
+`stdout-jsonl` or `stdout-text`. A pair whose head prints text says
+`"carries": "text"` — whether the next tool reads text is unproven, like every
+record shape. A port that is not an object, or names an unknown key or value,
+makes that tool **undeclared**, with its reason. The rule is the same one the
+`typecheck` and `conductor` gifts use.
+
+## One name, one tool
+
+An entry that is not an object, or has no `slug`, is undeclared as `<entry N>`.
+A slug named twice is undeclared every time it appears — `map` never picks which
+twin is real, and never lets a tool feed itself. The summary's
+`undeclared_reasons` says why, when the reason is anything but a missing verb.
+
 ## The honest ceiling
 
 `map` renders the **type**-level answer: can the pipe carry data at all. It does
@@ -68,9 +96,11 @@ map text    --manifest FILE   # human-readable rendering (not JSONL)
 map --port                    # print map's own port-verb (fold)
 ```
 
-The manifest may be a bare JSON list of entries, or an object with a
-`gifts` / `tools` / `entries` list. Each entry needs a `slug` and (to appear on
-the map) a `port_verb`.
+The manifest may be a bare JSON list of entries, an object with a
+`gifts` / `tools` / `entries` list, or JSON Lines (one object per line; a line
+with no `slug` is a header and is passed over; a line that is not JSON is
+refused). Each entry needs a `slug` and (to appear on the map) a `port_verb`.
+A manifest `map` cannot read exits 2 with `map: <why>` on stderr.
 
 ## Requirements
 
