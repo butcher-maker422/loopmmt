@@ -494,7 +494,7 @@ t('v1.5: a cover may carry {cn_cover, cn_group, cn_source}; curveCovers gives {k
   assert.strictEqual(G.curveCovers(G.load(tiny()).pack), null, 'no section, no table');
   const q = tiny(); q.runoff = clone(RUNOFF);
   assert.deepStrictEqual(G.curveCovers(G.load(q).pack), {}, 'a section with no curve rows: an empty table, not null');
-  assert.strictEqual(G.VERSION, 'v1.5');
+  assert.strictEqual(G.VERSION, 'v1.7');
 });
 t('v1.5: a broken curve row is refused at runoff.covers.<kind>[.field], after c and k', () => {
   const law = (fn) => { const p = tiny(); p.runoff = clone(RUNOFF_CN); fn(p); const r = G.load(p); assert.strictEqual(r.ok, false); return [r.law, r.at]; };
@@ -507,6 +507,84 @@ t('v1.5: a broken curve row is refused at runoff.covers.<kind>[.field], after c 
   assert.deepStrictEqual(law((p) => { p.runoff.covers['lawn-heavy'].cn_group = 'c'; }), ['runoff-cn-group-bad', at + '.cn_group']);
   assert.deepStrictEqual(law((p) => { p.runoff.covers['lawn-heavy'].cn_source = 'nope'; }), ['runoff-source-unknown', at + '.cn_source']);
   assert.deepStrictEqual(law((p) => { p.runoff.covers['lawn-heavy'].c = 101; p.runoff.covers['lawn-heavy'].cn_group = 'E'; }), ['runoff-c-bad', at + '.c'], 'c before the curve row');
+});
+// ---- v1.6: the optional frost section, how deep the ground freezes here (the Plat's foundations pass, FC4) ----
+const FROST = { basis: 'posted', cite: 'Town of Tiny, design criteria table, frost line depth', depth_in: 42, read: '2026-12-01' };
+t('v1.6: a pack may carry a frost section; it loads whole and frostDepth gives it; with none the depth is unread, null', () => {
+  const p = tiny(); p.frost = clone(FROST);
+  const r = G.load(p);
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.deepStrictEqual(r.pack.frost, FROST);
+  assert.deepStrictEqual(G.frostDepth(r.pack), FROST);
+  assert.strictEqual(G.frostDepth(G.load(tiny()).pack), null, 'no section: unread, never a default');
+  assert.strictEqual(G.frostDepth(null), null);
+  const none = tiny(); none.frost = Object.assign(clone(FROST), { depth_in: 0 });
+  assert.strictEqual(G.frostDepth(G.load(none).pack).depth_in, 0, 'ground that never freezes is a depth, not a missing one');
+});
+t('v1.6: a broken frost section is refused at frost[.field], in key order, after every other law', () => {
+  const law = (fn) => { const p = tiny(); p.frost = clone(FROST); fn(p); const r = G.load(p); assert.strictEqual(r.ok, false); return [r.law, r.at]; };
+  assert.deepStrictEqual(law((p) => { p.frost = []; }), ['frost-bad', 'frost']);
+  assert.deepStrictEqual(law((p) => { p.frost.depth_ft = 5; }), ['frost-bad', 'frost']);
+  assert.deepStrictEqual(law((p) => { delete p.frost.cite; }), ['frost-bad', 'frost']);
+  assert.deepStrictEqual(law((p) => { p.frost.basis = 'operator'; p.frost.cite = ''; }), ['frost-basis-bad', 'frost.basis']);
+  assert.deepStrictEqual(law((p) => { p.frost.cite = ''; p.frost.depth_in = -1; }), ['frost-cite-bad', 'frost.cite']);
+  for (const v of [-1, 1.5, '60', null, 241]) assert.deepStrictEqual(law((p) => { p.frost.depth_in = v; }), ['frost-depth-bad', 'frost.depth_in']);
+  assert.deepStrictEqual(law((p) => { p.frost.read = '2026-02-30'; }), ['frost-read-bad', 'frost.read']);
+  assert.deepStrictEqual(law((p) => { p.frost.depth_in = -1; p.runoff = []; }), ['runoff-bad', 'runoff']);
+  const g = tiny(); g.frost = clone(FROST);
+  Object.defineProperty(g.frost, 'depth_in', { get() { return 60; }, enumerable: true });
+  assert.deepStrictEqual([G.load(g).law, G.load(g).at], ['frost-depth-bad', 'frost.depth_in'], 'a getter is no value');
+});
+// ---- v1.7: the optional rock section, which way the rock under the place runs (the Plat's bedrock pass BK1, RW7) ----
+const ROCK = { basis: 'published', cite: 'Tiny quadrangle, bedrock map', dip: 67, read: '2026-12-18', strike: 30, toward: 'se' };
+t('v1.7: a pack may carry a rock section; it loads whole and rockGrain gives it; with none the grain is unread, null', () => {
+  const p = tiny(); p.rock = clone(ROCK);
+  const r = G.load(p);
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.deepStrictEqual(r.pack.rock, ROCK);
+  assert.deepStrictEqual(G.rockGrain(r.pack), ROCK);
+  assert.strictEqual(G.rockGrain(G.load(tiny()).pack), null, 'no section: unread, never a default');
+  assert.strictEqual(G.rockGrain(null), null);
+});
+t('v1.7: a broken rock section is refused at rock[.field], in key order, after every other law', () => {
+  const law = (fn) => { const p = tiny(); p.rock = clone(ROCK); fn(p); const r = G.load(p); assert.strictEqual(r.ok, false); return [r.law, r.at]; };
+  assert.deepStrictEqual(law((p) => { p.rock = []; }), ['rock-bad', 'rock']);
+  assert.deepStrictEqual(law((p) => { p.rock.depth = 5; }), ['rock-bad', 'rock']);
+  assert.deepStrictEqual(law((p) => { delete p.rock.cite; }), ['rock-bad', 'rock']);
+  assert.deepStrictEqual(law((p) => { p.rock.basis = 'posted'; p.rock.cite = ''; }), ['rock-basis-bad', 'rock.basis']);
+  assert.deepStrictEqual(law((p) => { p.rock.cite = ''; p.rock.dip = 91; }), ['rock-cite-bad', 'rock.cite']);
+  for (const v of [-1, 1.5, '67', null, 91]) assert.deepStrictEqual(law((p) => { p.rock.dip = v; p.rock.read = ''; }), ['rock-dip-bad', 'rock.dip']);
+  assert.deepStrictEqual(law((p) => { p.rock.read = '2026-02-30'; p.rock.strike = 180; }), ['rock-read-bad', 'rock.read']);
+  for (const v of [-1, 1.5, '30', null, 180]) assert.deepStrictEqual(law((p) => { p.rock.strike = v; p.rock.toward = 'up'; }), ['rock-strike-bad', 'rock.strike']);
+  for (const v of ['southeast', 'SE', '', 3, null]) assert.deepStrictEqual(law((p) => { p.rock.toward = v; }), ['rock-toward-bad', 'rock.toward']);
+  assert.deepStrictEqual(law((p) => { p.rock.dip = -1; p.frost = []; }), ['frost-bad', 'frost']);
+  const g = tiny(); g.rock = clone(ROCK);
+  Object.defineProperty(g.rock, 'dip', { get() { return 67; }, enumerable: true });
+  assert.deepStrictEqual([G.load(g).law, G.load(g).at], ['rock-dip-bad', 'rock.dip'], 'a getter is no value');
+});
+t('v1.7: layers fall across their strike: toward is the compass word nearest square to it, on either side, and no other', () => {
+  const names = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'];
+  const takes = (strike) => names.filter((toward) => { const p = tiny(); p.rock = Object.assign(clone(ROCK), { strike, toward }); return G.load(p).ok; });
+  assert.deepStrictEqual(takes(0), ['e', 'w']);
+  assert.deepStrictEqual(takes(22), ['e', 'w']);
+  assert.deepStrictEqual(takes(23), ['se', 'nw']);
+  assert.deepStrictEqual(takes(30), ['se', 'nw']);
+  assert.deepStrictEqual(takes(90), ['n', 's']);
+  assert.deepStrictEqual(takes(179), ['e', 'w']);
+  for (let s = 0; s < 180; s++) assert.strictEqual(takes(s).length, 2, 'strike ' + s);
+});
+t('v1.7: the Maine pack (version 8) carries the published grain and thin lawn over rock: the same lawn in soil group D', () => {
+  const r = G.load(MAINE);
+  assert.strictEqual(r.pack.version, 8);
+  assert.deepStrictEqual([r.pack.rock.strike, r.pack.rock.dip, r.pack.rock.toward, r.pack.rock.basis], [30, 67, 'se', 'published']);
+  const cc = G.curveCovers(r.pack), rc = G.runoffCovers(r.pack);
+  assert.deepStrictEqual(cc['lawn-thin'], { cover: cc['lawn-heavy'].cover, group: 'D' });
+  assert.ok(rc['lawn-heavy'].c < rc['lawn-thin'].c && rc['lawn-thin'].c < rc.rock.c, 'thin soil sheds more than lawn and less than bare rock');
+});
+t('v1.6: the Maine pack says five feet, on the operator\'s word, dated', () => {
+  const f = G.frostDepth(G.load(MAINE).pack);
+  assert.deepStrictEqual([f.depth_in, f.basis, f.read], [60, 'stated', '2026-12-07']);
+  assert.ok(/R301\.2/.test(f.cite) && /not yet read/.test(f.cite), 'the cite names the table a town fills in, and says it is unread');
 });
 t('v1.4: a broken runoff section is refused at runoff.<path>, in order, after every other law and the siting section', () => {
   const law = (fn) => { const p = tiny(); p.runoff = clone(RUNOFF); fn(p); const r = G.load(p); assert.strictEqual(r.ok, false); return [r.law, r.at]; };
@@ -535,7 +613,7 @@ t('v1.4: the Maine pack carries sourced covers: lawns at TxDOT\'s average slope,
   const r = G.load(MAINE);
   assert.ok(r.ok, JSON.stringify(r));
   assert.deepStrictEqual(G.runoffCovers(r.pack), { asphalt: { c: 95, k: 4 }, 'bare-sandy': { c: 20, k: 10 },
-    concrete: { c: 95, k: 4 }, 'lawn-heavy': { c: 22, k: 20 }, 'lawn-sandy': { c: 15, k: 20 }, roof: { c: 95, k: 4 },
+    concrete: { c: 95, k: 4 }, 'lawn-heavy': { c: 22, k: 20 }, 'lawn-sandy': { c: 15, k: 20 }, 'lawn-thin': { c: 27, k: 20 }, roof: { c: 95, k: 4 },
     rock: { c: 95, k: 4 }, walk: { c: 95, k: 4 } });
   assert.strictEqual(r.pack.runoff.covers.roof.k_source, 'kirpich-impervious-pencil', 'the roof\'s factor says it is a pencil');
 });
@@ -543,13 +621,13 @@ t('pack v6: surface rock is a cover, impervious, and both its factors say they a
   const r = G.load(MAINE);
   assert.ok(r.ok, JSON.stringify(r));
   const rock = r.pack.runoff.covers.rock;
-  assert.strictEqual(r.pack.version, 6);
+  assert.strictEqual(r.pack.version, 8);
   assert.strictEqual(rock.c_source, 'rock-as-impervious-pencil');
   assert.strictEqual(rock.k_source, 'kirpich-impervious-pencil');
   assert.deepStrictEqual(G.curveCovers(r.pack).rock, { cover: 'impervious', group: 'C' });
   assert.ok(/pencil/.test(r.pack.runoff.sources['rock-as-impervious-pencil'].cite));
 });
-t('v1.5: version', () => { assert.strictEqual(G.VERSION, 'v1.5'); });
+t('version', () => { assert.strictEqual(G.VERSION, 'v1.7'); });
 
 process.stdout.write(`test_place-pack: ${pass} passed, ${fail} failed\n`);
 process.exitCode = fail ? 1 : 0;

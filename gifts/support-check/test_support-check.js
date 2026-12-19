@@ -211,6 +211,52 @@ t('read 1 #2: a key holding a comma is not two keys, own or inherited', () => {
   assert.deepStrictEqual(S.check(o), { ok: false, reason: 'lattice-bad', at: null });
 });
 
+// ---- v1.3: the root ----
+const flat = (n, z) => Array.from({ length: n }, () => new Array(n).fill(z));
+// kills: soil over the root taken as an end of the path; the root compared with the ground the wrong way round
+t('a path ends on the root only where the ground is no higher than it: a slab on soil is held, and not by rock', () => {
+  const L = lot(3, 4, [[1, 1, 4, 9, 'house']]);
+  assert.strictEqual(S.check(L).supported, true);
+  assert.deepStrictEqual(S.check(L, { root: flat(3, 2) }), { ok: true, supported: false, floating: 5, runs: 1, first: { r: 1, c: 1, z: 4, owner: 'house' } });
+  L.ground[1][1] = 2; L.solids[0][2] = 2;
+  assert.strictEqual(S.check(L, { root: flat(3, 2) }).supported, true);
+  assert.strictEqual(S.check(L, { root: flat(3, 1) }).supported, false);
+});
+// kills: a neighbour's soil holding a run from the side
+t('a run is held from the side by the root beside it, never by the soil over that root', () => {
+  const L = lot(3, 2, [[1, 1, 7, 8, 'deck']]); L.ground[1][2] = 9;
+  const R = flat(3, 0); R[1][2] = 8; assert.strictEqual(S.check(L, { root: R }).supported, true);
+  R[1][2] = 7; assert.strictEqual(S.check(L, { root: R }).supported, false);
+});
+t('a root at or over the ground changes nothing, and one under the band holds nothing', () => {
+  const L = lot(3, 2, [[1, 1, 2, 5, 'a'], [0, 0, 4, 5, 'b']]), was = S.check(L);
+  assert.deepStrictEqual(S.check(L, { root: flat(3, 2) }), was);
+  assert.deepStrictEqual(S.check(L, { root: flat(3, 50) }), was);
+  assert.strictEqual(S.check(L, { root: flat(3, 0) }).supported, false);
+  assert.strictEqual(S.check(L, { root: flat(3, -900) }).floating, 4);
+});
+// kills: a root misread as no root, so a broken one answers for the plain ground
+t('a root that is not a whole number for every column is refused after the lattice and the owner', () => {
+  const L = lot(3, 2, []), why = (o) => { const r = S.check(L, o); return [r.reason, r.at]; };
+  for (const bad of [null, 5, [], flat(2, 1), {}]) assert.deepStrictEqual(why({ root: bad }), ['root-bad', null]);
+  assert.deepStrictEqual(why({ root: [[0, 0, 0], [0, 0], [0, 0, 0]] }), ['root-bad', [1]]);
+  assert.deepStrictEqual(why({ root: [[0, 0, 0], [0, 0, 1.5], [0, 0, 0]] }), ['root-bad', [1, 2]]);
+  const high = flat(3, 0); high[0][0] = (1 << 20) + 1; assert.deepStrictEqual(why({ root: high }), ['root-bad', [0, 0]]);
+  assert.deepStrictEqual(why({ owner: 'Bad', root: 5 }), ['owner-bad', null]);
+  assert.strictEqual(S.check({}, { root: 5 }).reason, 'lattice-bad');
+  let ran = 0; const o = {}; Object.defineProperty(o, 'root', { enumerable: true, get() { ran++; return flat(3, 0); } });
+  assert.deepStrictEqual(why(o), ['root-bad', null]); assert.strictEqual(ran, 0);
+  const g = flat(3, 2), copy = JSON.stringify(g); S.check(L, { root: g }); assert.strictEqual(JSON.stringify(g), copy);
+});
+t('CLI: --root reads a grid; a file that is not JSON is root-unreadable; a missing value is usage', () => {
+  const L = W('rooted.json', lot(3, 4, [[1, 1, 4, 9, 'house']])), run = (...a) => spawnSync(process.execPath, [FILE, 'check', L, ...a], { encoding: 'utf8' });
+  assert.strictEqual(run('--root', W('r2.json', flat(3, 2))).status, 1);
+  assert.strictEqual(run('--root', W('r4.json', flat(3, 4)), '--owner', 'house').status, 0);
+  const bad = path.join(tmp, 'bad-root.json'); fs.writeFileSync(bad, '{');
+  const r = run('--root', bad); assert.strictEqual(r.status, 3); assert.strictEqual(JSON.parse(r.stderr).reason, 'root-unreadable');
+  assert.strictEqual(run('--root').status, 2);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 process.stdout.write(`test_support-check: ${pass} passed, ${fail} failed\n`);
 process.exitCode = fail ? 1 : 0;

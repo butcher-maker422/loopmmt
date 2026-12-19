@@ -33,6 +33,15 @@ or `impervious`), `cn_group` (the hydrologic soil group, A to D) and `cn_source`
 (heavy till C, sandy B), bare sandy ground as newly graded (B), paving, walks and roofs as impervious; the soil groups
 are pencils. Version 6 adds `rock`: surface rock, impervious, its runoff coefficient and Kirpich factor both pencils.
 
+A pack may say how deep the ground freezes (v1.6): `frost` is exactly `{basis, cite, depth_in, read}`, whole inches, on a
+building department's posted entry or a person's word; `frostDepth(pack)` gives it, or null when nobody has read it.
+Version 7 of the Maine pack says 60 inches, stated.
+
+A pack may say which way the rock under the place runs (v1.7): `rock` is exactly `{basis, cite, dip, read, strike, toward}`,
+whole degrees and a compass word, on a published map or a person's word; `rockGrain(pack)` gives it, or null when nobody has
+read it. Version 8 of the Maine pack carries Casco Bay's, and one more cover, `lawn-thin`: lawn with less than 50 cm of soil
+over rock, which sheds rain like soil group D.
+
 ```
 node place-pack.js load packs/maine-v1.json
 node place-pack.js check packs/maine-v1.json case.json      # case: {"district": "sz-lr", "lot": {...}}
@@ -57,5 +66,5 @@ variance, draw a map, read an ordinance, know which district a lot is in, or cla
 
 ## Tests
 
-`node test_place-pack.js` — 63 tests. Plumb: `plumb/` (a Python rebuild of the contract, 35 pinned cases plus P4,
-conformance 36/36, fuzz 1,500 SAME). Mutation: `place-pack.kill-sheet.json`, 15/15.
+`node test_place-pack.js` — 93 tests. Plumb: `plumb/` (a Python rebuild of the contract, 87 pinned cases plus P4,
+conformance 88/88, fuzz 3,000 SAME). Mutation: `place-pack.kill-sheet.json`, 60/60.

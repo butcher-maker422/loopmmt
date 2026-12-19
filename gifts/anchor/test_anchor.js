@@ -312,6 +312,160 @@ t('v1.3: the CLI front verb prints the canonical answer, or refuses with exit 3'
   const u = spawnSync('node', [path.join(__dirname, 'anchor.js'), 'front'], { encoding: 'utf8' });
   assert.strictEqual(u.status, 2);
 });
+// ---- v1.4: footing() — the wall under a building's edge, carried below the frost, and the hollow inside it -----------
+const ft = (o) => Object.assign({ owner: 'house', as: 'house.foundation', deep: 2, hollow: 0 }, o || {});
+// a building of w x h block columns standing on ground g at (r0, c0), in a lattice of side n
+function stood(n, g, r0, c0, h, w, floor, band) {
+  const G = [], solids = [];
+  for (let r = 0; r < n; r++) { G.push([]); for (let c = 0; c < n; c++) {
+    const inside = r >= r0 && c >= c0 && r < r0 + h && c < c0 + w;
+    G[r].push(inside ? floor : typeof g === 'function' ? g(r, c) : g);
+    if (inside) solids.push([r, c, floor, floor + 4, 'house']);
+  } }
+  return { v: 1, side: n, z: band || [-8, 20], ground: G, solids };
+}
+const ringOf = (a) => new Set(a.acts.filter((x) => x.op === 'fill').map((x) => x.r + ',' + x.c));
+t('v1.4: the footing is a ring under the edge, the earth inside left alone', () => {
+  const a = A.footing(stood(10, 0, 3, 3, 4, 4, 0), ft());
+  assert.ok(a.ok, JSON.stringify(a));
+  assert.strictEqual(ringOf(a).size, 12);
+  assert.ok(!ringOf(a).has('4,4') && ringOf(a).has('3,3') && ringOf(a).has('6,5'));
+  for (const x of a.acts) assert.ok(x.op === 'ground' ? x.h === -2 : x.lo === -2 && x.hi === 0 && x.owner === 'house.foundation');
+  assert.deepStrictEqual([a.blocks, a.hollowed, a.low, a.clipped, a.shown], [24, 0, -2, 0, 0]);
+});
+t('v1.4: the ring closes round an inside corner, so the wall has no diagonal gap', () => {
+  const L = stood(12, 0, 2, 2, 8, 8, 0);
+  // cut a 4 x 4 notch out of one corner: an ell
+  L.solids = L.solids.filter(([r, c]) => !(r >= 6 && c >= 6));
+  const ring = ringOf(A.footing(L, ft()));
+  assert.ok(ring.has('5,5'), 'the cell diagonal to the notch carries wall');
+  // four-connected: walk the ring
+  const seen = new Set(['2,2']), q = ['2,2'];
+  while (q.length) { const [r, c] = q.pop().split(',').map(Number); for (const [dr, dc] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const k = (r + dr) + ',' + (c + dc); if (ring.has(k) && !seen.has(k)) { seen.add(k); q.push(k); } } }
+  assert.strictEqual(seen.size, ring.size);
+});
+t('v1.4: on a slope the footing steps down with the open ground beside it, and the wall shows there', () => {
+  // ground falls one block a column to the east; the house is level at 0 on columns 3..6 (its downhill side raised)
+  const L = stood(10, (r, c) => 3 - c, 3, 3, 4, 4, 0), a = A.footing(L, ft());
+  const at = (r, c) => a.acts.find((x) => x.op === 'fill' && x.r === r && x.c === c);
+  assert.strictEqual(at(4, 3).lo, -2, 'uphill: below the floor');
+  assert.strictEqual(at(4, 6).lo, -6, 'downhill: the open ground beside it is at -4, and frost goes 2 below that');
+  assert.strictEqual(a.shown, 4);
+  assert.strictEqual(a.low, -6);
+});
+t('v1.4: ground something else stands on is not open ground, so a neighbour never drags the footing down', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0);
+  L.ground[3][7] = -5; L.solids.push([3, 7, -5, 2, 'barn']);
+  L.solids.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  assert.strictEqual(A.footing(L, ft()).low, -2);
+  L.solids = L.solids.filter((s) => s[4] !== 'barn');
+  assert.strictEqual(A.footing(L, ft()).low, -7, 'the same hole, open');
+});
+t('v1.4: a hollow empties the earth inside the ring and the wall goes at least as deep', () => {
+  const a = A.footing(stood(10, 0, 3, 3, 4, 4, 0), ft({ hollow: 4 }));
+  const inside = a.acts.filter((x) => x.op === 'ground' && x.r >= 4 && x.r <= 5 && x.c >= 4 && x.c <= 5);
+  assert.deepStrictEqual(inside.map((x) => x.h), [-4, -4, -4, -4]);
+  assert.deepStrictEqual([a.hollowed, a.low, a.blocks], [16, -4, 48]);
+  assert.strictEqual(A.footing(stood(10, 0, 3, 3, 4, 4, 0), ft({ hollow: 1 })).low, -2, 'a crawlspace keeps the frost depth');
+});
+t('v1.4: a footing past the band stops at the band and is counted; a hollow past it is refused with the cell', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0, [-1, 20]), a = A.footing(L, ft());
+  assert.deepStrictEqual([a.low, a.clipped, a.blocks], [-1, 12, 12]);
+  refused(A.footing(L, ft({ hollow: 4 })), 'hollow-below-band', [4, 4]);
+});
+t('v1.4: an overhang has no footing, and the ground under it is open', () => {
+  const L = stood(12, 0, 3, 3, 4, 4, 0);
+  for (let r = 3; r < 7; r++) for (let c = 7; c < 11; c++) { L.ground[r][c] = -3; L.solids.push([r, c, 4, 8, 'house']); }
+  L.solids.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  const a = A.footing(L, ft());
+  assert.ok(![...ringOf(a)].some((k) => Number(k.split(',')[1]) > 6));
+  assert.strictEqual(a.low, -5);
+});
+t('v1.4: no frost and level ground asks for nothing; no frost on a slope still walls the raised side', () => {
+  const a = A.footing(stood(10, 0, 3, 3, 4, 4, 0), ft({ deep: 0 }));
+  assert.deepStrictEqual([a.acts.length, a.blocks, a.low], [0, 0, 0]);
+  assert.strictEqual(A.footing(stood(10, -1, 3, 3, 4, 4, 0), ft({ deep: 0 })).blocks, 12);
+});
+t('v1.4: the footing refusals, each with its place, the lattice first', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0);
+  refused(A.footing({ v: 2 }, null), 'lattice-bad', null);
+  refused(A.footing(L, null), 'footing-bad', null);
+  refused(A.footing(L, Object.assign(ft(), { x: 1 })), 'footing-bad', null);
+  refused(A.footing(L, ft({ as: 'ground' })), 'footing-bad', 'as');
+  refused(A.footing(L, ft({ deep: -1 })), 'footing-bad', 'deep');
+  refused(A.footing(L, ft({ deep: 1.5 })), 'footing-bad', 'deep');
+  refused(A.footing(L, ft({ deep: 1025 })), 'footing-bad', 'deep');
+  refused(A.footing(L, ft({ hollow: -1 })), 'footing-bad', 'hollow');
+  refused(A.footing(L, ft({ owner: 'Bad' })), 'footing-bad', 'owner');
+  refused(A.footing(L, ft({ owner: 'barn' })), 'owner-absent', 'barn');
+  refused(A.footing(L, ft({ as: 'house' })), 'owner-present', 'house');
+  const air = stood(10, 0, 3, 3, 4, 4, 0); for (const s of air.solids) { s[2] += 1; s[3] += 1; }
+  refused(A.footing(air, ft()), 'not-on-ground', 'house');
+});
+t('v1.4: a getter on the footing is refused at its field and never run, and nothing given is changed', () => {
+  let ran = 0; const F = ft(); Object.defineProperty(F, 'deep', { enumerable: true, get() { ran++; return 2; } });
+  const L = stood(10, 0, 3, 3, 4, 4, 0), before = JSON.stringify(L);
+  refused(A.footing(L, F), 'footing-bad', 'deep');
+  assert.strictEqual(ran, 0);
+  A.footing(L, ft()); assert.strictEqual(JSON.stringify(L), before);
+});
+// ---- v1.5: a footing over rock: the wall stops at the rock it meets ------------------------------------------------------
+const rk = (n, z) => Array.from({ length: n }, (_, r) => Array.from({ length: n }, (_x, c) => (typeof z === 'function' ? z(r, c) : z)));
+const feet = (a) => new Map(a.acts.filter((x) => x.op === 'fill').map((x) => [x.r + ',' + x.c, x.lo]));
+t('v1.5: a wall that meets rock stands on it, and the rest go to the depth asked', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0), a = A.footing(L, ft({ root: rk(10, (r, c) => (c === 3 ? -1 : -6)) })), f = feet(a);
+  assert.ok(a.ok, JSON.stringify(a));
+  assert.deepStrictEqual([f.get('3,3'), f.get('6,3'), f.get('3,6')], [-1, -1, -2]);
+  assert.deepStrictEqual([a.rested, a.cells, a.blocks, a.low], [4, 12, 20, -2]);
+  assert.strictEqual(a.acts.find((x) => x.op === 'ground' && x.r === 3 && x.c === 3).h, -1, 'the ground is cut to the rock, not into it');
+});
+t('v1.5: a wall asked exactly to the rock rests on it; one block short does not', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0);
+  assert.strictEqual(A.footing(L, ft({ root: rk(10, -2) })).rested, 12);
+  assert.strictEqual(A.footing(L, ft({ root: rk(10, -3) })).rested, 0);
+});
+t('v1.5: a floor already on rock has no wall there and still rests', () => {
+  const a = A.footing(stood(10, 0, 3, 3, 4, 4, 0), ft({ root: rk(10, (r, c) => (c === 3 ? 2 : -9)) }));
+  assert.ok(!feet(a).has('3,3') && feet(a).size === 8);
+  assert.strictEqual(a.rested, 4);
+  assert.ok(!a.acts.some((x) => x.r === 3 && x.c === 3), 'nothing is cut there');
+});
+t('v1.5: what is hollowed out goes through rock, and the wall beside it goes to the hollow\'s floor', () => {
+  const a = A.footing(stood(10, 0, 3, 3, 4, 4, 0), ft({ hollow: 4, root: rk(10, -1) }));
+  assert.deepStrictEqual([a.low, a.hollowed, a.rested], [-4, 16, 12]);
+});
+t('v1.5: rock met above the band is no cut-short wall; with none there it still is', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0, [-1, 20]);
+  assert.deepStrictEqual([A.footing(L, ft({ root: rk(10, 0) })).clipped, A.footing(L, ft({ root: rk(10, -1) })).clipped], [0, 0]);
+  const b = A.footing(L, ft({ root: rk(10, -5) }));
+  assert.deepStrictEqual([b.clipped, b.rested], [12, 0]);
+});
+t('v1.5: with no root the answer is v1.4\'s to the byte, and says nothing of rest', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0), a = A.footing(L, ft());
+  assert.ok(!('rested' in a));
+  const b = A.footing(L, ft({ root: rk(10, -8) })); assert.strictEqual(b.rested, 0); delete b.rested;
+  assert.strictEqual(A.canonical(a), A.canonical(b));
+});
+t('v1.5: a root that is not a grid like the ground is refused at its row or cell, after the four fields', () => {
+  const L = stood(10, 0, 3, 3, 4, 4, 0), g = rk(10, 0);
+  refused(A.footing(L, ft({ root: null })), 'root-bad', null);
+  refused(A.footing(L, ft({ root: g.slice(1) })), 'root-bad', null);
+  refused(A.footing(L, ft({ root: g.map((x, r) => (r === 2 ? x.slice(1) : x)) })), 'root-bad', [2]);
+  refused(A.footing(L, ft({ root: g.map((x, r) => (r === 2 ? x.map((z, c) => (c === 4 ? 0.5 : z)) : x)) })), 'root-bad', [2, 4]);
+  refused(A.footing(L, ft({ deep: -1, root: null })), 'footing-bad', 'deep');
+  refused(A.footing(L, ft({ owner: 'barn', root: null })), 'root-bad', null);
+  const trap = rk(10, 0); Object.defineProperty(trap[1], 1, { get() { throw new Error('run'); }, enumerable: true });
+  refused(A.footing(L, ft({ root: trap })), 'root-bad', [1, 1]);
+});
+t('v1.4: the CLI footing verb prints the canonical answer, or refuses with exit 3', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'anchor-footing-')), l = path.join(d, 'l.json'), f = path.join(d, 'f.json'), b = path.join(d, 'b.json');
+  const L = stood(10, 0, 3, 3, 4, 4, 0);
+  fs.writeFileSync(l, JSON.stringify(L)); fs.writeFileSync(f, JSON.stringify(ft())); fs.writeFileSync(b, JSON.stringify(ft({ owner: 'barn' })));
+  const run = (...a) => spawnSync('node', [path.join(__dirname, 'anchor.js'), 'footing', ...a], { encoding: 'utf8' });
+  assert.deepStrictEqual([run(l, f).status, run(l, f).stdout], [0, A.canonical(A.footing(L, ft())) + '\n']);
+  assert.deepStrictEqual([run(l, b).status, JSON.parse(run(l, b).stderr)], [3, { ok: false, reason: 'owner-absent', at: 'barn' }]);
+  assert.strictEqual(run(l).status, 2);
+});
 t('the edge says what it does not do', () => assert.ok(/does NOT judge what holds the building up/.test(A.EDGE)));
 t('browser attach', () => {
   const vm = require('vm');

@@ -10,6 +10,8 @@ it names the first such block (lowest column in row order, lowest height), the w
   side (four neighbours), their heights overlap. A corner touch carries nothing.
 - Every column's ground is the root. A deck beside a hill rests on the hill; a house on a pillar rests on the pillar.
 - `--owner O` checks only O's blocks (every block still carries load), for a building being placed.
+- `--root GRID.json` says how high in each column the ground counts. Hand in the top of the rock under the soil, and the
+  answer is whether every block's path ends on rock, or the first block whose path stops in the soil.
 - The search runs over runs, not blocks, so a tall column costs one step; a 100-acre lot answers in well under a second.
 
 ```

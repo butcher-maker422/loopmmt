@@ -44,7 +44,8 @@ USAGE
                optional "neighbours": 4 | 8  (v5: eight for a roof, as water-oracle Plumb v6; four, the default)
 
 THE READING (v6, Plumb v6)
-    READING CASE: {"heights", "storm": int >= 0 poured on every cell, "covers": [[name, ...], ...] (the heights' shape,
+    READING CASE: {"heights", "storm": int >= 0 poured on every cell (v8: or a grid of them in the heights' shape, each
+    cell pouring its own), "covers": [[name, ...], ...] (the heights' shape,
     names [a-z0-9-] of 1 to 32 characters), optional "outlets", "side_m" (metres per cell side, default 1), "per_m"
     (height units per metre, default 1)}. It settles the storm and reads the settled network as commission-predicates'
     runoff reading {"cells": {cover: n}, "stored": int, "path": {"m", "drop", "drop_units", "per_m", "covers"}}:
@@ -832,25 +833,25 @@ def _cover_name(x):
 
 
 def reading(heights, storm, covers, outlets=None, side_m=1, per_m=1, neighbours=None):
-    """v6: the design-storm reading. Pour `storm` units on every cell, settle, and read the settled network as
+    """v6: the design-storm reading. Pour `storm` units on every cell (v8: or each cell's own, a grid), settle, and read the settled network as
     commission-predicates' runoff reading {cells, stored, path}."""
     if neighbours is not None:
         raise CaseError("the reading runs on four neighbours, as terrain does: leave neighbours out")
-    if type(storm) is not int or storm < 0:
-        raise CaseError("storm is a whole number of water units >= 0, poured on every cell")
     for name, v in (("side_m", side_m), ("per_m", per_m)):
         if type(v) is not int or not 1 <= v <= SCALE_MAX:
             raise CaseError(f"{name} is a whole number from 1 to {SCALE_MAX}")
     zeros = [[0] * len(row) if isinstance(row, list) else [] for row in heights] if isinstance(heights, list) else []
     validate(heights, zeros)
     rows, cols = len(heights), len(heights[0])
+    pour = storm if isinstance(storm, list) else [[storm] * cols for _ in range(rows)]
+    validate(heights, pour)                            # v8: one depth or a grid, it is water like any other: same shape, same law
     if not isinstance(covers, list) or len(covers) != rows or not all(
             isinstance(row, list) and len(row) == cols for row in covers):
         raise CaseError("covers has the same shape as heights")
     if not all(_cover_name(x) for row in covers for x in row):
         raise CaseError("every cover is a name of 1 to 32 characters from a-z, 0-9 and '-'")
     r = Router(heights, False, None, _outlets(heights, outlets), 4)
-    r.run([[storm] * cols for _ in range(rows)])
+    r.run([row[:] for row in pour])
     while True:                                        # full depressions with no way out but each other: the settle
         ring = None                                    # merges them only when water must pass, so a storm that fills
         for i in sorted(r.dep):                        # them exactly leaves them apart. One more unit would merge

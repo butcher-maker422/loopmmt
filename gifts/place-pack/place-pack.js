@@ -7,8 +7,9 @@
 // date the pack was read against the law, the board's variance switches, the latitude band, and the words the place
 // uses; and (v1.3) optionally where a utility source may stand, a siting section that utility-sources reads; and (v1.4)
 // optionally a runoff section: per kind of ground, the rational method's runoff coefficient and Kirpich's cover factor,
-// each with its source, the cover table commission-predicates judges a commission's peak with. The
-// engine declares the wire every pack must speak: the facts a rule may depend on and the words a pack must
+// each with its source, the cover table commission-predicates judges a commission's peak with; and (v1.6) optionally how
+// deep the ground freezes there, the depth a foundation has to reach; and (v1.7) optionally which way the rock under it
+// runs. The engine declares the wire every pack must speak: the facts a rule may depend on and the words a pack must
 // supply. A pack loads only if it is bounded and complete for what it declares: every rule's rows cover every
 // combination of the facts they name. Then `check` holds a lot to its district and states one finding per rule, with
 // the numbers; a rule the pack did not read, or a fact the lot does not give, is "cant-tell", never a guess.
@@ -25,7 +26,7 @@
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-const VERSION = 'v1.5';
+const VERSION = 'v1.7';
 const EDGE = 'place-pack loads a place\'s rules as data and checks a lot against its district\'s numbers; it does NOT '
   + 'decide a variance, draw a map, read an ordinance, know which district a lot is in, or claim to be the law.';
 
@@ -459,6 +460,63 @@ function curveCovers(pack) {
   return out;
 }
 
+// v1.6: the optional frost section, {basis, cite, depth_in, read}: how deep the ground freezes here, the depth a footing
+// has to reach. basis 'posted' (a building department's own entry, the column each one fills in on IRC Table R301.2) or
+// 'stated' (a person's word, until the entry is read); cite printable, 1..200 characters; depth_in whole inches 0..240
+// (departments post 42 and 48 as often as 60, and 42 inches is no whole number of feet; 0 is ground that never freezes);
+// read a real date. A closed record judged in that order, after every other law. -> null, or [law, at].
+const FROST_KEYS = ['basis', 'cite', 'depth_in', 'read'];
+const FROST_BASES = ['posted', 'stated'];
+const FROST_MAX_IN = 240;
+function readFrost(F) {
+  if (!isObj(F) || !keysAre(F, FROST_KEYS)) return ['frost-bad', ''];
+  const basis = own(F, 'basis'), cite = own(F, 'cite'), depth = own(F, 'depth_in');
+  if (typeof basis !== 'string' || !FROST_BASES.includes(basis)) return ['frost-basis-bad', 'basis'];
+  if (typeof cite !== 'string' || !TEXT.test(cite)) return ['frost-cite-bad', 'cite'];
+  if (!isNat(depth) || depth > FROST_MAX_IN) return ['frost-depth-bad', 'depth_in'];
+  if (!isDate(own(F, 'read'))) return ['frost-read-bad', 'read'];
+  return null;
+}
+
+// frostDepth(pack) -> the frost section {basis, cite, depth_in, read} of a pack load() accepted, or null when the pack
+// carries none: the depth is unread, and the caller says so rather than building to a number nobody gave
+function frostDepth(pack) {
+  if (!isObj(pack) || !isObj(own(pack, 'frost'))) return null;
+  const F = own(pack, 'frost');
+  return { basis: own(F, 'basis'), cite: own(F, 'cite'), depth_in: own(F, 'depth_in'), read: own(F, 'read') };
+}
+
+// v1.7: the optional rock section, {basis, cite, dip, read, strike, toward}: which way the layers of the rock under this
+// place run. basis 'published' (a map or a paper) or 'stated' (a person's word); cite printable, 1..200 characters; dip
+// whole degrees 0 (flat) to 90 (upright); read a real date; strike whole degrees 0..179 east of north; toward the side the
+// layers fall, one of eight compass words, and the one nearest square to the strike on either side (layers fall across
+// their strike: |((bearing - strike) mod 180) - 90| <= 22.5). A closed record judged in that order, after every other law.
+// -> null, or [law, at].
+const ROCK_KEYS = ['basis', 'cite', 'dip', 'read', 'strike', 'toward'];
+const ROCK_BASES = ['published', 'stated'];
+const COMPASS = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'];
+function readRock(K) {
+  if (!isObj(K) || !keysAre(K, ROCK_KEYS)) return ['rock-bad', ''];
+  const basis = own(K, 'basis'), cite = own(K, 'cite'), dip = own(K, 'dip'), strike = own(K, 'strike'), toward = own(K, 'toward');
+  if (typeof basis !== 'string' || !ROCK_BASES.includes(basis)) return ['rock-basis-bad', 'basis'];
+  if (typeof cite !== 'string' || !TEXT.test(cite)) return ['rock-cite-bad', 'cite'];
+  if (!isNat(dip) || dip > 90) return ['rock-dip-bad', 'dip'];
+  if (!isDate(own(K, 'read'))) return ['rock-read-bad', 'read'];
+  if (!isNat(strike) || strike > 179) return ['rock-strike-bad', 'strike'];
+  const at = typeof toward === 'string' ? COMPASS.indexOf(toward) : -1;
+  if (at < 0 || 2 * Math.abs((at * 45 - strike + 360) % 180 - 90) > 45) return ['rock-toward-bad', 'toward'];
+  return null;
+}
+
+// rockGrain(pack) -> the rock section of a pack load() accepted, or null when the pack carries none: nobody has read which
+// way this place's rock runs, and the caller draws it with no grain rather than inventing one
+function rockGrain(pack) {
+  if (!isObj(pack) || !isObj(own(pack, 'rock'))) return null;
+  const K = own(pack, 'rock'), out = {};
+  for (const k of ROCK_KEYS) out[k] = own(K, k);
+  return out;
+}
+
 // load(pack) -> {ok: true, pack, text} or {ok: false, law, at}: the first law broken, walking in a fixed order. Every
 // value is read once, by descriptor, at its own law (v1.2): a getter is no value and fails that law with that law's
 // path; a pack is closed at every level, so by the end every value in it has been judged plain and the copy it hands
@@ -468,7 +526,9 @@ function load(pack) {
   // v1.3: a pack may carry a siting section, read by the house's place-siting block (utility-sources D5)
   const pk = keys(pack), withSiting = pk !== null && pk.includes('siting');
   const withRunoff = pk !== null && pk.includes('runoff');    // v1.4
-  if (!keysAre(pack, PACK_KEYS.concat(withSiting ? ['siting'] : [], withRunoff ? ['runoff'] : []).sort())) return no('pack-keys');
+  const withFrost = pk !== null && pk.includes('frost');      // v1.6
+  const withRock = pk !== null && pk.includes('rock');        // v1.7
+  if (!keysAre(pack, PACK_KEYS.concat(withSiting ? ['siting'] : [], withRunoff ? ['runoff'] : [], withFrost ? ['frost'] : [], withRock ? ['rock'] : []).sort())) return no('pack-keys');
   const id = own(pack, 'pack');
   if (typeof id !== 'string' || !ID.test(id)) return no('pack-id-bad', 'pack');
   const version = own(pack, 'version');
@@ -531,6 +591,14 @@ function load(pack) {
   if (withRunoff) {   // v1.4, judged after the siting section
     const bad = readRunoff(own(pack, 'runoff'));
     if (bad) return no(bad[0], 'runoff' + (bad[1] ? '.' + bad[1] : ''));
+  }
+  if (withFrost) {   // v1.6, judged after the runoff section
+    const bad = readFrost(own(pack, 'frost'));
+    if (bad) return no(bad[0], 'frost' + (bad[1] ? '.' + bad[1] : ''));
+  }
+  if (withRock) {   // v1.7, judged after the frost section
+    const bad = readRock(own(pack, 'rock'));
+    if (bad) return no(bad[0], 'rock' + (bad[1] ? '.' + bad[1] : ''));
   }
   const text = canonical(pack);
   if (text === null) return no('pack-keys');   // only a Proxy that answers differently on a second read reaches here
@@ -660,7 +728,7 @@ function stamp(pack) {
   return { ok: true, line };
 }
 
-const api = { load, check, capacity, stamp, runoffCovers, curveCovers, canonical, isDate, readShare, FACTS, RULE_KEYS, WORD_KEYS, VERSION, EDGE };
+const api = { load, check, capacity, stamp, runoffCovers, curveCovers, frostDepth, rockGrain, canonical, isDate, readShare, FACTS, RULE_KEYS, WORD_KEYS, VERSION, EDGE };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['place-pack'] = api; }
 

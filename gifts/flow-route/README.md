@@ -33,6 +33,10 @@ and the most remote route to the edge with its length, drop and covers. That is 
 `commission-predicates` gift judges a peak goal from, so one can feed the other. `"side_m"` (metres per cell) and
 `"per_m"` (height units per metre) turn the route into metres; the drop is rounded down.
 
+Not all ground sheds alike. `"storm"` may be one depth for every cell, or a grid in the heights' shape with each cell's own:
+more where thin soil lies over rock, nearly all of it on a roof. flow-route doesn't work out what soaks in; you hand it what
+runs off (the `curve-number` gift gives that).
+
 ```
 python3 flow-route.py reading case.json   # {"heights", "storm", "covers", optional "outlets", "side_m", "per_m"}
 ```

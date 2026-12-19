@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 // test_flow-route.js — the JavaScript expression's own battery, in Node with nothing else: the selftest, every golden
-// settle/trace answer of Plumb v6 byte for byte, every reading answer of Plumb v7 on the fields the golden pins, and the refusals.
+// settle/trace answer of Plumb v6 byte for byte, every reading answer of Plumb v8 on the fields the golden pins, and the refusals.
 // The full proof against the live Python is plumb/conform_js.py; this battery is what the served home can run alone.
 'use strict';
 const fs = require('fs'), path = require('path');
@@ -22,7 +22,7 @@ if (fs.existsSync(path.join(plumb, 'golden-v6.json'))) {
     } catch (e) { got = 'THREW ' + e.message; }
     ok(got === F.canonical(gold[name]), 'settle/trace ' + name + ' equals its golden');
   }
-  const goldR = JSON.parse(fs.readFileSync(path.join(plumb, 'golden-reading-v7.json'), 'utf8'));
+  const goldR = JSON.parse(fs.readFileSync(path.join(plumb, 'golden-reading-v8.json'), 'utf8'));
   for (const name of Object.keys(goldR).sort()) {
     const k = JSON.parse(fs.readFileSync(path.join(plumb, 'reading-corpus', name), 'utf8'));
     const got = F.reading(k.heights, k.storm, k.covers, { outlets: k.outlets, side_m: k.side_m, per_m: k.per_m });
@@ -44,6 +44,16 @@ refuses(() => F.settle([[1]], [[0]], { neighbours: 6 }), 'six neighbours');
 refuses(() => F.settle([[1]], [[0]], { outlets: [[5, 5]] }), 'an outlet outside the grid');
 refuses(() => F.settle([[1]], [[0]], { passing: 1 }), 'passing that is not a boolean');
 refuses(() => F.settle([[1]], [[0]], { pointers: { 'cell 0,0|0,1': -1 } }), 'a negative carried pointer');
+// v8: the storm may be a grid, each cell pouring what its own ground sheds
+{
+  const h = [[20, 20, 20, 20, 20], [20, 15, 15, 15, 20], [20, 15, 0, 15, 4], [20, 15, 15, 15, 20], [20, 20, 20, 20, 20]], g = h.map((r) => r.map(() => 'grass'));
+  const pour = [[1, 1, 1, 1, 1], [1, 2, 2, 2, 1], [1, 2, 0, 2, 1], [1, 2, 2, 2, 1], [1, 1, 1, 1, 1]], a = F.reading(h, pour, g);
+  ok(a.stored === 15 && a.cells.grass === 25, 'ground that sheds more fills a hollow the even storm leaves unfilled');
+  ok(F.canonical(F.reading(h, h.map((r) => r.map(() => 1)), g)) === F.canonical(F.reading(h, 1, g)), 'a grid of one depth is that storm');
+  for (const bad of [[], pour.slice(1), pour.slice(1).concat([[1, 1, 1, 1]]), pour.slice(1).concat([[1, 1, 1, 1, -1]]), pour.slice(1).concat([[1, 1, 1, 1, 1.5]]), pour.slice(1).concat([[1, 1, 1, 1, true]]), '1', null])
+    refuses(() => F.reading(h, bad, g), 'a storm grid of another shape or with a bad cell: ' + JSON.stringify(bad));
+  refuses(() => F.reading([[1, 1]], [[2 ** 52, 2 ** 52]], [['grass', 'grass']]), 'a storm grid whose total is past the safe integers');
+}
 refuses(() => F.reading([[1]], 1, [['Grass']]), 'a cover name with a capital');
 refuses(() => F.reading([[1]], 1, [['grass']], { neighbours: 8 }), 'eight neighbours in the reading');
 refuses(() => F.reading([[1]], 1, [['grass']], { side_m: 0 }), 'a zero side_m');

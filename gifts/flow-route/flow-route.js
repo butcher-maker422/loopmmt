@@ -24,7 +24,8 @@
      node flow-route.js --selftest           the built-in battery (exit 0 all pass)
    Library (browser: window.ForestGifts['flow-route']; Node: require):
      settle(heights, water, {trace, pointers, outlets, neighbours, passing, order}) -> the answer (plain JSON)
-     reading(heights, storm, covers, {outlets, side_m, per_m, neighbours}) -> {cells, stored, path}
+     reading(heights, storm, covers, {outlets, side_m, per_m, neighbours}) -> {cells, stored, path}   (storm: one depth
+       for every cell, or a grid of them)
      depressions(heights, {outlets, neighbours}) · canonical(answer) · CaseError (thrown for a malformed case)
 
    THE PRINTED EDGE
@@ -708,7 +709,6 @@ const COVER = /^[a-z0-9-]{1,32}$/;
 function reading(heights, storm, covers, opts) {
   opts = opts || {};
   if (opts.neighbours !== undefined && opts.neighbours !== null) throw new CaseError('the reading runs on four neighbours, as terrain does: leave neighbours out');
-  if (!whole(storm) || storm < 0) throw new CaseError('storm is a whole number of water units >= 0, poured on every cell');
   const sideM = opts.side_m === undefined ? 1 : opts.side_m, perM = opts.per_m === undefined ? 1 : opts.per_m;
   for (const [name, v] of [['side_m', sideM], ['per_m', perM]]) {
     if (!whole(v) || v < 1 || v > SCALE_MAX) throw new CaseError(name + ' is a whole number from 1 to ' + SCALE_MAX);
@@ -718,9 +718,10 @@ function reading(heights, storm, covers, opts) {
   const rows = heights.length, cols = heights[0].length;
   if (!isArr(covers) || covers.length !== rows || !covers.every((row) => isArr(row) && row.length === cols)) throw new CaseError('covers has the same shape as heights');
   if (!covers.every((row) => row.every((x) => typeof x === 'string' && COVER.test(x)))) throw new CaseError("every cover is a name of 1 to 32 characters from a-z, 0-9 and '-'");
-  safe(storm, 'the storm'); safe(storm * rows * cols, 'the total water');
+  const pour = isArr(storm) ? storm : heights.map((row) => row.map(() => storm));
+  validate(heights, pour);                               // v8: one depth or a grid, it is water like any other
   const r = new Router(heights, false, null, outletsOf(heights, opts.outlets), 4);
-  r.run(heights.map((row) => row.map(() => storm)));
+  r.run(pour.map((row) => row.slice()));
   for (;;) {                                             // exactly-full rings the settle left apart: merge them
     let ring = null;
     for (const i of [...r.dep.keys()].sort(byNum)) { if (r.full(i)) { ring = r.trapped(i); if (ring) break; } }

@@ -23,7 +23,12 @@
 // and the ground is lower, the ground is filled up to it (a base sits on earth). Under an overhang — a column whose
 // lowest block is above the base — lower ground is left as it is; what holds an overhang up is support-check's rule.
 //
+// The footing (v1.4): once a building stands on the lot, the wall under its edge, carried below the ground beside it as
+// deep as the place's frost, and the hollow inside it for a crawlspace or a basement. With a rock's top handed in as the
+// root (v1.5, support-check's own word for it), a wall that meets rock stands on it.
+//
 //   node anchor.js place LATTICE.json BUILDING.json PLACEMENT.json   the edits, the footprint, the cut and the fill
+//   node anchor.js footing LATTICE.json FOOTING.json                 the edits that put a foundation under a building
 //   node anchor.js --help
 //
 // anchor maps a building onto a lot and says what that does to the ground; it does NOT judge what holds the building
@@ -32,7 +37,7 @@
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-const VERSION = 'v1.3';
+const VERSION = 'v1.5';
 const EDGE = 'anchor maps a building onto a lot and says what that does to the ground; it does NOT judge what holds the '
   + 'building up, route the water the cut and fill move, draw anything or choose where a building should go.';
 const STORY = 4;
@@ -307,6 +312,113 @@ function place(L, B, P) {
   };
 }
 
+// ---- the footing (v1.4, the Plat's foundations pass FC1-FC7) -----------------------------------------------------------
+// footing(lattice, {as, deep, hollow, owner}) -> {ok: true, owner, as, acts, cells, blocks, hollowed, low, clipped, shown}
+// or a refusal. The building is already on the lattice; the answer is the edits that put its foundation under it, owned
+// by `as`. A column RESTS when the owner's lowest run there begins at the ground; its floor is that height. The ring is
+// every resting column with one of its eight neighbours not resting (off the lot counts), so the wall is closed
+// edge to edge round every corner. OPEN ground is a neighbour column that does not rest and that nothing stands on. A
+// ring column's wall goes from its floor down to `deep` below the lower of its floor and the lowest open ground touching
+// it, and at least to the hollow's floor; every other resting column loses `hollow` blocks of earth under its floor.
+// The band is the bottom of the world: a wall past it stops there and is counted (`clipped`), a hollow past it is refused.
+// `cells` the ring's columns, `blocks` the wall's blocks, `hollowed` the blocks emptied, `low` the deepest wall bottom,
+// `shown` the most wall that stands above the open ground beside it. Laws, first broken wins: the lattice's, footing-bad
+// (at null: not a closed record of exactly these four own keys; at the field, in key order: `as` not an owner, deep or
+// hollow not a whole number 0..1024, owner not an owner), owner-absent, owner-present (at `as`), not-on-ground (at the
+// owner), then column by column hollow-below-band and column-full (at [r, c]).
+// With `root` besides (v1.5): a grid like the ground, the height of the rock's top in each column. A wall goes no deeper than
+// the rock it meets, though always to the hollow's floor, which goes through rock; a floor already on rock has no wall
+// there. `rested`: the ring's columns whose foot is at or below the root. `clipped` counts only walls the band cut short of
+// both. Its law, root-bad (at null, its row or its cell, as support-check refuses it), comes after the four fields'.
+const T_KEYS = ['as', 'deep', 'hollow', 'owner'];
+const FOOTING_MAX = 1024;
+const N8 = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
+// readRoot(v, side) -> {ok, root} a snapshot of the caller's grid, or the refusal at its row or its cell
+function readRoot(v, side) {
+  if (isList(v) !== true || own(v, 'length') !== side) return no('root-bad');
+  const root = [];
+  for (let r = 0; r < side; r++) {
+    const row = list(own(v, String(r)), side, side);
+    if (row === null) {
+      const raw = own(v, String(r)), n = isList(raw) === true ? own(raw, 'length') : null;
+      if (n !== side) return no('root-bad', [r]);
+      for (let c = 0; c < side; c++) if (own(raw, String(c)) === ABSENT) return no('root-bad', [r, c]);
+    }
+    const c = row.findIndex((x) => !isInt(x) || x < -Z_LIMIT || x > Z_LIMIT);
+    if (c !== -1) return no('root-bad', [r, c]);
+    root.push(row);
+  }
+  return { ok: true, root };
+}
+function readFooting(T) {
+  if (!isObj(T) || (!keysAre(T, T_KEYS) && !keysAre(T, T_KEYS.concat('root')))) return no('footing-bad');
+  const isOwner = (x) => typeof x === 'string' && OWNER.test(x) && x !== 'ground';
+  const isDepth = (x) => isInt(x) && x >= 0 && x <= FOOTING_MAX;
+  const out = { ok: true };
+  for (const k of T_KEYS) {
+    const v = own(T, k);
+    if (!(k === 'as' || k === 'owner' ? isOwner(v) : isDepth(v))) return no('footing-bad', k);
+    out[k] = v;
+  }
+  out.root = own(T, 'root');
+  return out;
+}
+function footing(L, T) {
+  const W = readLattice(L);
+  if (!W.ok) return W;
+  const f = readFooting(T);
+  if (!f.ok) return f;
+  let root = null;
+  if (f.root !== ABSENT) {
+    const g = readRoot(f.root, W.side);
+    if (!g.ok) return g;
+    root = g.root;
+  }
+  if (!W.owners.has(f.owner)) return no('owner-absent', f.owner);
+  if (W.owners.has(f.as)) return no('owner-present', f.as);
+  const floor = new Map();                                // resting column -> its floor
+  for (const [k, runs] of W.cols) {
+    if (runs[0][2] === f.owner && runs[0][0] === W.ground[Math.floor(k / W.side)][k % W.side]) floor.set(k, runs[0][0]);
+  }
+  if (floor.size === 0) return no('not-on-ground', f.owner);
+  const groundActs = [], fillActs = [];
+  let cells = 0, blocks = 0, hollowed = 0, low = Infinity, clipped = 0, shown = 0, rested = 0;
+  for (const k of [...floor.keys()].sort((a, b) => a - b)) {
+    const r = Math.floor(k / W.side), c = k % W.side, top = floor.get(k);
+    let edge = false, open = top;
+    for (const [dr, dc] of N8) {
+      const rr = r + dr, cc = c + dc, on = rr >= 0 && cc >= 0 && rr < W.side && cc < W.side, kk = rr * W.side + cc;
+      if (on && floor.has(kk)) continue;
+      edge = true;
+      if (!on) continue;
+      const g = W.ground[rr][cc], there = W.cols.get(kk);
+      if (!(there && there[0][0] === g)) open = Math.min(open, g);
+    }
+    if (!edge) {
+      if (f.hollow === 0) continue;
+      if (top - f.hollow < W.zMin) return no('hollow-below-band', [r, c]);
+      groundActs.push({ op: 'ground', r, c, h: top - f.hollow });
+      hollowed += f.hollow;
+      continue;
+    }
+    cells++;
+    shown = Math.max(shown, top - open);
+    let lo = Math.min(open - f.deep, top - f.hollow);
+    if (root !== null) lo = Math.max(lo, Math.min(root[r][c], top - f.hollow));
+    if (lo < W.zMin) { lo = W.zMin; clipped++; }
+    if (root !== null && lo <= root[r][c]) rested++;
+    low = Math.min(low, lo);
+    if (lo === top) continue;
+    if (W.cols.get(k).length + 1 > RUNS_MAX) return no('column-full', [r, c]);
+    groundActs.push({ op: 'ground', r, c, h: lo });
+    fillActs.push({ op: 'fill', r, c, lo, hi: top, owner: f.as });
+    blocks += top - lo;
+  }
+  const out = { ok: true, owner: f.owner, as: f.as, acts: groundActs.concat(fillActs), cells, blocks, hollowed, low, clipped, shown };
+  if (root !== null) out.rested = rested;
+  return out;
+}
+
 // ---- the answer's canonical form: the house's plain-canonical, stamped from its one source ------------------------
 /* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
@@ -350,7 +462,7 @@ function plainCanon(v, depth) {
 }
 /* <<< gift-block plain-canonical <<< */
 
-const api = { place, turn, front, canonical, STORY, VERSION, EDGE };
+const api = { place, turn, front, footing, canonical, STORY, VERSION, EDGE };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts.anchor = api; }
 
@@ -362,6 +474,9 @@ function cli() {
     '  PLACEMENT is {"r", "c", "facing", "z"}: block row and column, 0..3 clockwise quarter turns, the block height of story 0',
     '  node anchor.js front FRONT.json   the default front: which of the building\'s sides meets the road',
     '  FRONT is {"face": "eave"|"gable", "facing": 0..3, "ridge": "ns"|"ew" (the building\'s own), "road": "n"|"e"|"s"|"w" (the lot side)}',
+    '  node anchor.js footing LATTICE.json FOOTING.json   the foundation under a building already on the lot',
+    '  FOOTING is {"as": the foundation\'s owner, "deep": blocks below the open ground, "hollow": blocks emptied inside, "owner": the building}',
+    '  and, if it stands over rock, "root": a grid like the ground, the height of the rock\'s top, where a wall stops',
     '  exit 0 placed (the edits on stdout) · 3 refused (one JSON line on stderr, with the cell) · 2 usage',
     '  ' + EDGE,
   ].join('\n');
@@ -375,19 +490,20 @@ function cli() {
     process.exitCode = 0;
     return;
   }
-  if (argv[0] !== 'place' || argv.length !== 4) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return; }
+  const footed = argv[0] === 'footing' && argv.length === 3;
+  if (!footed && (argv[0] !== 'place' || argv.length !== 4)) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return; }
   // each input is read and judged before the next file is opened, so the first broken law wins as it does in place()
   const docs = [];
-  const judges = [readLattice, readBuilding, readPlacement];
+  const judges = footed ? [readLattice, readFooting] : [readLattice, readBuilding, readPlacement];
   let r = null;
-  for (let i = 0; i < 3 && !r; i++) {
+  for (let i = 0; i < judges.length && !r; i++) {
     let d;
     try { d = JSON.parse(require('fs').readFileSync(argv[i + 1], 'utf8')); } catch (e) { r = no('unreadable', argv[i + 1]); break; }
     const j = judges[i](d);
     if (!j.ok) r = j;
     docs.push(d);
   }
-  if (!r) r = place(docs[0], docs[1], docs[2]);
+  if (!r) r = footed ? footing(docs[0], docs[1]) : place(docs[0], docs[1], docs[2]);
   if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return; }
   process.stdout.write(canonical(r) + '\n');
   process.exitCode = 0;

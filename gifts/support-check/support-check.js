@@ -15,7 +15,11 @@
 // chain of touching intervals joins it to a ground; the check is a breadth-first search over intervals, never over
 // blocks, so a tall column costs one step.
 //
-//   node support-check.js check LATTICE.json [--owner O]   the verdict: supported, or the first floating block
+// A root can be handed in: a grid like the ground, saying how high in each column the ground counts as the end of a
+// path. Ground above it carries nothing. With a rock's top as the root, the same question reads "does every block's
+// path end on rock?", and the answer names the first that stops in the soil.
+//
+//   node support-check.js check LATTICE.json [--owner O] [--root GRID.json]   the verdict, or the first floating block
 //   node support-check.js --help
 //
 // support-check finds blocks with no load path to the ground; it does NOT judge strength, span, cantilever reach,
@@ -24,7 +28,7 @@
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-const VERSION = 'v1.2';
+const VERSION = 'v1.3';
 const EDGE = 'support-check finds blocks with no load path to the ground; it does NOT judge strength, span, cantilever '
   + 'reach, foundations or soil, does NOT move anything, and does NOT say where a building may stand.';
 const SIDE_MAX = 4096;
@@ -138,8 +142,28 @@ function read(L) {
   return { ok: true, side, zMin, zMax, ground: G, cols };
 }
 
+// readRoot(v, side) -> {ok, root} a snapshot of the caller's grid, or the refusal at its row or its cell
+function readRoot(v, side) {
+  if (isList(v) !== true || own(v, 'length') !== side) return no('root-bad');
+  const root = [];
+  for (let r = 0; r < side; r++) {
+    const row = list(own(v, String(r)), side, side);
+    if (row === null) {
+      const raw = own(v, String(r)), n = isList(raw) === true ? own(raw, 'length') : null;
+      if (n !== side) return no('root-bad', [r]);
+      for (let c = 0; c < side; c++) if (own(raw, String(c)) === ABSENT) return no('root-bad', [r, c]);
+    }
+    const c = row.findIndex((x) => !isInt(x) || x < -Z_LIMIT || x > Z_LIMIT);
+    if (c !== -1) return no('root-bad', [r, c]);
+    root.push(row);
+  }
+  return { ok: true, root };
+}
+
 // check(L, opts) -> {ok: true, supported, floating, runs, first} or a refusal.
 // `opts.owner`: when given, only that owner's runs must be supported (every run still carries load).
+// `opts.root`: when given, side x side whole numbers within the height limit: column (r, c)'s ground is a root only
+// below root[r][c], and ground at or above it carries nothing (v1.3).
 function check(L, opts) {
   opts = opts || {};
   const R = read(L);
@@ -152,6 +176,12 @@ function check(L, opts) {
     return no('owner-bad');
   }
   const { side, zMin, ground, cols } = R;
+  let root = null;
+  if (ok !== null && ok.includes('root') && own(opts, 'root') !== undefined) {
+    const g = readRoot(own(opts, 'root'), side);
+    if (!g.ok) return g;
+    root = g.root;
+  }
   // nodes: one per run; ground intervals are roots, implicit per column
   const nodes = [];                       // [r, c, lo, hi, owner]
   const idx = new Map();                  // column key -> [node ids] in height order
@@ -163,18 +193,18 @@ function check(L, opts) {
   const reached = new Uint8Array(nodes.length);
   const queue = [];
   const reach = (id) => { if (!reached[id]) { reached[id] = 1; queue.push(id); } };
-  const groundTop = (r, c) => ground[r][c];
-  const hasGround = (r, c) => ground[r][c] > zMin;
+  // how high a column's ground bears: all of it, or only up to the root's height there
+  const bears = (r, c) => (root === null ? ground[r][c] : Math.min(ground[r][c], root[r][c]));
   // seed: a run resting on its own column's ground, or beside a neighbour's ground (their heights overlap)
   const N4 = [[-1, 0], [1, 0], [0, -1], [0, 1]];
   for (let id = 0; id < nodes.length; id++) {
     const [r, c, lo, hi] = nodes[id];
-    if (hasGround(r, c) && lo === groundTop(r, c)) { reach(id); continue; }
+    if (bears(r, c) > zMin && lo === bears(r, c)) { reach(id); continue; }
     for (const [dr, dc] of N4) {
       const rr = r + dr, cc = c + dc;
       if (rr < 0 || cc < 0 || rr >= side || cc >= side) continue;
-      // the neighbour's ground fills [zMin, g): overlap with [lo, hi) when lo < g (and zMin < hi, always true here)
-      if (lo < groundTop(rr, cc)) { reach(id); break; }
+      // the neighbour's bearing ground fills [zMin, g): overlap with [lo, hi) when lo < g (and zMin < hi, always true here)
+      if (lo < bears(rr, cc)) { reach(id); break; }
     }
   }
   // spread: same column face to face, neighbours where heights overlap
@@ -258,24 +288,34 @@ if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || 
 function cli() {
   const HELP = [
     'support-check ' + VERSION,
-    '  node support-check.js check LATTICE.json [--owner O]   supported, or the first block with no path to the ground',
+    '  node support-check.js check LATTICE.json [--owner O] [--root GRID.json]',
+    '      supported, or the first block with no path to the ground; with a root (a grid like the ground), to the ground below it',
     '  LATTICE is the lattice gift\'s canonical form: {"v", "side", "z", "ground", "solids"}',
     '  exit 0 supported · 1 a block floats (the answer names it) · 3 refused (one JSON line on stderr) · 2 usage',
     '  ' + EDGE,
   ].join('\n');
   const argv = process.argv.slice(2);
   if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') { process.stdout.write(HELP + '\n'); process.exitCode = argv[0] ? 0 : 2; return; }
-  const oi = argv.indexOf('--owner');
-  const owner = oi === -1 ? undefined : argv[oi + 1];
-  const extra = argv.filter((a, i) => i > 1 && i !== oi && i !== oi + 1);
-  if (argv[0] !== 'check' || !argv[1] || (oi !== -1 && (owner === undefined || oi < 2)) || extra.length) {
+  const given = { '--owner': undefined, '--root': undefined };
+  let usage = argv[0] !== 'check' || !argv[1];
+  for (let i = 2; i < argv.length; i += 2) {              // pairs after the file, each flag once
+    if (!Object.prototype.hasOwnProperty.call(given, argv[i]) || given[argv[i]] !== undefined || argv[i + 1] === undefined) { usage = true; break; }
+    given[argv[i]] = argv[i + 1];
+  }
+  if (usage) {
     process.stderr.write(HELP + '\n'); process.exitCode = 2; return;
   }
   let L;
   try { L = JSON.parse(require('fs').readFileSync(argv[1], 'utf8')); } catch (e) {
     process.stderr.write(JSON.stringify(no('lattice-unreadable')) + '\n'); process.exitCode = 3; return;
   }
-  const r = check(L, { owner });
+  const opts = { owner: given['--owner'] };
+  if (given['--root'] !== undefined) {
+    try { opts.root = JSON.parse(require('fs').readFileSync(given['--root'], 'utf8')); } catch (e) {
+      process.stderr.write(JSON.stringify(no('root-unreadable')) + '\n'); process.exitCode = 3; return;
+    }
+  }
+  const r = check(L, opts);
   if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return; }
   process.stdout.write(canonical(r) + '\n');
   process.exitCode = r.supported ? 0 : 1;

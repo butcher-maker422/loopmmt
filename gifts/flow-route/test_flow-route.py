@@ -797,6 +797,32 @@ class Reading(unittest.TestCase):
         self.assertEqual(ro["stored"], 0)
         self.assertEqual(ro["cells"], {"grass": 16})         # only the edge drains to the point
 
+    # v8: the storm may be a grid, each cell pouring what its own ground sheds (the Plat's rock in the runoff, RW5)
+    def test_ground_that_sheds_more_fills_a_hollow_the_even_storm_leaves_unfilled(self):
+        h = [[20] * 5, [20, 15, 15, 15, 20], [20, 15, 0, 15, 4], [20, 15, 15, 15, 20], [20] * 5]
+        pour = [[1] * 5, [1, 2, 2, 2, 1], [1, 2, 0, 2, 1], [1, 2, 2, 2, 1], [1] * 5]
+        ro = R.reading(h, pour, self._grass(h))              # sixteen units reach the hollow that holds fifteen
+        self.assertEqual((ro["stored"], ro["cells"]), (15, {"grass": 25}))
+        pour[1][1] = 1                                       # fifteen fill it exactly, and exactly full is full
+        self.assertEqual(R.reading(h, pour, self._grass(h))["stored"], 15)
+        pour[1][2] = 1                                       # fourteen do not
+        ro = R.reading(h, pour, self._grass(h))
+        self.assertEqual((ro["stored"], ro["cells"]), (0, {"grass": 16}))
+
+    def test_a_grid_of_one_depth_is_that_storm_and_the_callers_grid_is_never_written(self):
+        for h, s in ((self._pit_plane(), 3), ([[9, 9, 9, 9, 9], [9, 5, 5, 5, 9], [9, 5, 1, 5, 4], [9, 5, 5, 5, 9], [9] * 5], 1)):
+            g = [[s] * len(h[0]) for _ in h]
+            self.assertEqual(R.reading(h, g, self._grass(h)), R.reading(h, s, self._grass(h)))
+            self.assertEqual(g, [[s] * len(h[0]) for _ in h])
+
+    def test_a_storm_grid_of_another_shape_or_with_a_bad_cell_is_refused(self):
+        h = self._pit_plane()
+        ok = [[1] * 7 for _ in h]
+        for bad in ([], ok[:-1], ok[:-1] + [[1] * 6], ok[:-1] + [1], ok[:-1] + [[1] * 6 + [-1]], ok[:-1] + [[1] * 6 + [True]],
+                    ok[:-1] + [[1] * 6 + [1.0]], ok[:-1] + [[1] * 6 + [None]], tuple(map(tuple, ok)), "1", None):
+            with self.assertRaises(R.CaseError, msg=repr(bad)):
+                R.reading(h, bad, self._grass(h))
+
     def test_a_perched_pond_that_spills_into_a_closed_hollow_does_not_contribute(self):
         h = [[9, 9, 9, 9, 9, 9],
              [9, 3, 5, 9, 9, 9],
