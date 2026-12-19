@@ -66,5 +66,5 @@ variance, draw a map, read an ordinance, know which district a lot is in, or cla
 
 ## Tests
 
-`node test_place-pack.js` — 93 tests. Plumb: `plumb/` (a Python rebuild of the contract, 87 pinned cases plus P4,
+`node test_place-pack.js` — 94 tests. Plumb: `plumb/` (a Python rebuild of the contract, 87 pinned cases plus P4,
 conformance 88/88, fuzz 3,000 SAME). Mutation: `place-pack.kill-sheet.json`, 60/60.

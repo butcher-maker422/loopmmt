@@ -190,7 +190,7 @@ const ME = (d, lot) => G.check(MAINE, d, lot);
 t('Maine: the shoreland seven and five inland districts', () => {
   const ds = Object.keys(MAINE.districts);
   assert.strictEqual(ds.filter((d) => MAINE.districts[d].kind === 'shoreland').length, 7);
-  assert.strictEqual(ds.filter((d) => MAINE.districts[d].kind === 'inland').length, 5);
+  assert.strictEqual(ds.filter((d) => MAINE.districts[d].kind === 'inland').length, 6);
 });
 t('Maine: Chapter 1000 sec. 15(A) lots, by use and water', () => {
   const need = (facts) => ME('sz-lr', { facts }).findings.slice(0, 2).map((f) => f.need);   // lots turn on use and water only
@@ -340,6 +340,20 @@ t('read 1 #5: front, side and rear are three rules', () => {
   assert.deepStrictEqual([fnd(c, 'setback_ft').verdict, fnd(c, 'side_ft').verdict, fnd(c, 'rear_ft').need, fnd(c, 'rear_ft').verdict], ['pass', 'pass', 75, 'fail']);
   const d = G.check(MAINE, 'durham-rra', { side_ft: 25, facts: { use: 'residential' } });
   assert.deepStrictEqual([fnd(d, 'side_ft').need, fnd(d, 'side_ft').verdict], [20, 'pass']);
+});
+t('maine-wells-village (pack v9): the one district a half-acre village lot can be divided under, each number as the town prints it', () => {
+  const lot = (o) => G.check(MAINE, 'wells-rb', Object.assign({ facts: { use: 'residential', structure: 'principal' } }, o));
+  const need = (r, k) => r.findings.find((f) => f.rule === k).need, v = (r, k) => r.findings.find((f) => f.rule === k).verdict;
+  const r = lot({ area_sqft: 5000, frontage_ft: 50, setback_ft: 15, side_ft: 6, rear_ft: 6, height_ft: 30, cover_pct: 60 });
+  assert.strictEqual(r.verdict, 'conforms');
+  assert.deepStrictEqual(['lot_area_sqft', 'frontage_ft', 'setback_ft', 'side_ft', 'rear_ft', 'height_ft', 'cover_pct'].map((k) => need(r, k)), [5000, 50, 15, 6, 6, 30, 60]);
+  assert.strictEqual(v(lot({ area_sqft: 4999 }), 'lot_area_sqft'), 'fail');
+  assert.strictEqual(v(lot({ height_ft: 31 }), 'height_ft'), 'fail');
+  assert.strictEqual(MAINE.districts['wells-rb'].frontage_on, 'road');
+  assert.strictEqual(MAINE.sources.wells.amended, '2025-11-04'); assert.ok(MAINE.sources.wells.cite.includes('145-22(F)') && MAINE.sources.wells.cite.includes('read 2026-12-19'));
+  // 48 m square, 24,800 square feet and 157 feet of road: frontage runs out before area does
+  const c = G.capacity(MAINE, 'wells-rb', { area_sqft: 24799, frontage_ft: 157, facts: {} });
+  assert.deepStrictEqual([c.by_area, c.by_frontage, c.lots, c.binds, c.critical_depth_ft], [4, 3, 3, 'frontage', '100/1']);
 });
 t('read 1 #6: the sources carry the editions read on 20 Nov 2026', () => {
   assert.strictEqual(MAINE.sources.durham.amended, '2026-06-13'); assert.ok(MAINE.sources.durham.cite.includes('250-4.2'));
@@ -575,7 +589,7 @@ t('v1.7: layers fall across their strike: toward is the compass word nearest squ
 });
 t('v1.7: the Maine pack (version 8) carries the published grain and thin lawn over rock: the same lawn in soil group D', () => {
   const r = G.load(MAINE);
-  assert.strictEqual(r.pack.version, 8);
+  assert.strictEqual(r.pack.version, 9);
   assert.deepStrictEqual([r.pack.rock.strike, r.pack.rock.dip, r.pack.rock.toward, r.pack.rock.basis], [30, 67, 'se', 'published']);
   const cc = G.curveCovers(r.pack), rc = G.runoffCovers(r.pack);
   assert.deepStrictEqual(cc['lawn-thin'], { cover: cc['lawn-heavy'].cover, group: 'D' });
@@ -621,7 +635,7 @@ t('pack v6: surface rock is a cover, impervious, and both its factors say they a
   const r = G.load(MAINE);
   assert.ok(r.ok, JSON.stringify(r));
   const rock = r.pack.runoff.covers.rock;
-  assert.strictEqual(r.pack.version, 8);
+  assert.strictEqual(r.pack.version, 9);
   assert.strictEqual(rock.c_source, 'rock-as-impervious-pencil');
   assert.strictEqual(rock.k_source, 'kirpich-impervious-pencil');
   assert.deepStrictEqual(G.curveCovers(r.pack).rock, { cover: 'impervious', group: 'C' });
