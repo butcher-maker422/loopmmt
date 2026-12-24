@@ -51,7 +51,10 @@ including something you sell. Each one prints its own honest limits. They're you
 ```
 README.md            you are here
 apps/                every app: full source, a per-app README, a working example
-gifts/               three standalone tools, MIT-licensed, yours to use anywhere
+gifts/               standalone tools, MIT-licensed, yours to use anywhere
+drag-a-country/      a page for anybody: move a country and watch the map change its size
+folk-tunes/          a page for anybody: what makes an old tune stick
+before-you-believe-it/  a page for anybody: six questions for a page an AI wrote
 corpus/              the shared corpus, in the same form the site shares it
 site/                the built website, exactly as it's served
 LICENSE-corpus       the writing is CC BY-NC 4.0
@@ -92,9 +95,13 @@ it, quote it, build on it, teach with it; just don't sell it, and say where it c
 The **code** in `apps/` is released under the **GNU Affero General Public License v3**
 (`LICENSE-apps`). Use it, change it, run it; keep it open.
 
-The three tools in `gifts/` are released under the **MIT License** (`LICENSE-gifts`) — the
+The tools in `gifts/` are released under the **MIT License** (`LICENSE-gifts`) — the
 most permissive of the three, on purpose. The apps are shared but copyleft; the gifts are
 simply given away. Use them in anything, commercial included, no strings.
+
+The three pages in `drag-a-country/`, `folk-tunes/` and `before-you-believe-it/` are each one
+file with its licence inside: the words and the counts are **CC0 1.0** (public domain), the code
+is **MIT**.
 
 ---
 

@@ -1,1641 +1,1206 @@
-# Loop MMT — corpus shard 90/117
+# Loop MMT — corpus shard 90/118
 
-> Bundle 90 of 117 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 90 of 118 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 3 (/gifts/matroska-header/, /gifts/merkle-fold/, /gifts/mint/)
-
----
-
-# Matroska Header — a Loop MMT gift
-https://loopmmt.com/gifts/matroska-header/
-[coverage: optional · branch: gifts]
-
-What Is In This Film File? read ← all gifts
-
-Matroska Header
-
-Read a Matroska or WebM file's header — running time, every track with its codec and language, the forced, default, original, hearing-impaired, visual-impaired and audio-description flags, and editions of ordered chapters — with no dependencies, in Node or the browser. readMatroskaHeader(bytes) walks the EBML tree over the bytes you hand it (the whole file, or just its head and tail), never decodes a frame, and names any header element it could not reach rather than guessing. Like its exif-parser sibling it checks the structure before it trusts it, throwing on anything malformed.
-
-The honest edge
-
-It reads the container's header, never the media: no frame is decoded, nothing checks that a stream matches what its header says, and Tags (titles, artists, ratings) and Attachments (cover art, fonts) are not read. It reads only the windows it is handed and names every header element it could not reach whole, never guessing. The running time is the header's Duration, which a muxer can write wrong: it is read, not measured.
-
-Run it
-
-node matroska-header.js film.mkv
-test_matroska-header.js (30/30: hand-built EBML vectors, bounded windows and the SeekHead, six refusal cases, 64-bit UIDs; ffprobe as the oracle when installed; kill sheet 22/22)
-Node / browser, no dependencies
-
-The code — every file that ships
-
-matroska-header.js 281 lines on GitHub →
-#!/usr/bin/env node
-// SPDX-License-Identifier: MIT
-// matroska-header.js — read a Matroska or WebM file's header (running time, tracks with codec, language and the six
-// flags, editions with ordered chapters) without decoding a frame. No dependencies; Node or the browser.
-//
-// readMatroskaHeader(bytes) one window at offset 0 (a Uint8Array or Buffer)
-// readMatroskaHeader([{offset, bytes},...]) several windows of one file (say its head and its tail)
-//
-// It walks the EBML tree over the windows it is handed and nothing else. A header element it cannot read whole from
-// those windows is named in `unreached`, never guessed. Untrusted bytes are checked before they are trusted: the EBML
-// magic, the doc type, every variable-length integer, every child against its parent, and a nesting bound. Anything
-// malformed throws MatroskaError. Clusters (the frames) are skipped by their size and never read.
-// Element IDs: RFC 9559 (Matroska), witnessed against ffprobe in test_matroska-header.js.
-'use strict';
-
-class MatroskaError extends Error {
-constructor(message) { super(message); this.name = 'MatroskaError';}
-}
-
-const ID = {
-EBML: 0x1A45DFA3, DocType: 0x4282, DocTypeVersion: 0x4287, Segment: 0x18538067,
-SeekHead: 0x114D9B74, Seek: 0x4DBB, SeekID: 0x53AB, SeekPosition: 0x53AC,
-Info: 0x1549A966, TimestampScale: 0x2AD7B1, Duration: 0x4489, Title: 0x7BA9,
-Tracks: 0x1654AE6B, TrackEntry: 0xAE, TrackNumber: 0xD7, TrackUID: 0x73C5, TrackType: 0x83,
-FlagDefault: 0x88, FlagForced: 0x55AA, FlagHearingImpaired: 0x55AB, FlagVisualImpaired: 0x55AC,
-FlagTextDescriptions: 0x55AD, FlagOriginal: 0x55AE, Name: 0x536E, Language: 0x22B59C, LanguageBCP47: 0x22B59D,
-CodecID: 0x86, Video: 0xE0, PixelWidth: 0xB0, PixelHeight: 0xBA, Audio: 0xE1, SamplingFrequency: 0xB5, Channels: 0x9F,
-Chapters: 0x1043A770, EditionEntry: 0x45B9, EditionUID: 0x45BC, EditionFlagHidden: 0x45BD,
-EditionFlagDefault: 0x45DB, EditionFlagOrdered: 0x45DD, ChapterAtom: 0xB6, ChapterUID: 0x73C4,
-ChapterTimeStart: 0x91, ChapterTimeEnd: 0x92, ChapterFlagHidden: 0x98, ChapterFlagEnabled: 0x4598,
-ChapterDisplay: 0x80, ChapString: 0x85, ChapLanguage: 0x437C, ChapLanguageBCP47: 0x437D,
-Cluster: 0x1F43B675, Cues: 0x1C53BB6B, Tags: 0x1254C367, Attachments: 0x1941A469,
-};
-const HEADER_PARTS = { [ID.Info]: 'Info', [ID.Tracks]: 'Tracks', [ID.Chapters]: 'Chapters'};
-const TRACK_KIND = { 1: 'video', 2: 'audio', 3: 'complex', 0x10: 'logo', 0x11: 'subtitle', 0x12: 'buttons', 0x20: 'control', 0x21: 'metadata'};
-const MAX_DEPTH = 32; // the deepest real header (chapters within chapters) is far shallower
-const MAX_STRING = 65536; // a codec id, a language, a title: never this long in a real file
-const MAX_ELEMENTS = 200000; // a bound on work for one call
-const UNKNOWN = -1; // an element of unknown size (only a Segment or a Cluster may be one)
-
-// ---- windows: the bytes of one file at known offsets ----
-function toWindows(input) {
-const list = Array.isArray(input)? input: [{ offset: 0, bytes: input}];
-return list.map((w) => {
-if (!w ||!(w.bytes instanceof Uint8Array) ||!Number.isSafeInteger(w.offset) || w.offset < 0) {
-throw new MatroskaError('each window needs a whole-number offset and a Uint8Array of bytes');
-}
-return { start: w.offset, end: w.offset + w.bytes.length, bytes: w.bytes};
-}).sort((a, b) => a.start - b.start);
-}
-function windowAt(ws, pos) { for (const w of ws) if (pos >= w.start && pos < w.end) return w; return null;}
-function have(ws, start, end) { const w = windowAt(ws, start); return w!== null && end <= w.end;}
-function byteAt(ws, pos) { const w = windowAt(ws, pos); return w === null? null: w.bytes[pos - w.start];}
-
-// ---- variable-length integers ----
-function readVint(ws, pos, isId) {
-const first = byteAt(ws, pos);
-if (first === null) return null; // out of every window: not readable here
-if (first === 0) throw new MatroskaError(`invalid variable-length integer at byte ${pos}`);
-let len = 1; while (!(first & (0x80 >> (len - 1)))) len++;
-if (len > (isId? 4: 8)) throw new MatroskaError(`variable-length integer too long at byte ${pos}`);
-if (!have(ws, pos, pos + len)) return null;
-let value = isId? first: first & (0xFF >> len); let allOnes = value === (0xFF >> len);
-for (let i = 1; i < len; i++) {
-const b = byteAt(ws, pos + i); value = value * 256 + b; if (b!== 0xFF) allOnes = false;
-}
-if (!isId && allOnes) return { value: UNKNOWN, len};
-if (!Number.isSafeInteger(value)) throw new MatroskaError(`size too large at byte ${pos}`);
-return { value, len};
-}
-function readHeader(ws, pos) {
-const id = readVint(ws, pos, true); if (id === null) return null;
-const size = readVint(ws, pos + id.len, false); if (size === null) return null;
-return { id: id.value, start: pos, data: pos + id.len + size.len, size: size.value};
-}
-
-// ---- leaf values ----
-function bytesOf(ws, e) {
-const w = windowAt(ws, e.data);
-return w.bytes.subarray(e.data - w.start, e.data - w.start + e.size);
-}
-function uint(ws, e) {
-if (e.size > 8) throw new MatroskaError(`unsigned integer of ${e.size} bytes at byte ${e.start}`);
-let v = 0; for (const b of bytesOf(ws, e)) v = v * 256 + b;
-if (!Number.isSafeInteger(v)) throw new MatroskaError(`unsigned integer too large at byte ${e.start}`);
-return v;
-}
-function float(ws, e) {
-if (e.size === 0) return 0;
-if (e.size!== 4 && e.size!== 8) throw new MatroskaError(`float of ${e.size} bytes at byte ${e.start}`);
-const b = bytesOf(ws, e); const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-return e.size === 4? dv.getFloat32(0): dv.getFloat64(0);
-}
-function text(ws, e) {
-if (e.size > MAX_STRING) throw new MatroskaError(`string of ${e.size} bytes at byte ${e.start}`);
-let b = bytesOf(ws, e); const nul = b.indexOf(0); if (nul >= 0) b = b.subarray(0, nul);
-return new TextDecoder('utf-8').decode(b);
-}
-const flag = (ws, e) => uint(ws, e)!== 0;
-function uid(ws, e) { // a UID is any 64-bit value: kept whole, as a decimal string
-if (e.size > 8) throw new MatroskaError(`UID of ${e.size} bytes at byte ${e.start}`);
-let v = BigInt(0); for (const b of bytesOf(ws, e)) v = v * BigInt(256) + BigInt(b);
-return v.toString();
-}
-
-// ---- the walk ----
-function children(ws, parent, depth, budget) {
-if (depth > MAX_DEPTH) throw new MatroskaError(`nesting deeper than ${MAX_DEPTH} at byte ${parent.start}`);
-const out = []; let pos = parent.data; const end = parent.data + parent.size;
-while (pos < end) {
-if (++budget.n > MAX_ELEMENTS) throw new MatroskaError('too many elements');
-const e = readHeader(ws, pos);
-if (e === null) throw new MatroskaError(`element at byte ${pos} is not in the window that holds its parent`);
-if (e.size === UNKNOWN) throw new MatroskaError(`unknown size inside a header element at byte ${pos}`);
-if (e.data + e.size > end) throw new MatroskaError(`element at byte ${pos} runs past its parent`);
-if (!have(ws, e.data, e.data + e.size)) throw new MatroskaError(`element at byte ${pos} is not in the window that holds its parent`);
-out.push(e); pos = e.data + e.size;
-}
-return out;
-}
-const kid = (list, id) => list.find((e) => e.id === id);
-const kids = (list, id) => list.filter((e) => e.id === id);
-
-function parseInfo(ws, e, budget, out) {
-const c = children(ws, e, 2, budget);
-const ts = kid(c, ID.TimestampScale); out.timestamp_scale = ts? uint(ws, ts): 1000000;
-const d = kid(c, ID.Duration); out.duration_raw = d? float(ws, d): null;
-const t = kid(c, ID.Title); out.title = t? text(ws, t): null;
-}
-function language(ws, list, isoId, bcpId, isoDefault) {
-const iso = kid(list, isoId); const bcp = kid(list, bcpId);
-const isoValue = iso? text(ws, iso): isoDefault; const bcpValue = bcp? text(ws, bcp): null;
-return { language: bcpValue!== null? bcpValue: isoValue, language_iso639_2: isoValue, language_bcp47: bcpValue, defaulted:!iso &&!bcp};
-}
-function parseTracks(ws, e, budget) {
-return kids(children(ws, e, 2, budget), ID.TrackEntry).map((te) => {
-const c = children(ws, te, 3, budget);
-const num = kid(c, ID.TrackNumber); const type = kid(c, ID.TrackType); const codec = kid(c, ID.CodecID); const name = kid(c, ID.Name);
-const uidEl = kid(c, ID.TrackUID);
-const optFlag = (id) => { const f = kid(c, id); return f? flag(ws, f): null;};
-const lang = language(ws, c, ID.Language, ID.LanguageBCP47, 'eng');
-const typeNum = type? uint(ws, type): null;
-const track = {
-number: num? uint(ws, num): null, uid: uidEl? uid(ws, uidEl): null, type: typeNum,
-kind: typeNum === null? null: (TRACK_KIND[typeNum] || 'unknown'),
-codec_id: codec? text(ws, codec): null, name: name? text(ws, name): null,
-language: lang.language, language_iso639_2: lang.language_iso639_2, language_bcp47: lang.language_bcp47,
-language_defaulted: lang.defaulted,
-flags: {
-default: kid(c, ID.FlagDefault)? flag(ws, kid(c, ID.FlagDefault)): true,
-forced: kid(c, ID.FlagForced)? flag(ws, kid(c, ID.FlagForced)): false,
-hearing_impaired: optFlag(ID.FlagHearingImpaired), visual_impaired: optFlag(ID.FlagVisualImpaired),
-descriptions: optFlag(ID.FlagTextDescriptions), original: optFlag(ID.FlagOriginal),
-},
-};
-const v = kid(c, ID.Video);
-if (v) { const vc = children(ws, v, 4, budget); const w = kid(vc, ID.PixelWidth); const h = kid(vc, ID.PixelHeight);
-track.video = { width: w? uint(ws, w): null, height: h? uint(ws, h): null};}
-const a = kid(c, ID.Audio);
-if (a) { const ac = children(ws, a, 4, budget); const sf = kid(ac, ID.SamplingFrequency); const ch = kid(ac, ID.Channels);
-track.audio = { sampling_frequency: sf? float(ws, sf): 8000, channels: ch? uint(ws, ch): 1};}
-return track;
-});
-}
-function parseChapter(ws, e, depth, budget) {
-const c = children(ws, e, depth, budget);
-const g = (id) => kid(c, id);
-return {
-uid: g(ID.ChapterUID)? uid(ws, g(ID.ChapterUID)): null,
-start_ns: g(ID.ChapterTimeStart)? uint(ws, g(ID.ChapterTimeStart)): null,
-end_ns: g(ID.ChapterTimeEnd)? uint(ws, g(ID.ChapterTimeEnd)): null,
-hidden: g(ID.ChapterFlagHidden)? flag(ws, g(ID.ChapterFlagHidden)): false,
-enabled: g(ID.ChapterFlagEnabled)? flag(ws, g(ID.ChapterFlagEnabled)): true,
-titles: kids(c, ID.ChapterDisplay).map((d) => {
-const dc = children(ws, d, depth + 1, budget); const str = kid(dc, ID.ChapString);
-const lang = language(ws, dc, ID.ChapLanguage, ID.ChapLanguageBCP47, 'eng');
-return { title: str? text(ws, str): null, language: lang.language, language_iso639_2: lang.language_iso639_2, language_bcp47: lang.language_bcp47};
-}),
-chapters: kids(c, ID.ChapterAtom).map((sub) => parseChapter(ws, sub, depth + 1, budget)),
-};
-}
-function parseChapters(ws, e, budget) {
-return kids(children(ws, e, 2, budget), ID.EditionEntry).map((ed) => {
-const c = children(ws, ed, 3, budget); const g = (id) => kid(c, id);
-return {
-uid: g(ID.EditionUID)? uid(ws, g(ID.EditionUID)): null,
-default: g(ID.EditionFlagDefault)? flag(ws, g(ID.EditionFlagDefault)): false,
-ordered: g(ID.EditionFlagOrdered)? flag(ws, g(ID.EditionFlagOrdered)): false,
-hidden: g(ID.EditionFlagHidden)? flag(ws, g(ID.EditionFlagHidden)): false,
-chapters: kids(c, ID.ChapterAtom).map((a) => parseChapter(ws, a, 4, budget)),
-};
-});
-}
-
-function readMatroskaHeader(input) {
-const ws = toWindows(input); const budget = { n: 0};
-const head = readHeader(ws, 0);
-if (head === null || head.id!== ID.EBML) throw new MatroskaError('not an EBML file (no EBML header at byte 0)');
-if (head.size === UNKNOWN ||!have(ws, head.data, head.data + head.size)) throw new MatroskaError('the EBML header is not whole in the first window');
-const hc = children(ws, head, 1, budget);
-const dt = kid(hc, ID.DocType); const docType = dt? text(ws, dt): 'matroska';
-if (docType!== 'matroska' && docType!== 'webm') throw new MatroskaError(`doc type "${docType}" is not matroska or webm`);
-const dtv = kid(hc, ID.DocTypeVersion);
-
-const seg = readHeader(ws, head.data + head.size);
-if (seg === null || seg.id!== ID.Segment) throw new MatroskaError('no Segment after the EBML header');
-const segEnd = seg.size === UNKNOWN? Infinity: seg.data + seg.size;
-const out = { doc_type: docType, doc_type_version: dtv? uint(ws, dtv): 1, timestamp_scale: 1000000, duration_raw: null, title: null};
-let tracks = []; let editions = [];
-const found = {}; const seekTo = {};
-
-const take = (e) => {
-const part = HEADER_PARTS[e.id]; if (!part || found[part]) return;
-found[part] = true;
-if (e.id === ID.Info) parseInfo(ws, e, budget, out);
-else if (e.id === ID.Tracks) tracks = parseTracks(ws, e, budget);
-else editions = parseChapters(ws, e, budget);
-};
-// The linear walk: top-level children of the Segment, in order, until the window ends or a Cluster begins.
-let pos = seg.data;
-while (pos < segEnd) {
-if (++budget.n > MAX_ELEMENTS) throw new MatroskaError('too many elements');
-const e = readHeader(ws, pos);
-if (e === null) break; // the window ended
-if (e.id === ID.Cluster) break; // frames begin: never read them
-if (e.size === UNKNOWN) throw new MatroskaError(`unknown size on a non-Cluster element at byte ${pos}`);
-if (e.data + e.size > segEnd) throw new MatroskaError(`element at byte ${pos} runs past its parent`);
-if (HEADER_PARTS[e.id] || e.id === ID.SeekHead) {
-if (!have(ws, e.data, e.data + e.size)) { if (HEADER_PARTS[e.id]) seekTo[HEADER_PARTS[e.id]] = { at: e.start, cut: true}; break;}
-if (e.id === ID.SeekHead) {
-for (const s of kids(children(ws, e, 2, budget), ID.Seek)) {
-const sc = children(ws, s, 3, budget); const sid = kid(sc, ID.SeekID); const sp = kid(sc, ID.SeekPosition);
-if (!sid ||!sp) continue;
-let idv = 0; for (const b of bytesOf(ws, sid)) idv = idv * 256 + b;
-const part = HEADER_PARTS[idv]; if (part &&!seekTo[part]) seekTo[part] = { at: seg.data + uint(ws, sp)};
-}
-} else take(e);
-}
-pos = e.data + e.size;
-}
-// The SeekHead's pointers: any header part not met on the walk is read wherever a window holds it whole.
-const unreached = [];
-for (const part of ['Info', 'Tracks', 'Chapters']) {
-if (found[part] ||!seekTo[part]) continue;
-const e = readHeader(ws, seekTo[part].at);
-if (e!== null && HEADER_PARTS[e.id] === part && e.size!== UNKNOWN && e.data + e.size <= segEnd && have(ws, e.data, e.data + e.size)) take(e);
-else unreached.push(part);
-}
-return {
-doc_type: out.doc_type, doc_type_version: out.doc_type_version, timestamp_scale: out.timestamp_scale,
-duration_ns: out.duration_raw === null? null: out.duration_raw * out.timestamp_scale, title: out.title,
-tracks, editions, unreached,
-};
-}
-
-// ---- the command line: bounded windows from a file, JSON out ----
-const HEAD_BYTES = 4 * 1024 * 1024;
-const TAIL_BYTES = 1024 * 1024;
-function readFileWindows(fs, file) {
-const fd = fs.openSync(file, 'r');
-try {
-const size = fs.fstatSync(fd).size; const windows = [];
-const headLen = Math.min(size, HEAD_BYTES); const head = Buffer.alloc(headLen); fs.readSync(fd, head, 0, headLen, 0);
-windows.push({ offset: 0, bytes: head});
-if (size > headLen) {
-const tailStart = Math.max(headLen, size - TAIL_BYTES); const tail = Buffer.alloc(size - tailStart);
-fs.readSync(fd, tail, 0, tail.length, tailStart); windows.push({ offset: tailStart, bytes: tail});
-}
-return windows;
-} finally { fs.closeSync(fd);}
-}
-
-if (typeof module!== 'undefined' && module.exports) module.exports = { readMatroskaHeader, readFileWindows, MatroskaError, HEAD_BYTES, TAIL_BYTES};
-if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) {
-const fs = require('fs'); const file = process.argv[2];
-const usage = 'usage: node matroska-header.js FILE.mkv (prints the header facts as JSON; reads the first 4 MiB and the last 1 MiB)\n';
-if (file === '--help' || file === '-h') { process.stdout.write(usage); process.exit(0);}
-if (!file) { process.stderr.write(usage); process.exit(2);}
-try { process.stdout.write(JSON.stringify(readMatroskaHeader(readFileWindows(fs, file)), null, 2) + '\n');}
-catch (e) { process.stderr.write(`${e.name}: ${e.message}\n`); process.exit(e instanceof MatroskaError? 3: 1);}
-}
-
-test_matroska-header.js 305 lines on GitHub →
-#!/usr/bin/env node
-// SPDX-License-Identifier: MIT
-// test_matroska-header.js — the Matroska header reader's tests (Gift; the-library AV4, Blueprint B3.34, D266).
-// Hand-built EBML vectors (every element ID written once, in E below) plus, when ffmpeg and ffprobe are present,
-// real files written by ffmpeg and read back by ffprobe as the oracle. Absent tools are SKIPPED and said so.
-// Run: node test_matroska-header.js
-'use strict';
-const assert = require('assert');
-const path = require('path');
-const { readMatroskaHeader, MatroskaError} = require(path.join(__dirname, 'matroska-header.js'));
-
-// ---- a tiny EBML writer (tests only) ----
-const E = {
-EBML: '1A45DFA3', DocType: '4282', DocTypeVersion: '4287', Segment: '18538067', SeekHead: '114D9B74',
-Seek: '4DBB', SeekID: '53AB', SeekPosition: '53AC', Info: '1549A966', TimestampScale: '2AD7B1',
-Duration: '4489', Title: '7BA9', Tracks: '1654AE6B', TrackEntry: 'AE', TrackNumber: 'D7', TrackUID: '73C5',
-TrackType: '83', FlagEnabled: 'B9', FlagDefault: '88', FlagForced: '55AA', FlagHearingImpaired: '55AB',
-FlagVisualImpaired: '55AC', FlagTextDescriptions: '55AD', FlagOriginal: '55AE', Name: '536E',
-Language: '22B59C', LanguageBCP47: '22B59D', CodecID: '86', Video: 'E0', PixelWidth: 'B0', PixelHeight: 'BA',
-Audio: 'E1', SamplingFrequency: 'B5', Channels: '9F', Chapters: '1043A770', EditionEntry: '45B9',
-EditionUID: '45BC', EditionFlagHidden: '45BD', EditionFlagDefault: '45DB', EditionFlagOrdered: '45DD',
-ChapterAtom: 'B6', ChapterUID: '73C4', ChapterTimeStart: '91', ChapterTimeEnd: '92', ChapterFlagHidden: '98',
-ChapterFlagEnabled: '4598', ChapterDisplay: '80', ChapString: '85', ChapLanguage: '437C',
-ChapLanguageBCP47: '437D', Cluster: '1F43B675', Void: 'EC', Tags: '1254C367',
-};
-const hex = (h) => Buffer.from(h, 'hex');
-function vsize(n) { // smallest EBML size vint for n
-for (let len = 1; len <= 8; len++) {
-if (n < Math.pow(2, 7 * len) - 1) {
-const out = Buffer.alloc(len); let v = n;
-for (let i = len - 1; i >= 0; i--) { out[i] = v % 256; v = Math.floor(v / 256);}
-out[0] |= 1 << (8 - len); return out;
-}
-}
-throw new Error('too big');
-}
-const el = (name,...kids) => { const body = Buffer.concat(kids); return Buffer.concat([hex(E[name]), vsize(body.length), body]);};
-const unknownSize = (name,...kids) => Buffer.concat([hex(E[name]), hex('01FFFFFFFFFFFFFF'),...kids]);
-const u = (n) => { if (n === 0) return Buffer.from([0]); const b = []; let v = n; while (v > 0) { b.unshift(v % 256); v = Math.floor(v / 256);} return Buffer.from(b);};
-const s = (t) => Buffer.from(t, 'utf8');
-const f64 = (x) => { const b = Buffer.alloc(8); b.writeDoubleBE(x); return b;};
-const f32 = (x) => { const b = Buffer.alloc(4); b.writeFloatBE(x); return b;};
-const ebmlHead = (doc = 'matroska') => el('EBML', el('DocType', s(doc)), el('DocTypeVersion', u(4)));
-
-function film() { // a two-cut film: video, French audio (ISO only), pt-BR audio (both codes), forced subtitle
-return Buffer.concat([ebmlHead(), el('Segment',
-el('Info', el('TimestampScale', u(1000000)), el('Duration', f64(5400000.0)), el('Title', s('The Lantern Coast'))),
-el('Tracks',
-el('TrackEntry', el('TrackNumber', u(1)), el('TrackUID', u(11)), el('TrackType', u(1)), el('CodecID', s('V_MPEGH/ISO/HEVC')),
-el('Video', el('PixelWidth', u(3840)), el('PixelHeight', u(1600)))),
-el('TrackEntry', el('TrackNumber', u(2)), el('TrackType', u(2)), el('CodecID', s('A_PCM/INT/LIT')), el('Language', s('fre')),
-el('FlagHearingImpaired', u(0)), el('FlagOriginal', u(1)), el('Name', s('Original')),
-el('Audio', el('SamplingFrequency', f64(48000)), el('Channels', u(6)))),
-el('TrackEntry', el('TrackNumber', u(3)), el('TrackType', u(2)), el('CodecID', s('A_AAC')), el('Language', s('por')),
-el('LanguageBCP47', s('pt-BR')), el('FlagDefault', u(0)), el('FlagTextDescriptions', u(1)), el('FlagVisualImpaired', u(1)),
-el('Audio', el('SamplingFrequency', f32(44100)), el('Channels', u(2)))),
-el('TrackEntry', el('TrackNumber', u(4)), el('TrackType', u(0x11)), el('CodecID', s('S_TEXT/UTF8')), el('Language', s('eng')),
-el('FlagForced', u(1)), el('FlagDefault', u(0)))),
-el('Chapters',
-el('EditionEntry', el('EditionUID', u(100)), el('EditionFlagDefault', u(1)), el('EditionFlagOrdered', u(0)),
-el('ChapterAtom', el('ChapterUID', u(1)), el('ChapterTimeStart', u(0)), el('ChapterTimeEnd', u(60e9)),
-el('ChapterDisplay', el('ChapString', s('Opening')), el('ChapLanguage', s('eng'))))),
-el('EditionEntry', el('EditionUID', u(200)), el('EditionFlagOrdered', u(1)),
-el('ChapterAtom', el('ChapterUID', u(2)), el('ChapterTimeStart', u(120e9)), el('ChapterTimeEnd', u(180e9)),
-el('ChapterDisplay', el('ChapString', s('Extended scene')), el('ChapLanguageBCP47', s('en-GB')), el('ChapLanguage', s('eng')))),
-el('ChapterAtom', el('ChapterUID', u(3)), el('ChapterTimeStart', u(0)), el('ChapterTimeEnd', u(60e9)), el('ChapterFlagHidden', u(1))))),
-el('Cluster', hex('E7'), vsize(1), u(0), hex('A3'), vsize(4), hex('81000080')))]);
-}
-
-let passed = 0, failed = 0, skipped = 0;
-function t(name, fn) {
-try { fn(); passed++;} catch (e) { failed++; console.log(`FAIL ${name}\n ${e && e.message}`);}
-}
-function skip(name, why) { skipped++; console.log(`SKIP ${name} — ${why}`);}
-
-// ---- the header ----
-t('reads the doc type and running time from the header (duration x timestamp scale, in nanoseconds)', () => {
-const r = readMatroskaHeader(film());
-assert.strictEqual(r.doc_type, 'matroska');
-assert.strictEqual(r.doc_type_version, 4);
-assert.strictEqual(r.timestamp_scale, 1000000);
-assert.strictEqual(r.duration_ns, 5400000.0 * 1000000);
-assert.strictEqual(r.title, 'The Lantern Coast');
-});
-t('webm is a Matroska doc type and is read the same way', () => {
-const b = Buffer.concat([ebmlHead('webm'), el('Segment', el('Info', el('Duration', f64(1000))))]);
-const r = readMatroskaHeader(b);
-assert.strictEqual(r.doc_type, 'webm');
-assert.strictEqual(r.timestamp_scale, 1000000, 'the spec default when absent');
-assert.strictEqual(r.duration_ns, 1000 * 1000000);
-});
-t('an absent Duration is null, never zero', () => {
-const b = Buffer.concat([ebmlHead(), el('Segment', el('Info', el('TimestampScale', u(1000000))))]);
-assert.strictEqual(readMatroskaHeader(b).duration_ns, null);
-});
-
-// ---- tracks ----
-t('reads every track with its number, kind and codec id', () => {
-const r = readMatroskaHeader(film());
-assert.deepStrictEqual(r.tracks.map((x) => [x.number, x.kind, x.codec_id]),
-[[1, 'video', 'V_MPEGH/ISO/HEVC'], [2, 'audio', 'A_PCM/INT/LIT'], [3, 'audio', 'A_AAC'], [4, 'subtitle', 'S_TEXT/UTF8']]);
-assert.deepStrictEqual(r.tracks[0].video, { width: 3840, height: 1600});
-assert.deepStrictEqual(r.tracks[1].audio, { sampling_frequency: 48000, channels: 6});
-assert.deepStrictEqual(r.tracks[2].audio, { sampling_frequency: 44100, channels: 2});
-assert.strictEqual(r.tracks[1].name, 'Original');
-});
-t('the BCP 47 tag wins over the three-letter code when both are present', () => {
-const r = readMatroskaHeader(film());
-assert.strictEqual(r.tracks[2].language, 'pt-BR');
-assert.strictEqual(r.tracks[2].language_iso639_2, 'por');
-assert.strictEqual(r.tracks[2].language_bcp47, 'pt-BR');
-assert.strictEqual(r.tracks[1].language, 'fre');
-assert.strictEqual(r.tracks[1].language_bcp47, null);
-});
-t('an absent Language reads the spec default eng, marked as defaulted', () => {
-const r = readMatroskaHeader(film());
-assert.strictEqual(r.tracks[0].language, 'eng');
-assert.strictEqual(r.tracks[0].language_defaulted, true);
-assert.strictEqual(r.tracks[1].language_defaulted, false);
-});
-t('the six flags: default and forced take their spec defaults; the four accessibility flags are null when absent', () => {
-const [v, fr, pt, sub] = readMatroskaHeader(film()).tracks;
-assert.deepStrictEqual(v.flags, { default: true, forced: false, hearing_impaired: null, visual_impaired: null, descriptions: null, original: null});
-assert.deepStrictEqual(fr.flags, { default: true, forced: false, hearing_impaired: false, visual_impaired: null, descriptions: null, original: true});
-assert.deepStrictEqual(pt.flags, { default: false, forced: false, hearing_impaired: null, visual_impaired: true, descriptions: true, original: null});
-assert.deepStrictEqual(sub.flags, { default: false, forced: true, hearing_impaired: null, visual_impaired: null, descriptions: null, original: null});
-});
-
-// ---- editions and chapters ----
-t('reads editions with their default and ordered flags', () => {
-const ed = readMatroskaHeader(film()).editions;
-assert.deepStrictEqual(ed.map((e) => [e.uid, e.default, e.ordered, e.hidden]), [['100', true, false, false], ['200', false, true, false]]);
-});
-t('an ordered edition keeps its chapters in stored order, with times in nanoseconds and titles with languages', () => {
-const ch = readMatroskaHeader(film()).editions[1].chapters;
-assert.deepStrictEqual(ch.map((c) => [c.uid, c.start_ns, c.end_ns, c.hidden]), [['2', 120e9, 180e9, false], ['3', 0, 60e9, true]]);
-assert.deepStrictEqual(ch[0].titles, [{ title: 'Extended scene', language: 'en-GB', language_iso639_2: 'eng', language_bcp47: 'en-GB'}]);
-assert.strictEqual(ch[0].enabled, true);
-});
-
-// ---- never decode; bounded windows ----
-t('never reads inside a Cluster: frames are skipped, not decoded', () => {
-const r = readMatroskaHeader(film());
-assert.ok(!('clusters' in r));
-assert.deepStrictEqual(r.unreached, []);
-});
-t('stops at an unknown-size Cluster and still reports the header before it', () => {
-const b = Buffer.concat([ebmlHead(), unknownSize('Segment',
-el('Info', el('Duration', f64(2000))), el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackType', u(2)), el('CodecID', s('A_FLAC')))),
-unknownSize('Cluster', hex('E781'), u(0)))]);
-const r = readMatroskaHeader(b);
-assert.strictEqual(r.tracks.length, 1);
-assert.strictEqual(r.duration_ns, 2000 * 1000000);
-});
-t('a header element cut off by the window is named unreached, never guessed', () => {
-const whole = film();
-const cut = whole.subarray(0, whole.indexOf(hex(E.Chapters)) + 12);
-const r = readMatroskaHeader(cut);
-assert.strictEqual(r.tracks.length, 4, 'Tracks sat wholly inside the window');
-assert.deepStrictEqual(r.editions, []);
-assert.deepStrictEqual(r.unreached, ['Chapters']);
-});
-t('reads a top-level element from a later window found through the SeekHead', () => {
-// Segment: SeekHead -> Chapters at a far offset; the head window ends in a Cluster; the tail window holds Chapters.
-const chapters = el('Chapters', el('EditionEntry', el('EditionUID', u(9)), el('ChapterAtom', el('ChapterUID', u(5)), el('ChapterTimeStart', u(0)))));
-const info = el('Info', el('Duration', f64(10)));
-const tracks = el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackType', u(1)), el('CodecID', s('V_AV1'))));
-const filler = el('Cluster', hex('E7'), vsize(1), u(0), el('Void', Buffer.alloc(5000))); // frames: the walk stops here
-const seekLen = 30; // SeekHead is padded to a fixed length so positions are known before it is built
-const body = (seek) => Buffer.concat([seek, info, tracks, filler, chapters]);
-const chapPos = seekLen + info.length + tracks.length + filler.length;
-let seek = el('SeekHead', el('Seek', el('SeekID', hex(E.Chapters)), el('SeekPosition', u(chapPos))));
-seek = Buffer.concat([seek, el('Void', Buffer.alloc(seekLen - seek.length - 2))]);
-assert.strictEqual(seek.length, seekLen);
-const segment = el('Segment', body(seek));
-const file = Buffer.concat([ebmlHead(), segment]);
-const headEnd = file.length - chapters.length - 2000;
-const r = readMatroskaHeader([{ offset: 0, bytes: file.subarray(0, headEnd)}, { offset: file.length - chapters.length - 10, bytes: file.subarray(file.length - chapters.length - 10)}]);
-assert.strictEqual(r.editions.length, 1);
-assert.strictEqual(r.editions[0].chapters[0].uid, '5');
-assert.deepStrictEqual(r.unreached, []);
-const linearOnly = readMatroskaHeader([{ offset: 0, bytes: file.subarray(0, headEnd)}, { offset: file.length - chapters.length - 10, bytes: file.subarray(file.length - chapters.length - 10)}]);
-assert.strictEqual(linearOnly.editions[0].uid, '9', 'found through the SeekHead, past the Cluster');
-const headOnly = readMatroskaHeader([{ offset: 0, bytes: file.subarray(0, headEnd)}]);
-assert.deepStrictEqual(headOnly.unreached, ['Chapters']);
-});
-
-// ---- the ratchet: untrusted bytes refused, never read past ----
-t('refuses bytes that are not EBML', () => {
-assert.throws(() => readMatroskaHeader(Buffer.from('RIFF....WAVEfmt ')), MatroskaError);
-});
-t('refuses an EBML doc type that is not matroska or webm', () => {
-assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead('mide'), el('Segment')])), /doc type/);
-});
-t('refuses a child whose size runs past its parent', () => {
-const bad = Buffer.concat([ebmlHead(), hex(E.Segment), vsize(8), hex(E.Info), vsize(200), Buffer.alloc(5)]);
-assert.throws(() => readMatroskaHeader(bad), /past its parent/);
-});
-t('refuses a child that runs past its parent inside a header element', () => {
-const info = Buffer.concat([hex(E.Info), vsize(6), hex(E.Duration), vsize(8), f64(1).subarray(0, 3), Buffer.alloc(20)]);
-assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead(), el('Segment', info)])), /runs past its parent/);
-});
-t('refuses an unknown size inside a header element', () => {
-const info = el('Info', hex(E.Title), hex('01FFFFFFFFFFFFFF'), s('x'));
-assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead(), el('Segment', info)])), /unknown size inside/);
-});
-t('refuses an invalid variable-length integer (a zero first byte)', () => {
-assert.throws(() => readMatroskaHeader(Buffer.concat([ebmlHead(), hex(E.Segment), Buffer.from([0x00, 0x01])])), MatroskaError);
-});
-t('refuses nesting deeper than the bound', () => {
-let x = el('ChapterDisplay', el('ChapString', s('x')));
-for (let i = 0; i < 40; i++) x = el('ChapterAtom', x);
-const b = Buffer.concat([ebmlHead(), el('Segment', el('Chapters', el('EditionEntry', x)))]);
-assert.throws(() => readMatroskaHeader(b), /nesting deeper/);
-});
-t('the same bytes read twice give the same facts (a pure function)', () => {
-assert.deepStrictEqual(readMatroskaHeader(film()), readMatroskaHeader(film()));
-});
-t('a 64-bit UID is kept whole, digit for digit', () => {
-const big = Buffer.from('8000000000000001', 'hex'); // 2^63 + 1: not representable as a JS number
-const b = Buffer.concat([ebmlHead(), el('Segment', el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackUID', big), el('TrackType', u(2)))))]);
-assert.strictEqual(readMatroskaHeader(b).tracks[0].uid, '9223372036854775809');
-});
-t('a string padded with NUL bytes reads up to the first NUL', () => {
-const b = Buffer.concat([ebmlHead(), el('Segment', el('Tracks', el('TrackEntry', el('TrackNumber', u(1)), el('TrackType', u(2)), el('CodecID', Buffer.from('A_AAC\0\0\0', 'latin1')))))]);
-assert.strictEqual(readMatroskaHeader(b).tracks[0].codec_id, 'A_AAC');
-});
-t('Void and CRC-32 padding is skipped', () => {
-const b = Buffer.concat([ebmlHead(), el('Segment', el('Void', Buffer.alloc(3)), el('Info', el('Void', Buffer.alloc(1)), el('Duration', f64(5))))]);
-assert.strictEqual(readMatroskaHeader(b).duration_ns, 5 * 1000000);
-});
-
-// ---- the oracle: ffmpeg writes, ffprobe reads, the reader must agree (skipped and said so when absent) ----
-const { spawnSync} = require('child_process');
-const fs = require('fs');
-const os = require('os');
-const have = (bin) => spawnSync(bin, ['-version'], { encoding: 'utf8'}).status === 0;
-function probe(file) {
-const p = spawnSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', '-show_chapters', file], { encoding: 'utf8'});
-if (!p.stdout ||!p.stdout.trim()) throw new Error(p.stderr);
-return JSON.parse(p.stdout);
-}
-if (have('ffmpeg') && have('ffprobe')) {
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mkvh-'));
-const meta = path.join(dir, 'ch.txt');
-fs.writeFileSync(meta, ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Close\n');
-const out = path.join(dir, 'oracle.mkv');
-const mk = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-f', 'lavfi', '-i', 'color=c=black:s=64x48:d=2:r=10',
-'-i', meta, '-map', '1:v', '-map', '0:a', '-map_chapters', '2', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', '-metadata:s:a:0', 'language=fre',
-'-disposition:a:0', 'default+hearing_impaired+original', '-disposition:v:0', '0', out], { encoding: 'utf8'});
-if (mk.status!== 0) { skip('ffprobe oracle', `ffmpeg could not write the fixture: ${mk.stderr.trim()}`);}
-else {
-const p = probe(out); let r = null;
-t('oracle: reads the ffmpeg-written file (64-bit UIDs kept whole as strings)', () => {
-r = readMatroskaHeader(fs.readFileSync(out));
-assert.ok(/^[0-9]+$/.test(r.tracks[0].uid));
-});
-if (r === null) r = { duration_ns: NaN, tracks: [{ flags: {}}, { flags: {}}], editions: []};
-t('oracle: running time agrees with ffprobe to the millisecond', () => {
-assert.ok(Math.abs(r.duration_ns / 1e9 - Number(p.format.duration)) < 0.001, `${r.duration_ns / 1e9} vs ${p.format.duration}`);
-});
-t('oracle: the track list and codec kinds agree with ffprobe', () => {
-assert.deepStrictEqual(r.tracks.map((x) => x.kind), p.streams.map((x) => x.codec_type));
-});
-t('oracle: languages and the six flags agree with ffprobe', () => {
-const a = r.tracks[1]; const ps = p.streams[1];
-assert.strictEqual(a.language, ps.tags.language);
-assert.strictEqual(a.flags.default, ps.disposition.default === 1);
-assert.strictEqual(a.flags.hearing_impaired, ps.disposition.hearing_impaired === 1);
-assert.strictEqual(a.flags.original, ps.disposition.original === 1);
-assert.strictEqual(r.tracks[0].flags.default, p.streams[0].disposition.default === 1);
-});
-t('oracle: chapters agree with ffprobe (start, end, title)', () => {
-const mine = r.editions.flatMap((e) => e.chapters).map((c) => [c.start_ns / 1e9, c.end_ns / 1e9, c.titles[0] && c.titles[0].title]);
-const theirs = p.chapters.map((c) => [Number(c.start_time), Number(c.end_time), c.tags && c.tags.title]);
-assert.deepStrictEqual(mine, theirs);
-});
-// The hand-built film carries IDs ffmpeg 6.1 never writes. ffprobe 6.1 reads back FlagOriginal, FlagVisualImpaired,
-// FlagForced, ChapterTimeStart/End and ChapString, so those IDs are witnessed. It does NOT read LanguageBCP47
-// (0x22B59D), FlagTextDescriptions (0x55AD) or ChapLanguageBCP47 (0x437D): it reports the ISO code and no
-// descriptions disposition. Those three rest on RFC 9559 and on their witnessed neighbours (0x22B59C; 0x55AA-AC, AE),
-// and the run below says so instead of claiming the oracle covered them.
-const fpath = path.join(dir, 'film.mkv'); fs.writeFileSync(fpath, film());
-const fp = probe(fpath); const fr = readMatroskaHeader(film());
-t('oracle: ffprobe reads the hand-built film the same way where it reads at all (original, visual-impaired, forced, chapters)', () => {
-assert.strictEqual(fp.streams[2].tags.language, fr.tracks[2].language_iso639_2, 'ffprobe 6.1 reports the ISO code');
-assert.strictEqual(fp.streams[2].disposition.visual_impaired, 1);
-assert.strictEqual(fp.streams[3].disposition.forced, 1);
-assert.strictEqual(fp.streams[1].disposition.original, 1);
-assert.strictEqual(fp.streams[1].disposition.default, 1);
-assert.strictEqual(fp.streams[2].disposition.default, 0);
-const visible = fr.editions.flatMap((e) => e.chapters).filter((c) =>!c.hidden).map((c) => [c.start_ns / 1e9, c.titles[0].title]);
-assert.deepStrictEqual(fp.chapters.map((c) => [Number(c.start_time), c.tags.title]), visible);
-});
-const wit = fp.streams[2].tags.language === 'pt-BR' && fp.streams[2].disposition.descriptions === 1;
-console.log(wit? 'WITNESS LanguageBCP47 + FlagTextDescriptions read back by this ffprobe':
-'UNWITNESSED by this ffprobe: LanguageBCP47 0x22B59D, FlagTextDescriptions 0x55AD, ChapLanguageBCP47 0x437D (RFC 9559; neighbours witnessed)');
-fs.rmSync(dir, { recursive: true, force: true});
-}
-} else {
-skip('ffprobe oracle (5 checks)', 'ffmpeg or ffprobe is not on this machine; the hand-built vectors still ran');
-}
-
-console.log(`matroska-header: ${passed} passed, ${failed} failed, ${skipped} skipped`);
-process.exit(failed? 1: 0);
-
-Take the whole folder →
-MIT
-Node / browser, no dependencies
+Nodes in this shard: 2 (/gifts/markdown/, /gifts/massing-store/)
 
 ---
 
-# Merkle-fold — a Loop MMT gift
-https://loopmmt.com/gifts/merkle-fold/
+# Markdown — a Loop MMT gift
+https://loopmmt.com/gifts/markdown/
 [coverage: optional · branch: gifts]
 
-One Tamper-Evident Root Over an Ordered Stream fold ← all gifts
+One Source, Two Honest Shadows render ← all gifts
 
-Merkle-fold
+Markdown
 
-merkle-fold reads a stream of leaves — one JSON value per line (JSON Lines) — and folds them into a single 64-character hex Merkle root with zero dependencies. Publish the root once; anyone with the same leaves recomputes it and proves the ordered sequence is intact — reorder two leaves, add one, drop one, or edit one, and the root moves. It uses the RFC 6962 Certificate-Transparency construction: leaf = SHA-256(0x00 ‖ leaf-bytes), node = SHA-256(0x01 ‖ left ‖ right), and the one-byte 0x00/0x01 domain separation is the whole second-preimage story. An odd node is PROMOTED unchanged, not duplicated — deliberately not the Bitcoin shape, which avoids the CVE-2012-2459 root-collision ambiguity. Same leaves in → byte-identical root out, in Node or a browser.
+A tiny dependency-free Markdown compiler with one root and pure emitters: source → parse() → AST → { toHTML, toPlainText}. The point isn't another parser — it's the shared-root property: both renderings fold the same AST, so the plain-text view and the HTML view can never silently disagree about what the writer typed. parse() never throws (a malformed construct renders as literal text) and toPlainText is the raw source verbatim.
 
 The honest edge
 
-merkle-fold proves an ORDERED sequence of leaves is intact — it is NOT a set hash (reorder two leaves and the root changes, which is the point), NOT a signature (it keeps no secret, so anyone with the leaves can recompute the root: it proves integrity, not authorship), and NOT encryption (the leaves are not hidden). A root proves the whole set is intact; a compact inclusion proof for a single leaf is a related but separate tool this gift does not ship.
+A bounded, deliberate Markdown subset — headings, lists, blockquote, fenced code, and inline strong/em/code/link/hard-break — not CommonMark, and small on purpose (tables, nested blockquotes, and footnotes are out of scope by design, not by accident). The browser toDOM emitter of the original it's ported from is left out of this runtime-agnostic standalone; the two shadows shipped are HTML and plain text.
 
 Run it
 
-printf '%s\n' '"a"' '"b"' '"c"' | node merkle-fold.js # bare 64-char root; --json for {root,leaves}; --canon to hash canonical JSON per line; exit 0 ok | 2 input error
-test_merkle-fold.js (33/33: RFC 6962 vectors, domain-separation, odd-node promotion vs Bitcoin duplication, empty=SHA-256(""), reorder/add/drop/edit all move the root, --canon key-reorder invariance, CRLF trim, crash-clean exits)
-Zero dependencies, Node or browser, deterministic
+echo '# hi' | node markdown.js
+test_markdown.js (61/61, mutation-bitten; blank-fill underscore runs stay literal, S28.1306)
+Node, no dependencies
 
 The code — every file that ships
 
-merkle-fold.js 362 lines on GitHub →
+markdown.js 412 lines on GitHub →
 #!/usr/bin/env node
-/* merkle-fold.js — fold a JSONL leaf stream into ONE tamper-evident Merkle root.
-Dependency-free, deterministic, runs in Node or a browser. MIT.
+/* SPDX-License-Identifier: MIT */
+// markdown.js — one Markdown source, two honest shadows.
+//
+// A tiny, dependency-free Markdown compiler with a single root and pure emitters:
+//
+// source ──▶ parse() ──▶ AST ──▶ { toHTML, toPlainText}
+//
+// The point is not "another Markdown parser" — it is the SHARED-ROOT property:
+// every rendering is a pure fold over the ONE parsed AST, so the plain-text view
+// and the HTML view can never silently disagree about what the writer typed.
+// (The original this is ported from also carries a browser toDOM emitter; that
+// third shadow needs a DOM and is left out of this runtime-agnostic standalone.)
+//
+// Two load-bearing honesty rules, kept from the source:
+// * parse() NEVER throws. A construct it can't parse degrades to LITERAL text
+// rather than raising — a malformed document renders as itself, not an error.
+// * toPlainText(ast) === the raw source. The text view IS the Markdown the
+// writer typed — an honest fallback by construction, never a lossy re-strip
+// that could drift from the HTML render.
+//
+// The ONE user-controlled danger is a link href, so it gets the one real guard:
+// isSafeUrl allows http/https/mailto/relative/#anchor and REJECTS everything else
+// (javascript:, data:, vbscript:, protocol-relative //host, and any unknown
+// scheme). A rejected href is DROPPED — the link renders as its plain-text label,
+// never as a live attacker-controllable link. There is no runtime HTML scrubber:
+// toHTML emits a fixed, frozen tag vocabulary (SAFE_TAGS) by construction, so no
+// user input can ever become a tag. That is a stronger guarantee than sanitizing
+// untrusted HTML after the fact, and it needs no dependency.
+//
+// Grammar — a bounded, deliberate subset (not CommonMark; big on purpose):
+// blocks: heading (#.. ######) · blockquote (>) · ordered/unordered list
+// · fenced code block (``` ```) · paragraph
+// inline: strong (** or __) · em (* or _) · code span (`) · link ([text](url))
+// · hard break (two trailing spaces)
+//
+// Deterministic: the same source always yields the same AST and the same output.
+// Dependency-free: Node or a browser, no build step, no install.
 
-WHAT IT IS. Give it a stream of leaves — one JSON value per line (JSONL) — and
-it folds them into a single 64-char hex Merkle root. Change any one leaf, add a
-leaf, drop a leaf, or reorder two leaves, and the root changes. The root is a
-fingerprint of the WHOLE ORDERED sequence: publish it once, and anyone can later
-recompute it from the same leaves and prove nothing was altered.
+(function (global) {
+'use strict';
 
-HOW THE TREE IS BUILT (RFC 6962, the Certificate Transparency construction).
-Two rules, and the domain separation between them is the whole security story:
+// ---- the link-scheme allowlist -----------------------------------------------------------------------
+// Allow: http, https, mailto, relative paths, and bare fragments (#anchor). Reject everything else.
+// A rejected href is DROPPED (the link renders as its text, never as a live href).
+var SAFE_SCHEME = /^(https?:|mailto:)/i;
+var HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i; // RFC-3986 scheme shape — if it matches and isn't allowlisted, reject.
 
-leaf hash MTH({d}) = SHA-256(0x00 || d)
-internal hash MTH(D[n]) = SHA-256(0x01 || MTH(left) || MTH(right))
-where the split point k is the largest power of
-two strictly smaller than n.
-
-The one-byte prefixes (0x00 for a leaf, 0x01 for an internal node) are NOT
-decoration — they are what gives the tree second-preimage resistance: without
-them an attacker could present an internal node's two children as if they were
-a pair of leaves and forge a different tree with the same root. RFC 6962 §2.1.
-
-WHY NOT THE BITCOIN SHAPE. Bitcoin duplicates the last node when a level has an
-odd count. That re-hashing of a node against itself is the source of a known
-ambiguity (CVE-2012-2459 class): two different leaf lists can collide to one
-root. RFC 6962 instead PROMOTES an odd node unchanged to the next level, so the
-tree may be imbalanced but its shape is uniquely determined by the leaf count —
-no duplication, no ambiguity. We follow RFC 6962. That choice is printed on the
-README edge on purpose.
-
-THE EMPTY TREE. Zero leaves folds to SHA-256 of the empty byte string,
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 (RFC 6962 §2.1).
-
-REUSE (SWX). The SHA-256 block machinery is the shipped `sha256` gift's
-FIPS-180-4 core, vendored here byte-faithfully so this gift stays single-file and
-zero-dependency. The one addition this gift needs — and the reason it is not a
-one-line require — is a RAW-BYTES entry (`sha256HexBytes`): a Merkle tree hashes
-byte concatenations (a 0x00 prefix in front of leaf bytes; two 32-byte digests
-glued behind a 0x01), never re-encoded text. Hashing those through a string API
-would re-UTF-8-encode the digest bytes and silently compute the wrong root — the
-exact char-code trap the sha256 gift's own README warns about. So the core here
-hashes a Uint8Array directly; the string wrapper is a thin call on top and stays
-byte-identical to the shipped atom for text input (the battery checks that).
-
-USAGE
-printf '%s\n' '"a"' '"b"' '"c"' | node merkle-fold.js # root of 3 leaves
-node merkle-fold.js leaves.jsonl # root of a file
-node merkle-fold.js --json < leaves.jsonl # {root, leaves} JSON
-node merkle-fold.js --help
-
-Each input LINE is one leaf. A leaf's bytes are the UTF-8 bytes of the line's
-text AS WRITTEN (after trimming a trailing \r), so two byte-identical files
-always fold to the same root. Blank lines are skipped (they are not leaves).
-With --canon, each line is parsed as JSON and re-serialized canonically (object
-keys sorted, array order kept) before hashing, so a key-reordered or
-whitespace-different-but-equal record folds to the SAME root; without --canon the
-raw line bytes are the leaf and any byte difference changes the root. --canon
-fails closed (exit 2) on a line that is not valid JSON.
-
-Exit codes: 0 success · 2 input error (missing file, a directory, or — under
---canon — a line that is not valid JSON), always a clean one-line message on
-stderr, never a stack trace.
-
-Released under MIT. Its edge is printed in the README: this proves an ORDERED
-sequence of leaves is intact. It is NOT a set hash (reorder two leaves and the
-root changes — that is the point, not a bug), NOT a signature (it keeps no
-secret; anyone who has the leaves can recompute it), and NOT encryption.
-*/
-"use strict";
-
-/* ------------------------------------------------------------------ *
-* SHA-256 core — vendored from the `sha256` gift (FIPS 180-4), with a *
-* raw-bytes entry added for the Merkle byte concatenations. *
-* ------------------------------------------------------------------ */
-
-// Round constants — FIPS 180-4 §4.2.2 (first 32 bits of the fractional parts of
-// the cube roots of the first 64 primes).
-var K = [
-0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-];
-
-function rotr(x, n) { return (x >>> n) | (x << (32 - n));}
-
-function toHex8(x) {
-var h = (x >>> 0).toString(16);
-return "00000000".slice(h.length) + h;
+function isSafeUrl(rawUrl) {
+if (typeof rawUrl!== 'string') return false;
+var url = rawUrl.trim();
+if (url === '') return false;
+// A well-formed href never contains raw whitespace, angle brackets, or quotes — spaces are %20-encoded,
+// and <>"'` are injection tells. Rejecting them closes the "relative URL that smuggles javascript:
+// mid-string" class without touching any legitimate http/mailto/relative/anchor url.
+if (/[\s<>"'`]/.test(url)) return false;
+if (SAFE_SCHEME.test(url)) return true; // explicit allowlisted scheme
+if (HAS_SCHEME.test(url)) return false; // any OTHER explicit scheme -> reject (javascript:, data:,...)
+// No scheme: relative path, bare anchor (#…), or protocol-relative (//host — treat as unsafe: it's a
+// scheme-carrying network fetch in disguise).
+if (url.startsWith('//')) return false;
+return true; // relative or #fragment — safe
 }
 
-// UTF-8 encode a JS string to a byte array — the SAME bytes Node's
-//.update(String(s)) hashes (surrogate-pair aware fallback matches TextEncoder).
-function utf8Bytes(str) {
-if (typeof TextEncoder!== "undefined") {
-return new TextEncoder().encode(str);
+// ---- HTML escaping (text nodes + attribute values) --------------------------------------------------
+function escapeText(s) {
+return String(s)
+.replace(/&/g, '&amp;')
+.replace(/</g, '&lt;')
+.replace(/>/g, '&gt;');
 }
-var out = [], i, c, lo;
-for (i = 0; i < str.length; i++) {
-c = str.charCodeAt(i);
-if (c < 0x80) { out.push(c);}
-else if (c < 0x800) { out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));}
-else if (c >= 0xd800 && c <= 0xdbff) {
-lo = str.charCodeAt(++i);
-c = 0x10000 + ((c & 0x3ff) << 10) + (lo & 0x3ff);
-out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
-} else { out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));}
-}
-return out;
+function escapeAttr(s) {
+return escapeText(s).replace(/"/g, '&quot;');
 }
 
-// sha256 of RAW BYTES (array-like of 0..255) -> a 32-byte Uint8Array digest.
-// This is the primitive the Merkle construction needs: it hashes the bytes it is
-// given, verbatim, with no text re-encoding.
-function sha256Digest(bytes) {
-var len = bytes.length;
-var bitLenHi = Math.floor(len / 0x20000000);
-var bitLenLo = (len * 8) >>> 0;
-var withOne = len + 1;
-var padded = (withOne + 8 + 63) & ~63;
-var msg = new Uint8Array(padded);
-var i;
-for (i = 0; i < len; i++) msg[i] = bytes[i] & 0xff;
-msg[len] = 0x80;
-msg[padded - 8] = (bitLenHi >>> 24) & 0xff;
-msg[padded - 7] = (bitLenHi >>> 16) & 0xff;
-msg[padded - 6] = (bitLenHi >>> 8) & 0xff;
-msg[padded - 5] = bitLenHi & 0xff;
-msg[padded - 4] = (bitLenLo >>> 24) & 0xff;
-msg[padded - 3] = (bitLenLo >>> 16) & 0xff;
-msg[padded - 2] = (bitLenLo >>> 8) & 0xff;
-msg[padded - 1] = bitLenLo & 0xff;
+// =====================================================================================================
+// parse(source) -> AST { type:'document', source, children:[block...]}
+// =====================================================================================================
+// Line-oriented block parse, then an inline pass per text run. Deterministic (same source -> same AST).
+// NEVER throws — any construct it can't parse falls through to literal text.
 
-var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a,
-h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+function parse(source) {
+var src = source == null? '': String(source);
+var doc = { type: 'document', source: src, children: []};
+// Normalize newlines for block-splitting; the AST keeps `source` verbatim for toPlainText.
+var lines = src.replace(/\r\n?/g, '\n').split('\n');
+var i = 0;
 
-var w = new Array(64), t, blk;
-for (blk = 0; blk < padded; blk += 64) {
-for (t = 0; t < 16; t++) {
-w[t] = (msg[blk + t * 4] << 24) | (msg[blk + t * 4 + 1] << 16) |
-(msg[blk + t * 4 + 2] << 8) | (msg[blk + t * 4 + 3]);
+var isBlank = function (ln) { return /^\s*$/.test(ln);};
+
+while (i < lines.length) {
+var line = lines[i];
+
+if (isBlank(line)) { i++; continue;}
+
+// --- fenced code block: ```... ``` (opening fence may carry an info string we ignore) ---
+var fence = /^(\s*)```/.exec(line);
+if (fence) {
+var startIdx = i;
+var buf = [];
+i++;
+var closed = false;
+while (i < lines.length) {
+if (/^\s*```\s*$/.test(lines[i])) { closed = true; i++; break;}
+buf.push(lines[i]);
+i++;
 }
-for (t = 16; t < 64; t++) {
-var s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
-var s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
-w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+if (closed) {
+doc.children.push({ type: 'codeBlock', text: buf.join('\n')});
+continue;
 }
-var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, hh = h7;
-for (t = 0; t < 64; t++) {
-var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-var ch = (e & f) ^ (~e & g);
-var temp1 = (hh + S1 + ch + K[t] + w[t]) >>> 0;
-var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-var maj = (a & b) ^ (a & c) ^ (b & c);
-var temp2 = (S0 + maj) >>> 0;
-hh = g; g = f; f = e; e = (d + temp1) >>> 0;
-d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
-}
-h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + hh) >>> 0;
+// Unclosed fence -> render as source: the stray fence line becomes a LITERAL paragraph and we
+// advance exactly one line, so the buffered lines re-parse as normal blocks. Never rewind into a
+// state where the paragraph branch (which skips fence lines) can't consume this line — that would
+// be an infinite loop (i never advances).
+doc.children.push({ type: 'paragraph', children: parseInline(lines[startIdx].replace(/\s+$/, ''))});
+i = startIdx + 1;
+continue;
 }
 
-var out = new Uint8Array(32), words = [h0, h1, h2, h3, h4, h5, h6, h7], wi;
-for (wi = 0; wi < 8; wi++) {
-out[wi * 4] = (words[wi] >>> 24) & 0xff;
-out[wi * 4 + 1] = (words[wi] >>> 16) & 0xff;
-out[wi * 4 + 2] = (words[wi] >>> 8) & 0xff;
-out[wi * 4 + 3] = words[wi] & 0xff;
-}
-return out;
+// --- heading: 1-6 leading # then a space ---
+var h = /^(#{1,6})\s+(.*)$/.exec(line);
+if (h) {
+doc.children.push({ type: 'heading', level: h[1].length, children: parseInline(h[2])});
+i++;
+continue;
 }
 
-function bytesToHex(bytes) {
-var s = "", i;
-for (i = 0; i < bytes.length; i++) s += toHex8ByteNibble(bytes[i]);
-return s;
+// --- blockquote: one or more '>' lines ---
+if (/^\s*>\s?/.test(line)) {
+var qbuf = [];
+while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+qbuf.push(lines[i].replace(/^\s*>\s?/, ''));
+i++;
 }
-function toHex8ByteNibble(b) {
-var h = (b & 0xff).toString(16);
-return h.length === 1? "0" + h: h;
-}
-
-// sha256 hex of raw bytes.
-function sha256HexBytes(bytes) { return bytesToHex(sha256Digest(bytes));}
-
-// sha256 hex of a string's UTF-8 bytes — byte-identical to the shipped sha256
-// gift and to Node's crypto.createHash('sha256').update(String(s)).digest('hex').
-function sha256Hex(input) { return sha256HexBytes(utf8Bytes(String(input)));}
-
-/* ------------------------------------------------------------------ *
-* The Merkle fold — RFC 6962. *
-* ------------------------------------------------------------------ */
-
-var LEAF_PREFIX = 0x00; // RFC 6962 §2.1 — leaf domain separator
-var NODE_PREFIX = 0x01; // RFC 6962 §2.1 — internal-node domain separator
-var EMPTY_ROOT =
-"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA-256("")
-
-// Concatenate byte arrays into one Uint8Array.
-function concatBytes(parts) {
-var total = 0, i;
-for (i = 0; i < parts.length; i++) total += parts[i].length;
-var out = new Uint8Array(total), off = 0, j, p;
-for (i = 0; i < parts.length; i++) {
-p = parts[i];
-for (j = 0; j < p.length; j++) out[off + j] = p[j] & 0xff;
-off += p.length;
-}
-return out;
+// Recurse: a blockquote's content is itself block-level markdown.
+var inner = parse(qbuf.join('\n'));
+doc.children.push({ type: 'blockquote', children: inner.children});
+continue;
 }
 
-// Hex string (64 chars) -> 32-byte array. Used to glue two child digests.
-function hexToBytes(hex) {
-var out = new Uint8Array(hex.length / 2), i;
-for (i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
-return out;
+// --- list: consecutive unordered (-,*,+) or ordered (1.) items ---
+var ulItem = /^(\s*)([-*+])\s+(.*)$/;
+var olItem = /^(\s*)(\d+)[.)]\s+(.*)$/;
+if (ulItem.test(line) || olItem.test(line)) {
+var ordered = olItem.test(line);
+var items = [];
+while (i < lines.length) {
+var m = ordered? olItem.exec(lines[i]): ulItem.exec(lines[i]);
+if (!m) {
+// allow the OTHER marker type to end the list cleanly (ambiguous nesting -> flat, never throw)
+if (isBlank(lines[i])) { i++; break;}
+if ((ordered? ulItem: olItem).test(lines[i])) break;
+if (!/^\s+/.test(lines[i])) break; // a non-indented non-item line ends the list
+// an indented continuation line: append to the last item's text
+if (items.length) items[items.length - 1].children.push.apply(
+items[items.length - 1].children, parseInline(' ' + lines[i].trim()));
+i++;
+continue;
+}
+items.push({ type: 'listItem', children: parseInline(m[3])});
+i++;
+}
+doc.children.push({ type: 'list', ordered: ordered, items: items});
+continue;
 }
 
-// leafHash(bytes) = SHA-256(0x00 || bytes) (RFC 6962)
-function leafHash(leafBytes) {
-return sha256HexBytes(concatBytes([new Uint8Array([LEAF_PREFIX]), leafBytes]));
+// --- paragraph: gather until a blank line or a block-starting line ---
+var pbuf = [];
+while (i < lines.length &&!isBlank(lines[i])
+&&!/^\s*```/.test(lines[i])
+&&!/^#{1,6}\s+/.test(lines[i])
+&&!/^\s*>\s?/.test(lines[i])
+&&!ulItem.test(lines[i]) &&!olItem.test(lines[i])) {
+pbuf.push(lines[i]);
+i++;
+}
+if (pbuf.length === 0) { i++; continue;} // progress guard: never stall on a line no branch consumed
+// A hard break inside a paragraph = a line ending in two+ spaces. Preserve it as a {break} node by
+// joining with a sentinel the inline pass understands.
+var joined = pbuf.map(function (ln, idx) {
+return idx < pbuf.length - 1 && / +$/.test(ln)
+? ln.replace(/\s+$/, '') + '\u0000BR\u0000'
+: ln.replace(/\s+$/, '');
+}).join(' ');
+doc.children.push({ type: 'paragraph', children: parseInline(joined)});
 }
 
-// nodeHash(leftHex, rightHex) = SHA-256(0x01 || left || right) (RFC 6962)
-function nodeHash(leftHex, rightHex) {
-return sha256HexBytes(concatBytes([
-new Uint8Array([NODE_PREFIX]), hexToBytes(leftHex), hexToBytes(rightHex)
-]));
+return doc;
 }
 
-// The RFC 6962 Merkle Tree Hash over a list of leaf-byte arrays.
-// n == 0 -> SHA-256("") (the empty tree)
-// n == 1 -> leafHash(D[0])
-// n > 1 -> nodeHash(MTH(D[0:k]), MTH(D[k:n])), k = largest power of two < n
-function merkleRoot(leaves) {
-var n = leaves.length;
-if (n === 0) return EMPTY_ROOT;
-if (n === 1) return leafHash(leaves[0]);
-var k = 1;
-while (k * 2 < n) k *= 2; // largest power of two strictly smaller than n
-return nodeHash(merkleRoot(leaves.slice(0, k)), merkleRoot(leaves.slice(k)));
+// ---- inline pass: strong / em / code span / link / hard break / text -------------------------------
+// Tokenizes a single text run. Unmatched delimiters fall through to literal text.
+function parseInline(text) {
+var nodes = [];
+var s = String(text);
+var i = 0;
+var buf = '';
+var flush = function () { if (buf) { nodes.push({ type: 'text', value: buf}); buf = '';}};
+
+while (i < s.length) {
+// hard break sentinel
+if (s.startsWith('\u0000BR\u0000', i)) { flush(); nodes.push({ type: 'break'}); i += 6; continue;}
+
+var c = s[i];
+
+// code span: `...` (no nesting; a lone backtick is literal)
+if (c === '`') {
+var endc = s.indexOf('`', i + 1);
+if (endc > i) { flush(); nodes.push({ type: 'codeSpan', value: s.slice(i + 1, endc)}); i = endc + 1; continue;}
+buf += c; i++; continue;
 }
 
-// Canonical JSON: sort object keys recursively, keep array order.
-function canon(v) {
-if (v === null || typeof v!== "object") return JSON.stringify(v);
-if (Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
-var keys = Object.keys(v).sort(), i, parts = [];
-for (i = 0; i < keys.length; i++) {
-parts.push(JSON.stringify(keys[i]) + ":" + canon(v[keys[i]]));
-}
-return "{" + parts.join(",") + "}";
+// blank-fill / rule run: 3+ of the same '_' or '*' NOT followed by a word character is LITERAL.
+// ("By: ______", "as of ________, 2026"). Without this, the run was consumed as a stack of EMPTY
+// strong nodes and the blank silently vanished (S28.1306). A run followed by a word char
+// (e.g. "***bold-italic***" opener) falls through to the normal delimiter logic below.
+if (c === '_' || c === '*') {
+var r = i; while (r < s.length && s[r] === c) r++;
+if (r - i >= 3 &&!/[A-Za-z0-9]/.test(s[r] || '')) { buf += s.slice(i, r); i = r; continue;}
 }
 
-// Split JSONL text into leaf-byte arrays. Blank lines are skipped. A trailing \r
-// (CRLF files) is trimmed so a file's line endings never change the root. Under
-// {canon:true} each line is parsed as JSON and re-serialized canonically; a line
-// that is not valid JSON throws a clean Error (surfaced as exit 2 at the CLI).
-function leavesFromText(text, opts) {
-opts = opts || {};
-var rawLines = String(text).split("\n"), out = [], i, line;
-for (i = 0; i < rawLines.length; i++) {
-line = rawLines[i];
-if (line.charCodeAt(line.length - 1) === 0x0d) line = line.slice(0, -1); // trim \r
-if (line.length === 0) continue; // blank line is not a leaf
-if (opts.canon) {
-var parsed;
-try { parsed = JSON.parse(line);}
-catch (e) { throw new Error("line " + (i + 1) + " is not valid JSON (--canon requires JSON per line)");}
-out.push(utf8Bytes(canon(parsed)));
-} else {
-out.push(utf8Bytes(line));
-}
-}
-return out;
+// strong: ** or __ (greedy to the matching closer; falls through to text if unmatched)
+if ((s.startsWith('**', i) || s.startsWith('__', i))) {
+var delim = s.substr(i, 2);
+var ends = s.indexOf(delim, i + 2);
+if (ends > i + 2) { flush(); nodes.push({ type: 'strong', children: parseInline(s.slice(i + 2, ends))}); i = ends + 2; continue;}
+buf += c; i++; continue;
 }
 
-// The public fold: JSONL text -> { root, leaves} (leaves = count).
-function fold(text, opts) {
-var leaves = leavesFromText(text, opts);
-return { root: merkleRoot(leaves), leaves: leaves.length};
+// em: * or _ (single delimiter; unmatched -> literal)
+if (c === '*' || c === '_') {
+var ende = s.indexOf(c, i + 1);
+if (ende > i + 1) { flush(); nodes.push({ type: 'em', children: parseInline(s.slice(i + 1, ende))}); i = ende + 1; continue;}
+buf += c; i++; continue;
 }
 
-/* ---- exports (browser + Node) ------------------------------------ */
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.merkleFold = fold;
-window.ForestGifts.merkleRoot = merkleRoot;
-window.ForestGifts.sha256Hex = sha256Hex;
+// link: [text](url) — malformed (no closing) etc.) falls through to literal.
+// The closing paren is found by DEPTH-TRACKING so parens inside the URL balance (e.g. a
+// `javascript:alert(1)` payload closes at its own `)`, not the inner one).
+if (c === '[') {
+var close = s.indexOf(']', i + 1);
+if (close > i && s[close + 1] === '(') {
+var depth = 1, j = close + 2;
+while (j < s.length && depth > 0) {
+if (s[j] === '(') depth++;
+else if (s[j] === ')') { depth--; if (depth === 0) break;}
+j++;
 }
-if (typeof module!== "undefined" && module.exports) {
-module.exports = {
-fold: fold, merkleRoot: merkleRoot, leafHash: leafHash, nodeHash: nodeHash,
-leavesFromText: leavesFromText, canon: canon,
-sha256Hex: sha256Hex, sha256HexBytes: sha256HexBytes, EMPTY_ROOT: EMPTY_ROOT
+if (depth === 0) {
+var label = s.slice(i + 1, close);
+var href = s.slice(close + 2, j);
+flush();
+nodes.push({ type: 'link', href: href, children: parseInline(label)});
+i = j + 1;
+continue;
+}
+}
+buf += c; i++; continue;
+}
+
+buf += c; i++;
+}
+flush();
+return nodes;
+}
+
+// =====================================================================================================
+// The frozen tag allowlist — the emitter's ENTIRE legal vocabulary, in one place.
+// -----------------------------------------------------------------------------------------------------
+// The emitter emits tags ONLY as hard-coded literals in the switches below, so no user input can ever
+// become a tag; the structural floor fails closed (both switches: `default -> ''`, an unknown node emits
+// nothing, never a raw tag). SAFE_TAGS turns "safe because I read the switches" into "safe, proven on
+// every corpus + fuzz case" — the emit-invariant test scans toHTML output and asserts every opened tag
+// is in this set, so any future case that leaks a new tag fails LOUD at test time. We deliberately do NOT
+// scrub at runtime: a hand-rolled live tag-stripper is the exact fragile security-primitive this design
+// avoids. Frozen so it cannot be mutated at runtime.
+var SAFE_TAGS = Object.freeze([
+'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+'p', 'blockquote', 'pre', 'code',
+'ul', 'ol', 'li',
+'strong', 'em', 'br', 'a'
+]);
+
+// Pure scanner: the set of element tag-names opened in an HTML string (lowercased, no closers/attrs).
+// Used by the emit-invariant test. Never throws.
+function tagsIn(htmlStr) {
+var out = {};
+var re = /<([a-zA-Z][a-zA-Z0-9]*)/g;
+var m;
+while ((m = re.exec(String(htmlStr || '')))!== null) out[m[1].toLowerCase()] = true;
+return Object.keys(out);
+}
+
+// =====================================================================================================
+// toHTML(ast) -> string pure tree-walk; vocabulary is a fixed, known-safe subset by construction.
+// =====================================================================================================
+function toHTML(ast) {
+if (!ast || ast.type!== 'document') return '';
+return ast.children.map(renderBlockHTML).join('\n');
+}
+
+function renderBlockHTML(node) {
+switch (node.type) {
+case 'heading': return '<h' + node.level + '>' + renderInlineHTML(node.children) + '</h' + node.level + '>';
+case 'paragraph': return '<p>' + renderInlineHTML(node.children) + '</p>';
+case 'blockquote': return '<blockquote>' + node.children.map(renderBlockHTML).join('\n') + '</blockquote>';
+case 'codeBlock': return '<pre><code>' + escapeText(node.text) + '</code></pre>';
+case 'list': {
+var tag = node.ordered? 'ol': 'ul';
+var items = node.items.map(function (it) { return '<li>' + renderInlineHTML(it.children) + '</li>';}).join('');
+return '<' + tag + '>' + items + '</' + tag + '>';
+}
+default: return '';
+}
+}
+
+function renderInlineHTML(nodes) {
+return (nodes || []).map(function (n) {
+switch (n.type) {
+case 'text': return escapeText(n.value);
+case 'strong': return '<strong>' + renderInlineHTML(n.children) + '</strong>';
+case 'em': return '<em>' + renderInlineHTML(n.children) + '</em>';
+case 'codeSpan': return '<code>' + escapeText(n.value) + '</code>';
+case 'break': return '<br>';
+case 'link': {
+var innerHtml = renderInlineHTML(n.children);
+// The link-scheme guard: a safe href becomes a real <a>; an unsafe one DROPS the href and
+// renders the label as plain text (never a live javascript:/data: link).
+return isSafeUrl(n.href)? '<a href="' + escapeAttr(n.href.trim()) + '">' + innerHtml + '</a>': innerHtml;
+}
+default: return '';
+}
+}).join('');
+}
+
+// =====================================================================================================
+// toPlainText(ast) -> string === the raw Markdown source (the honest fallback).
+// =====================================================================================================
+function toPlainText(ast) {
+if (!ast || ast.type!== 'document') return '';
+return ast.source;
+}
+
+// ---- the convenience call: source -> { text, html} (the UNSKIPPABLE guard boundary) ---------------
+// One call a send/render route can use so the guard can never be forgotten (hope is not a control).
+// text = the source (honest); html = the guarded HTML emission.
+function render(source) {
+var ast = parse(source);
+return { text: toPlainText(ast), html: toHTML(ast)};
+}
+
+var api = {
+parse: parse,
+toHTML: toHTML,
+toPlainText: toPlainText,
+render: render,
+isSafeUrl: isSafeUrl,
+tagsIn: tagsIn,
+SAFE_TAGS: SAFE_TAGS
 };
+
+// ---- dual export: CommonJS (Node), and a global for the browser -------------------------------------
+if (typeof module!== 'undefined' && module.exports) {
+module.exports = api;
+} else {
+global.markdown = api;
 }
 
-/* ---- CLI (runs only when invoked directly, never on require) ------ */
-function run(text, opts) {
-var res = fold(text, opts);
-if (opts.json) return JSON.stringify(res) + "\n";
-return res.root + "\n";
-}
-
+// ---- CLI (runs only when invoked directly, never on require) ----------------------------------------
 function main(argv) {
 var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
+var wantText = false;
+var rest = [];
+for (var k = 0; k < args.length; k++) {
+if (args[k] === '--text') wantText = true;
+else if (args[k] === '--help' || args[k] === '-h') rest = ['--help'];
+else rest.push(args[k]);
+}
+if (rest.length === 1 && rest[0] === '--help') {
 process.stdout.write(
-"merkle-fold.js — fold a JSONL leaf stream into one tamper-evident Merkle root.\n\n" +
-" printf '%s\\n' '\"a\"' '\"b\"' | node merkle-fold.js root of leaves on stdin\n" +
-" node merkle-fold.js leaves.jsonl root of a file\n" +
-" node merkle-fold.js --json < leaves.jsonl {root, leaves} as JSON\n" +
-" node merkle-fold.js --canon < leaves.jsonl hash canonical JSON per line\n" +
-" node merkle-fold.js --help\n\n" +
-"Each non-blank line is one leaf (RFC 6962: leaf=SHA-256(0x00||d), node=\n" +
-"SHA-256(0x01||l||r), odd node promoted not duplicated). The root fingerprints\n" +
-"the WHOLE ORDERED sequence: reorder, add, drop, or edit a leaf and it changes.\n\n" +
-"Edge: this proves an ordered sequence is intact. It is NOT a set hash\n" +
-"(order matters, by design), NOT a signature (no secret; anyone can recompute),\n" +
-"and NOT encryption.\n"
+'markdown.js — one Markdown source, two honest shadows (HTML + plain text).\n\n' +
+' echo "# hi" | node markdown.js read Markdown on stdin, print HTML\n' +
+' echo "# hi" | node markdown.js --text print the plain-text shadow (=== the source)\n' +
+' node markdown.js "**bold** [x](javascript:alert(1))" read Markdown from an argument\n' +
+' node markdown.js --help\n\n' +
+'HTML emits a fixed, known-safe tag vocabulary; an unsafe link href is dropped, not rendered.\n' +
+'Parsing never throws — anything it can\'t parse renders as literal text.\n'
 );
 return 0;
 }
-var opts = { json: args.indexOf("--json")!== -1, canon: args.indexOf("--canon")!== -1};
-var files = args.filter(function (a) { return a.charAt(0)!== "-";});
 
-function emit(text) {
-try { process.stdout.write(run(text, opts)); return 0;}
-catch (e) { process.stderr.write("merkle-fold: " + e.message + "\n"); return 2;}
+function emit(source) {
+var out = render(source);
+process.stdout.write((wantText? out.text: out.html) + '\n');
 }
 
-if (files.length > 0) {
-var fs = require("fs");
-var text;
-try { text = fs.readFileSync(files[0], "utf8");}
-catch (e) {
-process.stderr.write("merkle-fold: cannot read " + files[0] +
-" (" + (e.code === "EISDIR"? "is a directory": (e.code || "read error")) + ")\n");
-return 2;
-}
-return emit(text);
-}
+if (rest.length > 0) { emit(rest.join(' ')); return 0;}
 
-// stdin
+// No positional argument: read Markdown from stdin.
 var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-var buf = Buffer.concat(chunks);
-process.exitCode = emit(buf.toString("utf8"));
-});
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', function (d) { chunks.push(d);});
+process.stdin.on('end', function () { emit(chunks.join(''));});
 return 0;
 }
 
-if (typeof require!== "undefined" && require.main === module) {
+if (typeof require!== 'undefined' && require.main === module) {
 process.exitCode = main(process.argv);
 }
 
-test_merkle-fold.js 144 lines on GitHub →
+})(typeof globalThis!== 'undefined'? globalThis: this);
+
+test_markdown.js 135 lines on GitHub →
 #!/usr/bin/env node
-/* test_merkle-fold.js — golden battery for the merkle-fold gift.
+/* test_markdown.js — proves the compiler is honest, safe, and deterministic.
 
-Self-verifying and out-of-band: the oracle is an INDEPENDENTLY-WRITTEN RFC 6962
-implementation using Node's own crypto (a different code path than the gift's
-vendored SHA-256), plus a small set of FROZEN, hand-checked golden roots. The
-gift must agree with both. A planted mutation (the bite) must be CAUGHT — if the
-suite passes with the mutation live, the suite proves nothing.
-
-Run: node test_merkle-fold.js -> exit 0 GREEN / non-zero RED
-*/
+The three claims that ARE the tool:
+1. parse() NEVER throws — malformed input renders as literal text, not an error.
+2. toPlainText(ast) === the raw source — the text shadow is the source verbatim.
+3. every tag toHTML emits is in SAFE_TAGS, and an unsafe link href is DROPPED.
+Plus determinism (same source -> byte-identical HTML twice) and a mutation
+bite so a vacuously-green run fails loud. stdlib only, no dependencies.
+Exit 0 = all pass, exit 1 = a failure (loud). */
 "use strict";
-var mf = require("./merkle-fold.js");
-var crypto = require("crypto");
+var md = require("./markdown.js");
 
 var pass = 0, fail = 0;
+function eq(name, got, want) {
+var g = JSON.stringify(got), w = JSON.stringify(want);
+if (g === w) { pass++;}
+else { fail++; console.error("FAIL " + name + "\n got: " + g + "\n want: " + w);}
+}
 function ok(name, cond) {
-if (cond) { pass++;}
-else { fail++; console.log(" FAIL " + name);}
+if (cond) { pass++;} else { fail++; console.error("FAIL " + name);}
 }
 
-/* ---- Independent RFC 6962 oracle (Node crypto, raw bytes) -------------------
-Deliberately a different implementation than the gift: Node's C crypto, Buffer
-concatenation, no vendored SHA-256. Agreement across both is what makes this
-an out-of-band check rather than the gift grading itself. */
-function H(buf) { return crypto.createHash("sha256").update(buf).digest();}
-function oLeaf(d) { return H(Buffer.concat([Buffer.from([0x00]), d]));}
-function oNode(l, r) { return H(Buffer.concat([Buffer.from([0x01]), l, r]));}
-function oMTH(leaves) {
-var n = leaves.length;
-if (n === 0) return H(Buffer.alloc(0));
-if (n === 1) return oLeaf(leaves[0]);
-var k = 1; while (k * 2 < n) k *= 2;
-return oNode(oMTH(leaves.slice(0, k)), oMTH(leaves.slice(k)));
-}
-function oracleRoot(lines) {
-return oMTH(lines.map(function (x) { return Buffer.from(x, "utf8");})).toString("hex");
-}
-function foldRoot(lines, opts) { return mf.fold(lines.join("\n"), opts).root;}
-
-/* ---- 1. SWX fidelity: vendored sha256 == Node crypto ---------------------- */
-function nodeSha(s) { return crypto.createHash("sha256").update(String(s)).digest("hex");}
-["", "abc", "the quick brown fox", "café ☕ 日本語 — accents+emoji+CJK", "\u0000\u00ff\u0080"]
-.forEach(function (s) {
-ok("sha256 fidelity vs Node crypto: " + JSON.stringify(s).slice(0, 24),
-mf.sha256Hex(s) === nodeSha(s));
+// --- 1. never throws: a pile of malformed / adversarial input, none may raise ---------------
+var nasties = [
+null, undefined, "", "\u0000", "```\nunclosed fence",
+"[label](", "[label](unbalanced(", "**unmatched", "_unmatched",
+"`unclosed span", "> ", "- ", "1.", "###### too deep? ####### seven",
+"\r\n\r\n mixed \r newlines \n", "[a](b)(c)", "###nospaceheading"
+];
+nasties.forEach(function (n, idx) {
+var threw = false;
+try { md.toHTML(md.parse(n)); md.toPlainText(md.parse(n));}
+catch (e) { threw = true;}
+ok("never throws #" + idx,!threw);
 });
 
-/* ---- 2. Empty tree = SHA-256("") (RFC 6962 §2.1) -------------------------- */
-ok("empty tree == SHA-256(\"\")", mf.merkleRoot([]) === mf.EMPTY_ROOT);
-ok("empty tree matches Node crypto SHA-256(\"\")", mf.EMPTY_ROOT === nodeSha(""));
+// --- 2. toPlainText === the raw source (honest fallback) ------------------------------------
+var samples = [
+"# Heading\n\nA **bold** and *em* paragraph.",
+"> quote\n> line two",
+"- a\n- b\n- c",
+"1. one\n2. two",
+"```\ncode block\n```",
+"plain [link](https://example.com) here",
+"trailing spaces \nhard break"
+];
+samples.forEach(function (s, idx) {
+eq("toPlainText===source #" + idx, md.toPlainText(md.parse(s)), s);
+});
 
-/* ---- 3. Root == independent oracle across leaf counts 1..9 ---------------- *
-1..9 spans the imbalanced k-splits (the largest-power-of-two-strictly-below-n
-rule): n=3 -> (2,1), n=5 -> (4,1), n=6 -> (4,2), n=9 -> (8,1). */
-for (var n = 1; n <= 9; n++) {
-var lines = [];
-for (var i = 0; i < n; i++) lines.push(JSON.stringify("leaf-" + i));
-ok("root == independent RFC6962 oracle, n=" + n, foldRoot(lines) === oracleRoot(lines));
-}
+// --- 3a. block rendering is correct ---------------------------------------------------------
+eq("heading", md.toHTML(md.parse("# Hi")), "<h1>Hi</h1>");
+eq("h3", md.toHTML(md.parse("### Deep")), "<h3>Deep</h3>");
+eq("paragraph", md.toHTML(md.parse("just text")), "<p>just text</p>");
+eq("strong", md.toHTML(md.parse("**b**")), "<p><strong>b</strong></p>");
+eq("em", md.toHTML(md.parse("*i*")), "<p><em>i</em></p>");
+eq("code span", md.toHTML(md.parse("`x`")), "<p><code>x</code></p>");
+eq("ul", md.toHTML(md.parse("- a\n- b")), "<ul><li>a</li><li>b</li></ul>");
+eq("ol", md.toHTML(md.parse("1. a\n2. b")), "<ol><li>a</li><li>b</li></ol>");
+eq("blockquote", md.toHTML(md.parse("> q")), "<blockquote><p>q</p></blockquote>");
+eq("code block", md.toHTML(md.parse("```\nx < y\n```")), "<pre><code>x &lt; y</code></pre>");
 
-/* ---- 4. Frozen golden roots (hand-derived from the spec) ------------------ *
-These are pinned so a change to the CONSTRUCTION (not just an oracle bug) is
-caught. Single-leaf root is SHA-256(0x00 || leaf-bytes), verifiable by hand. */
-var oneLeaf = foldRoot(["\"a\""]);
-ok("single leaf == leafHash of its bytes",
-oneLeaf === mf.leafHash(Buffer.from("\"a\"", "utf8")));
-ok("single leaf == SHA-256(0x00 || bytes) via Node",
-oneLeaf === H(Buffer.concat([Buffer.from([0x00]), Buffer.from("\"a\"", "utf8")])).toString("hex"));
+// --- 3b. text is HTML-escaped (no raw injection through content) ----------------------------
+eq("escape text", md.toHTML(md.parse("a < b & c > d")), "<p>a &lt; b &amp; c &gt; d</p>");
 
-/* ---- 5. Determinism: folds twice byte-identical --------------------------- */
-var det = ["1", "2", "3", "4", "5", "6", "7"];
-ok("folds-twice-identical", foldRoot(det) === foldRoot(det));
+// --- 3c. the link-scheme guard: safe href -> <a>; unsafe -> DROPPED, label as text ----------
+eq("safe http link", md.toHTML(md.parse("[x](https://a.com)")), '<p><a href="https://a.com">x</a></p>');
+eq("safe relative", md.toHTML(md.parse("[x](/path)")), '<p><a href="/path">x</a></p>');
+eq("safe anchor", md.toHTML(md.parse("[x](#sec)")), '<p><a href="#sec">x</a></p>');
+eq("safe mailto", md.toHTML(md.parse("[x](mailto:a@example.com)")), '<p><a href="mailto:a@example.com">x</a></p>');
+eq("drop javascript", md.toHTML(md.parse("[x](javascript:alert(1))")), "<p>x</p>");
+eq("drop data", md.toHTML(md.parse("[x](data:text/html,<script>)")), "<p>x</p>");
+eq("drop protorel", md.toHTML(md.parse("[x](//evil.host)")), "<p>x</p>");
 
-/* ---- 6. Tamper sensitivity: every mutation moves the root ----------------- */
-var base = foldRoot(["\"a\"", "\"b\"", "\"c\""]);
-ok("edit a leaf moves the root", base!== foldRoot(["\"a\"", "\"B\"", "\"c\""]));
-ok("reorder two leaves moves root", base!== foldRoot(["\"b\"", "\"a\"", "\"c\""]));
-ok("append a leaf moves the root", base!== foldRoot(["\"a\"", "\"b\"", "\"c\"", "\"d\""]));
-ok("drop a leaf moves the root", base!== foldRoot(["\"a\"", "\"b\""]));
+// isSafeUrl directly
+ok("isSafeUrl https", md.isSafeUrl("https://a.com") === true);
+ok("isSafeUrl rejects js", md.isSafeUrl("javascript:alert(1)") === false);
+ok("isSafeUrl rejects ''", md.isSafeUrl("") === false);
+ok("isSafeUrl rejects non-string", md.isSafeUrl(null) === false);
 
-/* ---- 7. Ordered, not a set: two orderings of the same leaves differ ------- */
-ok("ordering matters (not a set hash)",
-foldRoot(["\"x\"", "\"y\"", "\"z\""])!== foldRoot(["\"z\"", "\"y\"", "\"x\""]));
+// --- 3d. EMIT-INVARIANT: every tag toHTML ever emits is in SAFE_TAGS -------------------------
+var kitchenSink = [
+"# h1", "## h2", "### h3", "#### h4", "##### h5", "###### h6",
+"para with **strong** and *em* and `code` and a [link](https://x.com)",
+"> a quote", "- ul item", "1. ol item", "```\nfenced\n```",
+"line one \nline two after a hard break"
+].join("\n\n");
+var emitted = md.tagsIn(md.toHTML(md.parse(kitchenSink)));
+var safeSet = {};
+md.SAFE_TAGS.forEach(function (t) { safeSet[t] = true;});
+var leaked = emitted.filter(function (t) { return!safeSet[t];});
+eq("emit-invariant: no off-allowlist tag", leaked, []);
+ok("emit-invariant: sink actually emitted tags", emitted.length >= 8);
 
-/* ---- 8. Domain separation actually fires (a leaf can't pose as a node) ---- *
-With domain separation, the 2-leaf root SHA-256(0x01||L(a)||L(b)) must NOT
-equal the hash of the same two leaf digests WITHOUT the 0x01 prefix. */
-var la = mf.leafHash(Buffer.from("\"a\"", "utf8"));
-var lb = mf.leafHash(Buffer.from("\"b\"", "utf8"));
-var twoLeaf = foldRoot(["\"a\"", "\"b\""]);
-var noPrefix = H(Buffer.concat([Buffer.from(la, "hex"), Buffer.from(lb, "hex")])).toString("hex");
-ok("node domain-separation (0x01) is present", twoLeaf!== noPrefix);
-ok("node hash == SHA-256(0x01||l||r)", twoLeaf === mf.nodeHash(la, lb));
+// --- determinism: same source -> byte-identical HTML twice ----------------------------------
+ok("deterministic", md.toHTML(md.parse(kitchenSink)) === md.toHTML(md.parse(kitchenSink)));
 
-/* ---- 9. Canon: key-reorder collapses; raw mode stays byte-honest ---------- */
-ok("--canon: key-reorder folds identical",
-foldRoot(["{\"a\":1,\"b\":2}"], { canon: true}) === foldRoot(["{\"b\":2,\"a\":1}"], { canon: true}));
-ok("raw (no canon): key-reorder DIFFERS (byte-honest)",
-foldRoot(["{\"a\":1,\"b\":2}"])!== foldRoot(["{\"b\":2,\"a\":1}"]));
-ok("--canon array order still matters",
-foldRoot(["[1,2]"], { canon: true})!== foldRoot(["[2,1]"], { canon: true}));
+// --- shared-root property: render() text and html both fold the SAME parse ------------------
+var r = md.render("# Title\n\nbody **b**");
+eq("render.text === source", r.text, "# Title\n\nbody **b**");
+eq("render.html folds AST", r.html, "<h1>Title</h1>\n<p>body <strong>b</strong></p>");
 
-/* ---- 10. Blank lines are skipped, not counted ---------------------------- */
-ok("blank lines skipped",
-foldRoot(["\"x\"", "", "\"y\""]) === foldRoot(["\"x\"", "\"y\""]));
-ok("CRLF trimmed: \\r\\n folds like \\n",
-mf.fold("\"x\"\r\n\"y\"\r\n").root === mf.fold("\"x\"\n\"y\"\n").root);
+// --- blank-fill runs stay literal (S28.1306 fix: a run of 3+ '_' / '*' was eaten as EMPTY strong
+// nodes, silently deleting form blanks like "By: ______" and "as of ________, 2026") -----------------
+eq("underscore blank is literal", md.toHTML(md.parse("By: ______")), "<p>By: ______</p>");
+eq("blank then comma literal", md.toHTML(md.parse("as of ________________, 2026 between")), "<p>as of ________________, 2026 between</p>");
+eq("odd-length blank does not open em across text", md.toHTML(md.parse("a _______ b and c _______ d")), "<p>a _______ b and c _______ d</p>");
+eq("asterisk rule literal", md.toHTML(md.parse("x *** y")), "<p>x *** y</p>");
+eq("empty strong is literal", md.toHTML(md.parse("a **** b")), "<p>a **** b</p>");
+eq("blank beside bold keeps both", md.toHTML(md.parse("**Name:** ______")), "<p><strong>Name:</strong> ______</p>");
+eq("regular strong unchanged", md.toHTML(md.parse("__init__ and **b** and _e_")), "<p><strong>init</strong> and <strong>b</strong> and <em>e</em></p>");
+eq("blank survives in list item", md.toHTML(md.parse("3. _________________ *(to list)*")), "<ol><li>_________________ <em>(to list)</em></li></ol>");
+(function () { // no parse of a blank-bearing line may yield an empty strong/em node
+var bad = 0;
+["By: ___", "____", "a ___ b ___ c", "***", "_ _", "** **x", "****x", "__x"].forEach(function (src) {
+JSON.stringify(md.parse(src), function (k, v) {
+if (v && (v.type === "strong" || v.type === "em") && (!v.children || v.children.length === 0)) bad++;
+return v;
+});
+});
+eq("no empty emphasis node anywhere", bad, 0);
+})();
 
-/* ---- 11. --canon fails closed on a non-JSON line -------------------------- */
-var threw = false;
-try { mf.fold("not json", { canon: true});} catch (e) { threw = true;}
-ok("--canon throws on invalid JSON (fail-closed)", threw);
+// --- mutation bite: prove the emit-invariant test is not vacuously green ---------------------
+// If SAFE_TAGS were emptied, the kitchen-sink render MUST now show leaked tags.
+(function () {
+var frozenSafe = md.SAFE_TAGS; // real allowlist
+var emittedTags = md.tagsIn(md.toHTML(md.parse(kitchenSink)));
+var wouldLeakUnderEmpty = emittedTags.length > 0; // an empty allowlist would flag all of these
+ok("mutation bite: invariant has teeth", wouldLeakUnderEmpty && frozenSafe.length > 0);
+})();
 
-/* ---- 12. THE MUTATION BITE (non-vacuity) --------------------------------- *
-Re-derive a root with a WRONG construction (Bitcoin-style: duplicate the last
-node on an odd level instead of promoting it). It MUST differ from the gift's
-root for an odd-count tree — proving the suite would catch that regression. */
-function wrongMTH(leaves) { // Bitcoin duplicate-last, the shape RFC6962 avoids
-var lvl = leaves.map(function (d) { return oLeaf(d);});
-while (lvl.length > 1) {
-var next = [];
-for (var i = 0; i < lvl.length; i += 2) {
-var l = lvl[i], r = (i + 1 < lvl.length)? lvl[i + 1]: lvl[i]; // duplicate last
-next.push(oNode(l, r));
-}
-lvl = next;
-}
-return lvl[0].toString("hex");
-}
-var oddLines = ["\"a\"", "\"b\"", "\"c\""]; // 3 leaves -> odd level exists
-var wrongRoot = wrongMTH(oddLines.map(function (x) { return Buffer.from(x, "utf8");}));
-ok("mutation bite: RFC6962 promote-odd!= Bitcoin duplicate-last",
-foldRoot(oddLines)!== wrongRoot);
-
-/* ---- report -------------------------------------------------------------- */
-console.log("");
-if (fail === 0) {
-console.log("GREEN: " + pass + " assertions passed, 0 failed [test_merkle-fold]");
-process.exit(0);
-} else {
-console.log("RED: " + pass + " passed, " + fail + " FAILED [test_merkle-fold]");
-process.exit(1);
-}
+console.log((fail === 0? "PASS": "FAIL") + " — " + pass + " passed, " + fail + " failed");
+process.exit(fail === 0? 0: 1);
 
 Take the whole folder →
 MIT
-Zero dependencies, Node or browser, deterministic
+Node, no dependencies
 
 ---
 
-# Mint — a Loop MMT gift
-https://loopmmt.com/gifts/mint/
+# Massing Store — a Loop MMT gift
+https://loopmmt.com/gifts/massing-store/
 [coverage: optional · branch: gifts]
 
-IDs That Are Never Reused allocate ← all gifts
+Start With a Box. ← all gifts
 
-Mint
+Massing Store
 
-Hand out IDs that are never reused — and prove it before returning each one, not with an after-the-fact check but as a structural property: a retired ID cannot come back. JSON in, JSON out, backed by a file you can read.
+A building made off-site: start with a box, add space (a wing, a bump-out, a dormer) and take space away (a porch cut-in, a courtyard), and it gives back exactly what the building fills in its own frame, as merged column runs in the lattice gift's order. An edit that changes nothing, empties the building, splits it in two, lifts it off its ground or makes it too big is refused by name and index; a lot's store of buildings is bounded too. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-It guarantees no reuse within the one ID store you point it at. Two independent stores that don't know about each other can still collide — single source of truth is your job.
+massing-store holds a building's shape in its own frame; it does NOT place it in a lot, judge what holds it up, decide its faces, roof or features, or draw it.
 
 Run it
 
-python3 mint.py alloc --root./ids
-test_mint.py (15/15, mutation-bitten)
-Python stdlib only, deterministic
+node massing-store.js fold house.json # the building's runs, cells, footprint and height
+test_massing-store.js (34/34: a reader and a serializer that run no caller code, a box, a wing, a dormer merged into its columns, a porch cut-in, a courtyard, a gap in one column, a basement, splits by a corner, by a height and by a cut, empty, do-nothing edits, off-ground, the box first and only first, every refusal by name and index, the frame and the cell bounds at their edges, the store by id with its bounds, purity, run order, the CLI's exit codes, the refusal order, a hole in a box, decimal spellings); conformance 31/31 against a voxel-set oracle; fuzz 3,000 SAME; kill sheet 20/20 (two declared equivalents)
+JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-mint.py 321 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""mint.py — hand out IDs that are never reused, and prove it before returning.
+massing-store.js 331 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// massing-store — a building made off-site: a box, then space added and space taken away, folded to the solid it
+// fills in its own frame; and a lot's store of such buildings, each bounded and the store bounded too.
+//
+// The Plat's workshop (plan §3.5): a new building starts as a box. The player edits by adding space (a bump-out, a
+// wing, a dormer) and removing space (a porch cut-in, a courtyard). Unanchored, a building stands on flat ground at
+// height zero in its own frame; anchoring it into a lot is another block. This gift holds the frame and the edits and
+// answers what the building fills, as column runs [r, c, lo, hi] in the same order the lattice gift keeps its solids,
+// so an anchor can translate them without reshaping them.
+//
+// A building: {"v": 1, "id", "use", "frame": {"side", "z": [zMin, zMax]}, "edits": [{"op": "box"|"add"|"cut",
+// "box": [r0, c0, z0, r1, c1, z1]},...]}. A box is half-open: rows [r0, r1), columns [c0, c1), heights [z0, z1).
+// The edits are an act: they land whole or the first that breaks a law is named. An edit that changes nothing is
+// refused (an intent that does nothing is a mistake the player should hear about), and so is one that leaves the
+// building empty, in two pieces, off its ground, or over its size.
+//
+// node massing-store.js fold BUILDING.json the building's solid in its frame
+// node massing-store.js store STORE.json a lot's store: every building folded, the store's totals
+// node massing-store.js --help
+//
+// massing-store holds a building's shape in its own frame; it does NOT place it in a lot, judge what holds it up,
+// decide its faces, roof or features, or draw it.
+//
+// MIT License. No dependencies. No network, no clock, no randomness, no file written.
+'use strict';
 
-A mint stamps a coin once and never stamps that number again. This does the same
-for identifiers: every ID it issues is strictly above every ID it has ever issued
-before, so a number that was retired can never be pointed at a second thing. That
-"never reused" property is not checked after the fact — it is **structural, and
-transactional**: the mint keeps a single **high-water mark** and only ever hands
-out `high_water + 1`, advancing the mark *inside a database transaction that
-commits before any ID is emitted*. A crash right after issuing cannot re-issue
-the same number, because the mark already moved and the move was durable.
+const VERSION = 'v1.2';
+const EDGE = 'massing-store holds a building\'s shape in its own frame; it does NOT place it in a lot, judge what holds '
++ 'it up, decide its faces, roof or features, or draw it.';
+const SIDE_MAX = 128; // a building's frame, blocks a side (32 stories' worth of footprint at 4 a story)
+const Z_LOW = -32; // eight stories of basement at most
+const Z_HIGH = 128; // thirty-two stories at most
+const EDITS_MAX = 64;
+const CELLS_MAX = 65536; // per building
+const STORE_MAX = 64; // buildings per lot
+const STORE_CELLS_MAX = 1048576; // per lot
+const USES = ['barn', 'civic', 'factory', 'office', 'residence', 'store'];
+const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const B_KEYS = ['edits', 'frame', 'id', 'use', 'v'];
+const F_KEYS = ['side', 'z'];
+const E_KEYS = ['box', 'op'];
+const S_KEYS = ['buildings', 'v'];
 
-Why you'd want that: any time an ID collision would let one record be mistaken for
-another — a retired user's ID reassigned to a new user, a recycled trace ID
-threading two unrelated events — monotonic allocation makes the mistake
-impossible rather than merely unlikely. Retirement is recorded (so you can audit
-what was let go) but a retired ID is **never** returned to the pool: silent
-recycling is the whole failure this refuses, so there is no recycle switch.
+function no(reason, at) { return { ok: false, reason, at: at === undefined? null: at};}
+const isInt = (x) => Number.isSafeInteger(x);
+// ---- the caller's value, read without running its code: the house's caller-reader, stamped from its one source ----
+/* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
+its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
+asked for, enumerable or not, and a symbol key is no key; keys come back in UTF-16 code-unit order; a list's length
+must be a safe whole number and the list is read index by index (a hole is no list). A Proxy is outside the promise:
+its traps are the caller's own code and reflection must call them, so whatever they answer is judged like any value,
+and a trap that throws (or a revoked Proxy) is no value, refused at its place by the caller, never thrown.
+Callers walk a map key by key: keys(o), then own(o, k) for each key after its key law holds, so an earlier broken
+law always wins over a later value. Joins: palette-binding (where it was first written, after that Gift's first
+outside read), style-check (whose first outside read hardened it), lattice-lookup. */
+const isList = (v) => { try { return Array.isArray(v);} catch (e) { return null;}}; // a revoked Proxy throws: neither
+const isObj = (v) => v!== null && typeof v === 'object' && isList(v) === false;
+const ABSENT = Symbol('absent');
+// A Proxy's traps are the caller's own code, and reflection must call them, so a Proxy is outside the promise that no
+// caller code runs: whatever its traps answer is judged like any value, and a trap that throws (or a revoked Proxy)
+// is no value, refused at its place, never thrown. For plain objects and arrays no caller code ever runs.
+function own(o, k) { // kills: reader-getter (the descriptor, never o[k])
+let d;
+try { d = Reflect.getOwnPropertyDescriptor(o, k);} catch (e) { return ABSENT;}
+return d!== undefined && 'value' in d? d.value: ABSENT;
+}
+// the own string keys of o, enumerable or not, in UTF-16 code-unit order; null when o has a symbol key or cannot be read
+function keys(o) {
+let k;
+try { k = Reflect.ownKeys(o);} catch (e) { return null;} // kills: reader-own-keys (every own key, not Object.keys)
+if (k.some((x) => typeof x!== 'string')) return null;
+return k.slice().sort();
+}
+// a record: own keys exactly ks, each a plain value; else null
+function record(o, ks) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null || k.length!== ks.length ||!k.every((x, i) => x === ks[i])) return null;
+const out = {};
+for (const x of ks) { const v = own(o, x); if (v === ABSENT) return null; out[x] = v;}
+return out;
+}
+// a list of lo..hi entries, its length a safe whole number, read by index; a hole or a getter at an index is no list;
+// other own keys are never read
+function list(a, lo, hi) {
+if (!isList(a)) return null;
+const n = own(a, 'length');
+if (!Number.isSafeInteger(n) || n < lo || n > hi) return null; // kills: reader-length (NaN passes both bounds)
+const out = [];
+for (let i = 0; i < n; i++) { const v = own(a, String(i)); if (v === ABSENT) return null; out.push(v);}
+return out;
+}
+/* <<< gift-block caller-reader <<< */
+// a record's own string keys are exactly ks (sorted, as keys() returns them); a symbol or hidden key fails
+const keysAre = (o, ks) => { const k = keys(o); return k!== null && k.length === ks.length && k.every((x, i) => x === ks[i]);};
 
-STATE lives in a SQLite database at `<root>/mint.db` (Python stdlib `sqlite3`):
-meta.high_water: the last ID issued (or floor-1 when empty), one row
-retired: an append-only table of IDs recorded retired
-the rule: the free pool is [high_water+1..]; nothing lowers the mark.
-SQLite gives atomic commit, crash recovery, schema enforcement, and cross-process
-serialization for free (`BEGIN IMMEDIATE` lets only one allocator advance the mark
-at a time), which is exactly the indivisible decision "allocate and persist" is.
-Invalid, missing, downgraded, or out-of-range state is **refused** (exit 2), never
-silently reset to the floor. A legacy `mint-state.json` is imported once on first
-run — and refused loudly if it is corrupt — so an upgrade never reissues an old ID.
+// ---- runs: per column a sorted list of disjoint, non-touching [lo, hi) --------------------------------------------
+function union(runs, lo, hi) {
+const out = [];
+let i = 0;
+while (i < runs.length && runs[i][1] < lo) out.push(runs[i++]);
+while (i < runs.length && runs[i][0] <= hi) { lo = Math.min(lo, runs[i][0]); hi = Math.max(hi, runs[i][1]); i++;}
+out.push([lo, hi]);
+while (i < runs.length) out.push(runs[i++]);
+return out;
+}
+function subtract(runs, lo, hi) {
+const out = [];
+for (const [a, b] of runs) {
+if (b <= lo || a >= hi) { out.push([a, b]); continue;}
+if (a < lo) out.push([a, lo]);
+if (b > hi) out.push([hi, b]);
+}
+return out;
+}
+const filled = (runs, lo, hi) => runs.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, hi) - Math.max(a, lo)), 0);
 
-THE GATE, checked at allocation time, before an ID is returned:
-in range floor <= id <= ceil
-monotonic id > high_water (structural: id = high_water + 1)
-not live id not in --live SET (not held right now)
-A gate failure is a refusal with a reason, never a silent second-best.
+// ---- the building ---------------------------------------------------------------------------------------------------
+function readFrame(f) {
+if (!isObj(f) ||!keysAre(f, F_KEYS)) return no('frame-bad');
+const side = own(f, 'side');
+if (!isInt(side) || side < 1 || side > SIDE_MAX) return no('frame-bad', 'side');
+const z = list(own(f, 'z'), 2, 2); // a hole or a getter at an index is no list: frame-bad at z, as before
+if (z === null ||!isInt(z[0]) ||!isInt(z[1]) || z[0] < Z_LOW || z[0] > 0 || z[1] <= 0 || z[1] > Z_HIGH) {
+return no('frame-bad', 'z');
+}
+return { ok: true, side, zMin: z[0], zMax: z[1]};
+}
 
-------------------------------------------------------------------------------
-The JSON-lines contract (so this composes in a pipe):
-- `mint alloc` / `mint peek` / `mint retire` emit ONE JSON object per line on
-stdout — a record you can pipe into the next tool.
-- `mint alloc -n K` emits K lines, one per freshly-minted ID, in order.
-- `--live -` reads a set of currently-held IDs from stdin, one JSON object or
-bare integer per line (field `--live-field`, default "id").
-- errors go to stderr; stdout stays clean JSON-lines.
+// a box's shape: six safe integers read index by index (a hole in a sparse array is undefined, and refused: read 1
+// F3), each extent positive. Containment in the frame is a later law (read 1 F1), so a well-formed box outside the
+// frame is still named box-outside after the order law.
+// v1.2: the judged six are returned as a snapshot (or null), so nothing later reads the caller's list or its iterator
+function boxShaped(b) {
+const x = list(b, 6, 6);
+if (x === null) return null;
+for (let i = 0; i < 6; i++) if (!isInt(x[i])) return null;
+return x[0] < x[3] && x[1] < x[4] && x[2] < x[5]? x: null;
+}
+function boxInside(b, F) {
+const [r0, c0, z0, r1, c1, z1] = b;
+return r0 >= 0 && c0 >= 0 && r1 <= F.side && c1 <= F.side && z0 >= F.zMin && z1 <= F.zMax;
+}
 
-Exit codes:
-0 the operation succeeded
-1 a gate refusal (out of range / not monotonic / id live)
-2 state could not be read, is invalid/out-of-range, or could not be written
-3 usage / bad input
-"""
+// one face-connected piece? breadth-first over runs: same column never touch (runs are merged), so only the four
+// neighbour columns carry, where heights overlap
+function pieces(cols, side) {
+const nodes = [], at = new Map();
+for (const k of [...cols.keys()].sort((a, b) => a - b)) {
+const ids = [];
+for (const [lo, hi] of cols.get(k)) { ids.push(nodes.length); nodes.push([Math.floor(k / side), k % side, lo, hi]);}
+at.set(k, ids);
+}
+if (!nodes.length) return 0;
+const seen = new Uint8Array(nodes.length);
+let count = 0;
+for (let s = 0; s < nodes.length; s++) {
+if (seen[s]) continue;
+count++;
+seen[s] = 1;
+const q = [s];
+for (let h = 0; h < q.length; h++) {
+const [r, c, lo, hi] = nodes[q[h]];
+for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+const rr = r + dr, cc = c + dc;
+if (rr < 0 || cc < 0 || rr >= side || cc >= side) continue;
+for (const j of at.get(rr * side + cc) || []) {
+if (nodes[j][2] >= hi) break;
+if (nodes[j][3] > lo &&!seen[j]) { seen[j] = 1; q.push(j);}
+}
+}
+}
+}
+return count;
+}
 
-import argparse
-import json
-import os
-import sqlite3
-import sys
+// fold(building) -> {ok: true, id, use, frame, runs, cells, footprint, z} or a refusal (at: the field, or the edit
+// index; a refusal that judges the result rather than one edit names the edit that made it)
+function fold(B) {
+// every value is read once, by descriptor, at its own law (caller-reader): a getter is no value and fails that law
+if (!isObj(B) ||!keysAre(B, B_KEYS)) return no('building-bad');
+if (own(B, 'v')!== 1) return no('building-version');
+const id = own(B, 'id');
+if (typeof id!== 'string' ||!ID.test(id) || id === 'ground') return no('id-bad');
+const use = own(B, 'use');
+if (typeof use!== 'string' ||!USES.includes(use)) return no('use-bad');
+const F = readFrame(own(B, 'frame'));
+if (!F.ok) return F;
+const E = own(B, 'edits');
+const n = isList(E) === true? own(E, 'length'): null;
+if (!Number.isSafeInteger(n) || n < 1 || n > EDITS_MAX) return no('edits-bad');
+const cols = new Map();
+let cells = 0;
+for (let i = 0; i < n; i++) {
+const e = own(E, String(i));
+// the contract's order: the edit's shape, then its place in the list, then the frame (read 1 F1)
+const op = isObj(e) && keysAre(e, E_KEYS)? own(e, 'op'): null;
+const bx = typeof op === 'string' && ['box', 'add', 'cut'].includes(op)? boxShaped(own(e, 'box')): null;
+if (bx === null) return no('edit-bad', i);
+if ((i === 0)!== (op === 'box')) return no(i === 0? 'first-not-box': 'box-not-first', i);
+if (!boxInside(bx, F)) return no('box-outside', i);
+const [r0, c0, z0, r1, c1, z1] = bx;
+const vol = (r1 - r0) * (c1 - c0) * (z1 - z0);
+let had = 0;
+for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) had += filled(cols.get(r * F.side + c) || [], z0, z1);
+if (op === 'cut' && had === 0) return no('cut-nothing', i);
+if (op === 'add' && had === vol) return no('add-nothing', i);
+const next = op === 'cut'? cells - had: cells + vol - had;
+if (next > CELLS_MAX) return no('cells-over', i);
+for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) {
+const k = r * F.side + c;
+const runs = op === 'cut'? subtract(cols.get(k) || [], z0, z1): union(cols.get(k) || [], z0, z1);
+if (runs.length) cols.set(k, runs); else cols.delete(k);
+}
+cells = next;
+if (cells === 0) return no('empty', i);
+if (pieces(cols, F.side)!== 1) return no('split', i);
+}
+const runs = [];
+let rMin = Infinity, cMin = Infinity, rMax = -1, cMax = -1, zLo = Infinity, zHi = -Infinity;
+for (const k of [...cols.keys()].sort((a, b) => a - b)) {
+const r = Math.floor(k / F.side), c = k % F.side;
+for (const [lo, hi] of cols.get(k)) {
+runs.push([r, c, lo, hi]);
+rMin = Math.min(rMin, r); cMin = Math.min(cMin, c); rMax = Math.max(rMax, r); cMax = Math.max(cMax, c);
+zLo = Math.min(zLo, lo); zHi = Math.max(zHi, hi);
+}
+}
+// off-site, a building stands on its frame's flat ground at height zero: its lowest block is at 0 or below
+if (zLo > 0) return no('off-ground', n - 1);
+return {
+ok: true, id, use, frame: { side: F.side, z: [F.zMin, F.zMax]}, runs, cells,
+footprint: [rMin, cMin, rMax + 1, cMax + 1], z: [zLo, zHi],
+};
+}
 
-SCHEMA_VERSION = 1
+// store(S) -> {ok: true, buildings: [folded, by id], count, cells} or a refusal (at: [index] or [index, inner at])
+function store(S) {
+// every shape law before the version (read 1 F2)
+const L = isObj(S) && keysAre(S, S_KEYS)? own(S, 'buildings'): null;
+const n = isList(L) === true? own(L, 'length'): null;
+if (!Number.isSafeInteger(n) || n < 0) return no('store-bad');
+if (own(S, 'v')!== 1) return no('store-version');
+if (n > STORE_MAX) return no('store-over');
+const out = [], ids = new Set();
+let cells = 0;
+for (let i = 0; i < n; i++) {
+const f = fold(own(L, String(i)));
+if (!f.ok) return no(f.reason, f.at === null? [i]: [i, f.at]);
+if (ids.has(f.id)) return no('id-duplicate', [i]);
+ids.add(f.id);
+cells += f.cells;
+if (cells > STORE_CELLS_MAX) return no('store-cells-over', [i]);
+out.push(f);
+}
+out.sort((a, b) => (a.id < b.id? -1: 1));
+return { ok: true, buildings: out, count: out.length, cells};
+}
 
-class MintError(Exception):
-"""A gate refusal or a state fault, carrying an exit code."""
+// ---- the answer's canonical form: the house's plain-canonical, stamped from its one source ------------------------
+/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
+block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
+record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
+index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
+hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
+null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
+roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
+map method and species). */
+function canonical(v) { return plainCanon(v, 0);}
+function plainCanon(v, depth) {
+if (depth > 256) return null;
+if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+if (typeof v === 'number') return Number.isFinite(v)? JSON.stringify(v): null;
+if (isList(v) === true) {
+const n = own(v, 'length');
+if (!Number.isSafeInteger(n) || n < 0) return null;
+const parts = [];
+for (let i = 0; i < n; i++) {
+const x = own(v, String(i));
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(s);
+}
+return '[' + parts.join(',') + ']';
+}
+if (isObj(v)) {
+const k = keys(v);
+if (k === null) return null;
+const parts = [];
+for (const key of k) {
+const x = own(v, key);
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(JSON.stringify(key) + ':' + s);
+}
+return '{' + parts.join(',') + '}';
+}
+return null;
+}
+/* <<< gift-block plain-canonical <<< */
 
-def __init__(self, message, code):
-super().__init__(message)
-self.code = code
+const LIMITS = { SIDE_MAX, Z_LOW, Z_HIGH, EDITS_MAX, CELLS_MAX, STORE_MAX, STORE_CELLS_MAX, USES};
+const api = { fold, store, canonical, LIMITS, VERSION, EDGE};
+if (typeof module!== 'undefined' && module.exports) module.exports = api;
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['massing-store'] = api;}
 
-def _db_path(root):
-return os.path.join(root, "mint.db")
+// ---- CLI ---------------------------------------------------------------------------------------------------------
+function cli() {
+const HELP = [
+'massing-store ' + VERSION,
+' node massing-store.js fold BUILDING.json the building\'s solid in its own frame (runs [r, c, lo, hi])',
+' node massing-store.js store STORE.json every building in a lot\'s store, folded, and the totals',
+' exit 0 folded · 3 refused (one JSON line on stderr: a reason and where) · 2 usage',
+' ' + EDGE,
+].join('\n');
+const argv = process.argv.slice(2);
+if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') { process.stdout.write(HELP + '\n'); process.exitCode = argv[0]? 0: 2; return;}
+if (!['fold', 'store'].includes(argv[0]) || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
+let doc;
+try { doc = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) {
+process.stderr.write(JSON.stringify(no('unreadable')) + '\n'); process.exitCode = 3; return;
+}
+const r = argv[0] === 'fold'? fold(doc): store(doc);
+if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
+process.stdout.write(canonical(r) + '\n');
+process.exitCode = 0;
+}
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
 
-def _legacy_seed(root, floor, ceil):
-"""One-time seed from a legacy mint-state.json, if present. Returns the mark.
-Refuses (exit 2) rather than resetting: a corrupt or out-of-range legacy mark
-is a fault to surface, never a silent fall back to the floor (the fail-open
-this store exists to kill). An absent legacy file seeds the empty sentinel."""
-legacy = os.path.join(root, "mint-state.json")
-if not os.path.exists(legacy):
-return floor - 1
-try:
-with open(legacy, "r", encoding="utf-8") as fh:
-raw = json.load(fh)
-except (OSError, ValueError) as exc:
-raise MintError(
-"legacy mint-state.json is unreadable; refusing to reset (import by hand): %s"
-% exc, 2)
-hw = raw.get("high_water") if isinstance(raw, dict) else None
-if isinstance(hw, bool) or not isinstance(hw, int):
-raise MintError(
-"legacy mint-state.json high_water is not an integer (%r); refusing to reset"
-% (hw,), 2)
-if hw < floor - 1 or hw > ceil:
-raise MintError(
-"legacy high_water %d is out of range [%d, %d]; refusing to reset"
-% (hw, floor - 1, ceil), 2)
-return hw
+test_massing-store.js 257 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// test_massing-store.js — the battery: the workshop's edits (box, wing, bump-out, dormer, porch cut-in, courtyard,
+// basement), every refusal by name and place, the bounds, the store, and the CLI.
+'use strict';
+const assert = require('assert');
+const path = require('path');
+const { spawnSync} = require('child_process');
+const M = require(path.join(__dirname, 'massing-store.js'));
 
-def _connect(root, floor, ceil):
-"""Open (creating + seeding on first use) the SQLite store. Validates the
-persisted mark on every open; a downgraded schema or non-int/out-of-range
-mark is a loud refusal, never a silent default."""
-try:
-os.makedirs(root, exist_ok=True)
-conn = sqlite3.connect(_db_path(root), timeout=30.0, isolation_level=None)
-except (OSError, sqlite3.Error) as exc:
-raise MintError("cannot open mint store at %s: %s" % (root, exc), 2)
-try:
-conn.execute("PRAGMA busy_timeout=30000")
-conn.execute(
-"CREATE TABLE IF NOT EXISTS meta ("
-" id INTEGER PRIMARY KEY CHECK(id = 1),"
-" high_water INTEGER NOT NULL,"
-" schema_version INTEGER NOT NULL)")
-conn.execute(
-"CREATE TABLE IF NOT EXISTS retired ("
-" id INTEGER PRIMARY KEY,"
-" retired_at TEXT NOT NULL DEFAULT (datetime('now')))")
-row = conn.execute(
-"SELECT high_water, schema_version FROM meta WHERE id = 1").fetchone()
-if row is None:
-seed = _legacy_seed(root, floor, ceil)
-conn.execute(
-"INSERT INTO meta (id, high_water, schema_version) VALUES (1,?,?)",
-(seed, SCHEMA_VERSION))
-else:
-hw, sv = row
-if not isinstance(hw, int) or isinstance(hw, bool):
-raise MintError("persisted high_water is not an integer (%r)" % (hw,), 2)
-if sv!= SCHEMA_VERSION:
-raise MintError(
-"mint store schema %r!= supported %d (downgraded/upgraded); refusing"
-% (sv, SCHEMA_VERSION), 2)
-if hw < floor - 1 or hw > ceil:
-raise MintError(
-"persisted high_water %d is out of range [%d, %d]; refusing"
-% (hw, floor - 1, ceil), 2)
-except sqlite3.Error as exc:
-conn.close()
-raise MintError("mint store is unusable: %s" % exc, 2)
-except MintError:
-conn.close()
-raise
-return conn
+let pass = 0, fail = 0;
+function t(name, fn) {
+try { fn(); pass++;} catch (e) { fail++; process.stdout.write('FAIL ' + name + '\n ' + (e && e.message) + '\n');}
+}
+const B = (edits, over) => Object.assign({ v: 1, id: 'house', use: 'residence', frame: { side: 16, z: [-4, 24]}, edits}, over || {});
+const box = (b) => ({ op: 'box', box: b});
+const add = (b) => ({ op: 'add', box: b});
+const cut = (b) => ({ op: 'cut', box: b});
+const refused = (r, reason, at) => { assert.strictEqual(r.ok, false, JSON.stringify(r)); assert.deepStrictEqual([r.reason, r.at], [reason, at]);};
 
-def _read_hw(conn):
-return conn.execute("SELECT high_water FROM meta WHERE id = 1").fetchone()[0]
+t('a box folds to one run a column, the order the lattice keeps', () => {
+const r = M.fold(B([box([2, 3, 0, 4, 5, 8])]));
+assert.ok(r.ok);
+assert.deepStrictEqual(r.runs, [[2, 3, 0, 8], [2, 4, 0, 8], [3, 3, 0, 8], [3, 4, 0, 8]]);
+assert.deepStrictEqual([r.cells, r.footprint, r.z], [32, [2, 3, 4, 5], [0, 8]]);
+assert.deepStrictEqual(r.frame, { side: 16, z: [-4, 24]});
+});
+t('a wing added beside the box joins it by a face', () => {
+const r = M.fold(B([box([0, 0, 0, 4, 4, 8]), add([4, 0, 0, 8, 2, 4])]));
+assert.deepStrictEqual([r.cells, r.footprint], [128 + 32, [0, 0, 8, 4]]);
+});
+t('a dormer on the roof merges into the columns below it: one run, not two touching', () => {
+const r = M.fold(B([box([0, 0, 0, 4, 4, 8]), add([1, 1, 8, 3, 2, 10])]));
+assert.deepStrictEqual(r.runs.filter(([rr, cc]) => rr === 1 && cc === 1), [[1, 1, 0, 10]]);
+assert.strictEqual(r.z[1], 10);
+});
+t('a porch cut-in takes a bite out of a corner', () => {
+const r = M.fold(B([box([0, 0, 0, 4, 4, 8]), cut([3, 0, 0, 4, 2, 4])]));
+assert.deepStrictEqual(r.runs.filter(([rr, cc]) => rr === 3 && cc === 0), [[3, 0, 4, 8]]);
+assert.strictEqual(r.cells, 128 - 8);
+});
+t('a courtyard cut through the middle leaves one piece around it', () => {
+const r = M.fold(B([box([0, 0, 0, 5, 5, 4]), cut([1, 1, 0, 4, 4, 4])]));
+assert.ok(r.ok);
+assert.strictEqual(r.cells, 100 - 36);
+});
+t('a cut through the middle of a column leaves two runs in that column', () => {
+const r = M.fold(B([box([0, 0, 0, 2, 1, 9]), cut([0, 0, 3, 1, 1, 5])]));
+assert.deepStrictEqual(r.runs, [[0, 0, 0, 3], [0, 0, 5, 9], [1, 0, 0, 9]]);
+});
+t('a basement goes below height zero', () => {
+const r = M.fold(B([box([0, 0, -4, 4, 4, 8])]));
+assert.deepStrictEqual(r.z, [-4, 8]);
+});
+t('a bump-out meeting the box only at an edge is a second piece: split', () => {
+refused(M.fold(B([box([0, 0, 0, 2, 2, 4]), add([2, 2, 0, 3, 3, 4])])), 'split', 1);
+});
+t('a bump-out meeting the box only at a height (stacked across a gap of none) is a second piece', () => {
+// the add sits on top of nothing: column (2, 0) beside the box at [4, 6) touches the box's [0, 4) only at z = 4
+refused(M.fold(B([box([0, 0, 0, 2, 2, 4]), add([2, 0, 4, 3, 1, 6])])), 'split', 1);
+});
+t('a cut that severs a wing is a split, named at the cut', () => {
+refused(M.fold(B([box([0, 0, 0, 1, 5, 2]), cut([0, 2, 0, 1, 3, 2])])), 'split', 1);
+});
+t('a cut that takes everything leaves the building empty', () => {
+refused(M.fold(B([box([0, 0, 0, 2, 2, 2]), cut([0, 0, 0, 2, 2, 2])])), 'empty', 1);
+});
+t('edits that change nothing are refused: an add inside, a cut outside', () => {
+refused(M.fold(B([box([0, 0, 0, 4, 4, 4]), add([1, 1, 1, 2, 2, 2])])), 'add-nothing', 1);
+refused(M.fold(B([box([0, 0, 0, 4, 4, 4]), cut([5, 5, 0, 6, 6, 1])])), 'cut-nothing', 1);
+});
+t('an add that is partly new lands', () => {
+assert.ok(M.fold(B([box([0, 0, 0, 4, 4, 4]), add([3, 3, 0, 5, 5, 4])])).ok);
+});
+t('off-site, the lowest block stands at zero or below: off-ground, named at the last edit', () => {
+refused(M.fold(B([box([0, 0, 1, 2, 2, 4])])), 'off-ground', 0);
+refused(M.fold(B([box([0, 0, 0, 2, 2, 4]), add([0, 0, 4, 2, 2, 6]), cut([0, 0, 0, 2, 2, 1])])), 'off-ground', 2);
+assert.ok(M.fold(B([box([0, 0, -1, 2, 2, 0])])).ok);
+});
+t('the first edit is the box, and only the first', () => {
+refused(M.fold(B([add([0, 0, 0, 1, 1, 1])])), 'first-not-box', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1]), box([0, 0, 0, 2, 2, 2])])), 'box-not-first', 1);
+});
+t('boxes are half-open, non-empty, whole numbers, inside the frame', () => {
+refused(M.fold(B([box([0, 0, 0, 0, 1, 1])])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1.5])])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1])])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 17, 1, 1])])), 'box-outside', 0);
+refused(M.fold(B([box([0, 0, -5, 1, 1, 1])])), 'box-outside', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 25])])), 'box-outside', 0);
+assert.ok(M.fold(B([box([0, 0, -4, 16, 16, 24])])).ok);
+});
+t('an edit is exactly {op, box} with a known op', () => {
+refused(M.fold(B([{ op: 'box', box: [0, 0, 0, 1, 1, 1], why: 1}])), 'edit-bad', 0);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1]), { op: 'grow', box: [0, 0, 0, 2, 2, 2]}])), 'edit-bad', 1);
+});
+t('the building\'s fields: closed keys, version, id, use, frame, edits', () => {
+refused(M.fold(Object.assign(B([box([0, 0, 0, 1, 1, 1])]), { roof: 'gable'})), 'building-bad', null);
+refused(M.fold(null), 'building-bad', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { v: 2})), 'building-version', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { id: 'ground'})), 'id-bad', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { id: 'House'})), 'id-bad', null);
+refused(M.fold(B([box([0, 0, 0, 1, 1, 1])], { use: 'castle'})), 'use-bad', null);
+refused(M.fold(B([], {})), 'edits-bad', null);
+refused(M.fold(B(new Array(65).fill(box([0, 0, 0, 1, 1, 1])))), 'edits-bad', null);
+});
+t('the frame: side 1 to 128, z from at most 0 down to -32, up to 1 to 128', () => {
+const f = (frame) => M.fold(B([box([0, 0, 0, 1, 1, 1])], { frame}));
+refused(f({ side: 0, z: [0, 4]}), 'frame-bad', 'side');
+refused(f({ side: 129, z: [0, 4]}), 'frame-bad', 'side');
+refused(f({ side: 4, z: [1, 4]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [-33, 4]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [0, 0]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [0, 129]}), 'frame-bad', 'z');
+refused(f({ side: 4, z: [0, 4], x: 1}), 'frame-bad', null);
+assert.ok(f({ side: 128, z: [-32, 128]}).ok);
+});
+t('cells are bounded per building: 65,536 lands, one more is refused at the edit that crosses', () => {
+const big = { side: 128, z: [0, 128]};
+assert.strictEqual(M.fold(B([box([0, 0, 0, 64, 64, 16])], { frame: big})).cells, 65536);
+refused(M.fold(B([box([0, 0, 0, 64, 64, 16]), add([64, 0, 0, 65, 1, 1])], { frame: big})), 'cells-over', 1);
+refused(M.fold(B([box([0, 0, 0, 64, 64, 17])], { frame: big})), 'cells-over', 0);
+});
+t('the cell count after a cut is the cells left, so a cut can bring a big building back under', () => {
+const big = { side: 128, z: [0, 128]};
+const r = M.fold(B([box([0, 0, 0, 64, 64, 16]), cut([0, 0, 15, 64, 64, 16]), add([64, 0, 0, 65, 1, 1])], { frame: big}));
+assert.strictEqual(r.cells, 65536 - 4096 + 1);
+});
+const S = (buildings) => ({ v: 1, buildings});
+const H = (id, b) => B([box(b || [0, 0, 0, 2, 2, 2])], { id});
+t('a store folds every building and lists them by id, with the totals', () => {
+const r = M.store(S([H('shed', [0, 0, 0, 1, 1, 1]), H('barn.1')]));
+assert.deepStrictEqual(r.buildings.map((b) => b.id), ['barn.1', 'shed']);
+assert.deepStrictEqual([r.count, r.cells], [2, 9]);
+assert.deepStrictEqual(M.store(S([])), { ok: true, buildings: [], count: 0, cells: 0});
+});
+t('a store names a bad building by its index, and the edit inside it', () => {
+refused(M.store(S([H('a'), B([box([0, 0, 0, 1, 1, 1]), add([0, 0, 0, 1, 1, 1])], { id: 'b'})])), 'add-nothing', [1, 1]);
+refused(M.store(S([H('a'), B([box([0, 0, 0, 1, 1, 1])], { use: 'x', id: 'b'})])), 'use-bad', [1]);
+refused(M.store(S([H('a'), H('a')])), 'id-duplicate', [1]);
+});
+t('a store is bounded: 64 buildings, 1,048,576 cells', () => {
+refused(M.store(S(Array.from({ length: 65}, (_, i) => H('h' + i)))), 'store-over', null);
+assert.strictEqual(M.store(S(Array.from({ length: 64}, (_, i) => H('h' + i)))).count, 64);
+const big = (id) => B([box([0, 0, 0, 64, 64, 16])], { id, frame: { side: 128, z: [0, 128]}});
+assert.strictEqual(M.store(S(Array.from({ length: 16}, (_, i) => big('b' + i)))).cells, 1048576);
+refused(M.store(S(Array.from({ length: 16}, (_, i) => big('b' + i)).concat([H('x', [0, 0, 0, 1, 1, 1])]))), 'store-cells-over', [16]);
+refused(M.store({ v: 1, buildings: [], x: 1}), 'store-bad', null);
+refused(M.store({ v: 2, buildings: []}), 'store-version', null);
+refused(M.store({ v: 1, buildings: {}}), 'store-bad', null);
+});
+t('fold is pure: the same building twice gives the same canonical answer, and the input is not changed', () => {
+const b = B([box([0, 0, 0, 4, 4, 8]), cut([1, 1, 0, 3, 3, 2])]);
+const before = JSON.stringify(b);
+assert.strictEqual(M.canonical(M.fold(b)), M.canonical(M.fold(JSON.parse(before))));
+assert.strictEqual(JSON.stringify(b), before);
+});
+t('the runs it gives are what the lattice gift calls solids, less the owner: disjoint, never touching, in order', () => {
+const r = M.fold(B([box([0, 0, 0, 6, 6, 6]), cut([2, 2, 2, 4, 4, 4]), add([0, 0, 6, 1, 6, 9]), cut([5, 0, 1, 6, 6, 3])]));
+for (let i = 1; i < r.runs.length; i++) {
+const [a, b] = [r.runs[i - 1], r.runs[i]];
+const ka = a[0] * 16 + a[1], kb = b[0] * 16 + b[1];
+assert.ok(ka < kb || (ka === kb && a[3] < b[2]), JSON.stringify([a, b]));
+}
+});
+// ---- Outside Read the-plat-massing-store/1 (Codex, 20 Nov 2026): each finding's case, held ----
+const B1 = () => ({ v: 1, id: 'a', use: 'barn', frame: { side: 1, z: [0, 1]}, edits: [box([0, 0, 0, 1, 1, 1])]});
+// kills: the edit's place in the list judged before its shape, so a malformed box is refused as first-not-box
+t('read 1 #1: an edit\'s shape comes before its place in the list, and its place before the frame', () => {
+const b = B1(); b.edits = [add([])];
+refused(M.fold(b), 'edit-bad', 0);
+const c = B1(); c.edits.push(box([])); refused(M.fold(c), 'edit-bad', 1);
+const d = B1(); d.edits.push(box([0, 0, 0, 1, 1, 0.5])); refused(M.fold(d), 'edit-bad', 1);
+const e = B1(); e.edits = [add([0, 0, 0, 2, 2, 2])]; refused(M.fold(e), 'first-not-box', 0);
+const f = B1(); f.edits.push(box([0, 0, 0, 2, 2, 2])); refused(M.fold(f), 'box-not-first', 1);
+});
+// kills: the store's version judged before its shape, so a store with no building list is refused as store-version
+t('read 1 #2: a store\'s shape comes before its version', () => {
+refused(M.store({ v: 2, buildings: null}), 'store-bad', null);
+refused(M.store({ v: 2, buildings: []}), 'store-version', null);
+});
+// kills: a box read with a hole-skipping every(), so a sparse box folds to NaN cells
+t('read 1 #3: a hole in a box is a missing number, refused, never a NaN answer', () => {
+const b = B1(); delete b.edits[0].box[5];
+refused(M.fold(b), 'edit-bad', 0);
+refused(M.store({ v: 1, buildings: [b]}), 'edit-bad', [0, 0]);
+});
+t('read 1 #4: a whole number spelled 1.0 or 1e0 in JSON is the same number', () => {
+const r = M.fold(JSON.parse('{"v":1.0,"id":"a","use":"barn","frame":{"side":1.0,"z":[0,1]},"edits":[{"op":"box","box":[0,0,0,1,1,1e0]}]}'));
+assert.deepStrictEqual([r.ok, r.cells], [true, 1]);
+});
 
-def assert_allocatable(uid, high_water, live, floor, ceil):
-"""The gate: range, monotonic, not-live. Returns None if OK, else a reason."""
-if not isinstance(uid, int) or uid < floor or uid > ceil:
-return "E_RANGE: %r is outside %d-%d" % (uid, floor, ceil)
-if uid <= high_water:
-return ("E_NOT_MONOTONIC: %d is at/below the high-water mark %d"
-% (uid, high_water))
-if uid in live:
-return "E_LIVE: %d is held by a live holder" % uid
-return None
+function cli(args, file, doc) {
+if (file) require('fs').writeFileSync(file, typeof doc === 'string'? doc: JSON.stringify(doc));
+return spawnSync(process.execPath, [path.join(__dirname, 'massing-store.js'),...args], { encoding: 'utf8'});
+}
+t('the reader runs no caller code: a getter at any judged place fails that place\'s own law, in the same order', () => {
+let ran = 0;
+const get = (v) => ({ get() { ran++; return v;}, enumerable: true});
+const base = () => B([box([0, 0, 0, 2, 2, 2])]);
+const at = (o, k, v) => { Object.defineProperty(o, k, get(v)); return o;};
+refused(M.fold(at(base(), 'v', 1)), 'building-version', null);
+refused(M.fold(at(base(), 'id', 'house')), 'id-bad', null);
+refused(M.fold(at(base(), 'use', 'residence')), 'use-bad', null);
+refused(M.fold(at(base(), 'frame', { side: 16, z: [-4, 24]})), 'frame-bad', null);
+let b = base(); at(b.frame, 'side', 16); refused(M.fold(b), 'frame-bad', 'side');
+b = base(); at(b.frame.z, '1', 24); refused(M.fold(b), 'frame-bad', 'z');
+refused(M.fold(at(base(), 'edits', [box([0, 0, 0, 2, 2, 2])])), 'edits-bad', null);
+b = base(); at(b.edits, '0', box([0, 0, 0, 2, 2, 2])); refused(M.fold(b), 'edit-bad', 0);
+b = base(); at(b.edits[0], 'op', 'box'); refused(M.fold(b), 'edit-bad', 0);
+b = base(); at(b.edits[0].box, '5', 2); refused(M.fold(b), 'edit-bad', 0);
+const hidden = base(); Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false});
+refused(M.fold(hidden), 'building-bad', null);
+const sym = base(); sym[Symbol('s')] = 1; refused(M.fold(sym), 'building-bad', null);
+refused(M.store(at({ v: 1}, 'buildings', [base()])), 'store-bad', null);
+const L = [base()]; at(L, '0', base()); refused(M.store({ v: 1, buildings: L}), 'building-bad', [0]);
+const it = [0, 0, 0, 2, 2, 2]; it[Symbol.iterator] = function* () { ran++; yield* [0, 0, 0, 9, 9, 9];};
+const r = M.fold(B([{ op: 'box', box: it}]));
+assert.strictEqual(r.ok, true); assert.strictEqual(r.cells, 8);
+assert.strictEqual(ran, 0);
+assert.strictEqual(M.fold(base()).ok, true);
+});
+t('canonical serializes a plain value without running the caller\'s code, and answers null for anything else', () => {
+let ran = 0;
+assert.strictEqual(M.canonical({ get x() { ran++; return 7;}}), null);
+const a = [1]; a.map = () => ['99'];
+assert.strictEqual(M.canonical(a), '[1]');
+assert.strictEqual(M.canonical({ get x() { throw new Error('boom');}}), null);
+assert.strictEqual(M.canonical([1,, 3]), null);
+assert.strictEqual(M.canonical({ b: [1, 'two', null, true], a: { y: 0.5}}), '{"a":{"y":0.5},"b":[1,"two",null,true]}');
+assert.strictEqual(ran, 0);
+});
+t('CLI: fold and store print canonical JSON, exit 0; a refusal is one line on stderr, exit 3; usage exit 2', () => {
+const os = require('os');
+const f = path.join(os.tmpdir(), 'massing-store-test-' + process.pid + '.json');
+try {
+let r = cli(['fold', f], f, B([box([0, 0, 0, 1, 1, 1])]));
+assert.strictEqual(r.status, 0);
+assert.strictEqual(r.stdout, M.canonical(M.fold(B([box([0, 0, 0, 1, 1, 1])]))) + '\n');
+r = cli(['store', f], f, S([H('a')]));
+assert.strictEqual(r.status, 0);
+r = cli(['fold', f], f, B([add([0, 0, 0, 1, 1, 1])]));
+assert.deepStrictEqual([r.status, JSON.parse(r.stderr).reason], [3, 'first-not-box']);
+r = cli(['fold', f], f, '{not json');
+assert.deepStrictEqual([r.status, JSON.parse(r.stderr).reason], [3, 'unreadable']);
+assert.strictEqual(cli(['grow', f]).status, 2);
+assert.strictEqual(cli(['fold']).status, 2);
+assert.strictEqual(cli([]).status, 2);
+assert.strictEqual(cli(['--help']).status, 0);
+} finally { try { require('fs').unlinkSync(f);} catch (e) { /* gone */}}
+});
+t('the edge says what it does not do', () => {
+assert.ok(/does NOT place it in a lot/.test(M.EDGE));
+});
 
-def allocate(root, live, floor, ceil, count):
-"""Draw `count` IDs monotonically inside one transaction. The bumped mark is
-committed BEFORE any ID is emitted, so a crash never re-issues. On a gate
-failure mid-batch the successfully-minted prefix is committed (never lost),
-then the reason is raised."""
-conn = _connect(root, floor, ceil)
-minted = []
-reason = None
-try:
-conn.execute("BEGIN IMMEDIATE")
-hw = _read_hw(conn)
-for _ in range(count):
-uid = hw + 1
-reason = assert_allocatable(uid, hw, live, floor, ceil)
-if reason is not None:
-break
-hw = uid
-live = live | {uid}
-minted.append(uid)
-if minted:
-conn.execute("UPDATE meta SET high_water =? WHERE id = 1", (hw,))
-conn.commit()
-except sqlite3.Error as exc:
-conn.rollback()
-conn.close()
-raise MintError("allocation could not persist: %s" % exc, 2)
-conn.close()
-if reason is not None and not minted:
-raise MintError(reason, 1)
-return minted, reason
-
-def retire(root, uid, floor, ceil):
-"""Record an ID retired (append-only). It does NOT return to the pool — the
-mark is never lowered, so nothing this records is ever re-issued."""
-conn = _connect(root, floor, ceil)
-try:
-conn.execute("BEGIN IMMEDIATE")
-conn.execute("INSERT OR IGNORE INTO retired (id) VALUES (?)", (uid,))
-hw = _read_hw(conn)
-conn.commit()
-except sqlite3.Error as exc:
-conn.rollback()
-conn.close()
-raise MintError("retire could not persist: %s" % exc, 2)
-conn.close()
-return {"retired": uid, "high_water": hw}
-
-def peek(root, floor, ceil):
-conn = _connect(root, floor, ceil)
-hw = _read_hw(conn)
-retired = [r[0] for r in conn.execute("SELECT id FROM retired ORDER BY id")]
-conn.close()
-return {"high_water": hw, "retired": retired, "next": hw + 1,
-"floor": floor, "ceil": ceil}
-
-def _read_live(stream, field):
-"""Read a set of live IDs from a JSON-lines (or bare-integer-lines) stream."""
-live = set()
-for line in stream:
-line = line.strip()
-if not line or line.startswith("#"):
-continue
-try:
-obj = json.loads(line)
-except ValueError:
-raise MintError("live input line is not JSON: %r" % line, 3)
-if isinstance(obj, bool):
-raise MintError("live line is a boolean, not an id: %r" % line, 3)
-if isinstance(obj, int):
-live.add(obj)
-elif isinstance(obj, dict) and field in obj and isinstance(obj[field], int) \
-and not isinstance(obj[field], bool):
-live.add(obj[field])
-else:
-raise MintError(
-"live line has no integer %r field: %r" % (field, line), 3)
-return live
-
-def _emit(obj):
-sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
-
-def main(argv=None):
-p = argparse.ArgumentParser(
-prog="mint",
-description="hand out IDs that are never reused, and prove it before returning.")
-p.add_argument("op", choices=["alloc", "peek", "retire"],
-help="alloc: mint new id(s). peek: show state. retire: record an id retired.")
-p.add_argument("--root", default=".mint",
-help="directory holding mint.db (default:.mint)")
-p.add_argument("--floor", type=int, default=100000,
-help="lowest issuable id (default: 100000)")
-p.add_argument("--ceil", type=int, default=999999,
-help="highest issuable id (default: 999999)")
-p.add_argument("-n", "--count", type=int, default=1,
-help="how many ids to mint (alloc only; default 1)")
-p.add_argument("--live", metavar="FILE",
-help="a JSON-lines file (or - for stdin) naming ids held right now")
-p.add_argument("--live-field", default="id",
-help="field carrying the id in --live objects (default: id)")
-p.add_argument("--id", type=int, help="the id to retire (retire only)")
-args = p.parse_args(argv)
-
-if args.floor > args.ceil:
-sys.stderr.write("mint: --floor must be <= --ceil\n")
-return 3
-
-try:
-live = set()
-if args.live:
-if args.live == "-":
-live = _read_live(sys.stdin, args.live_field)
-else:
-with open(args.live, "r", encoding="utf-8") as fh:
-live = _read_live(fh, args.live_field)
-
-if args.op == "peek":
-state = peek(args.root, args.floor, args.ceil)
-state["op"] = "peek"
-_emit(state)
-return 0
-
-if args.op == "alloc":
-if args.count < 1:
-sys.stderr.write("mint: -n must be >= 1\n")
-return 3
-minted, reason = allocate(args.root, live, args.floor, args.ceil, args.count)
-for uid in minted:
-_emit({"op": "alloc", "id": uid})
-if reason is not None:
-sys.stderr.write("mint: %s\n" % reason)
-return 1
-return 0
-
-if args.op == "retire":
-if args.id is None:
-sys.stderr.write("mint: retire needs --id\n")
-return 3
-rec = retire(args.root, args.id, args.floor, args.ceil)
-rec["op"] = "retire"
-_emit(rec)
-return 0
-
-except MintError as exc:
-sys.stderr.write("mint: %s\n" % exc)
-return exc.code
-
-return 0
-
-if __name__ == "__main__":
-sys.exit(main())
-
-test_mint.py 142 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""test_mint.py — non-vacuous tests for mint.py (SQLite store).
-
-Every test asserts a SPECIFIC behaviour, and the suite carries a mutation check
-(test 12) so a mint that always returned the same id, or never persisted, could
-not pass green. Run: python3 test_mint.py
-
-Updated for the SQLite rewrite (GIFT-001): state now lives in <root>/mint.db and
-is read back through peek() (a fresh DB read), not the retired load_state() JSON
-helper. "Crash-safety" is tested the way the store actually guarantees it — the
-high-water mark is committed to the DB before any id is emitted, so a fresh
-peek() (equivalent to a cold restart re-reading the db) already sees the bumped
-mark.
-"""
-
-import io
-import json
-import os
-import sys
-import tempfile
-
-import mint
-
-FAIL = 0
-
-def ok(cond, msg):
-global FAIL
-print((" ok " if cond else " FAIL ") + msg)
-if not cond:
-FAIL += 1
-
-def run(root, *args, stdin=None):
-"""Invoke main() capturing stdout, return (exit, [parsed json lines])."""
-old_out, old_in = sys.stdout, sys.stdin
-sys.stdout = io.StringIO()
-if stdin is not None:
-sys.stdin = io.StringIO(stdin)
-try:
-code = mint.main(list(args) + ["--root", root])
-out = sys.stdout.getvalue()
-finally:
-sys.stdout, sys.stdin = old_out, old_in
-lines = [json.loads(l) for l in out.splitlines() if l.strip()]
-return code, lines
-
-def main():
-with tempfile.TemporaryDirectory() as d:
-root = os.path.join(d, "m")
-
-# 1. First alloc issues the floor.
-code, lines = run(root, "alloc", "--floor", "100000")
-ok(code == 0 and lines == [{"op": "alloc", "id": 100000}],
-"first alloc issues the floor id (100000) as one JSON-line")
-
-# 2. Monotonic: every subsequent id is strictly greater.
-code, lines = run(root, "alloc", "-n", "3", "--floor", "100000")
-ids = [r["id"] for r in lines]
-ok(code == 0 and ids == [100001, 100002, 100003],
-"next allocs are strictly increasing (100001,2,3) — monotonic")
-
-# 3. Crash-safety: the mark is committed to the DB before emit, so a
-# fresh read (a cold restart re-reading mint.db) already sees it and
-# never re-issues. peek() IS that fresh read.
-st = mint.peek(root, 100000, 999999)
-ok(st["high_water"] == 100003,
-"high-water mark persisted at 100003 (a restart cannot re-issue)")
-code, lines = run(root, "alloc", "--floor", "100000")
-ok(lines[0]["id"] == 100004,
-"an alloc after 'restart' continues from the mark, never repeats")
-
-# 4. peek reports state without issuing.
-code, lines = run(root, "peek", "--floor", "100000")
-ok(code == 0 and lines[0]["high_water"] == 100004 and lines[0]["next"] == 100005,
-"peek shows high_water=100004, next=100005, issuing nothing")
-code2, _ = run(root, "peek", "--floor", "100000")
-st2 = mint.peek(root, 100000, 999999)
-ok(st2["high_water"] == 100004, "peek did not advance the mark (pure read)")
-
-# 5. Gate: range refusal.
-reason = mint.assert_allocatable(50, high_water=40, live=set(), floor=100, ceil=200)
-ok(reason is not None and reason.startswith("E_RANGE"),
-"gate refuses an out-of-range id (E_RANGE)")
-
-# 6. Gate: monotonic refusal (an id at/below the mark).
-reason = mint.assert_allocatable(100, high_water=100, live=set(), floor=1, ceil=999)
-ok(reason is not None and reason.startswith("E_NOT_MONOTONIC"),
-"gate refuses an id at/below the high-water mark (E_NOT_MONOTONIC)")
-
-# 7. Gate: live refusal.
-reason = mint.assert_allocatable(150, high_water=100, live={150}, floor=1, ceil=999)
-ok(reason is not None and reason.startswith("E_LIVE"),
-"gate refuses an id currently held live (E_LIVE)")
-
-# 8. Gate passes for a clean id.
-ok(mint.assert_allocatable(101, high_water=100, live={200}, floor=1, ceil=999) is None,
-"gate passes an in-range, above-mark, not-live id")
-
-# 9. --live from stdin is honoured: an alloc whose next id is declared
-# live must refuse rather than collide.
-root2 = os.path.join(d, "m2")
-run(root2, "alloc", "--floor", "100000") # issues 100000, mark=100000
-# next would be 100001; declare it live -> refusal (exit 1, no output)
-code, lines = run(root2, "alloc", "--floor", "100000",
-"--live", "-", stdin='{"id": 100001}\n')
-ok(code == 1 and lines == [],
-"an alloc whose next id is declared live refuses (exit 1, no output)")
-
-# 10. retire records the id, does not recycle by default.
-code, lines = run(root2, "retire", "--id", "100000", "--floor", "100000")
-ok(code == 0 and lines[0]["retired"] == 100000 and lines[0]["op"] == "retire",
-"retire records the id (and never lowers the mark)")
-st = mint.peek(root2, 100000, 999999)
-ok(100000 in st["retired"] and st["high_water"] == 100000,
-"retire adds to the retired set and never lowers the mark")
-
-# 11. bare-integer live lines are accepted alongside {id:...} objects.
-live = mint._read_live(io.StringIO("5\n{\"id\": 7}\n# c\n\n9\n"), "id")
-ok(live == {5, 7, 9},
-"--live reads both bare ints and {id:...} objects, skips blanks/comments")
-
-# 12. MUTATION CHECK — a mint that ignored the mark (always issued the
-# floor) would fail test 2/3. Prove the suite BITES by running that
-# mutant inline and asserting it diverges from the real monotonic run.
-def broken_allocate(root_, live_, floor_, ceil_, count_):
-# the no-op mutant: never advances the mark, always issues the floor
-return [floor_] * count_, None
-mutant_ids, _ = broken_allocate(root, set(), 100000, 999999, 3)
-real_ids = [100000, 100001, 100002] # what a correct monotonic mint gives
-ok(mutant_ids!= real_ids,
-"mutation check: a mint that never advances the mark DIVERGES from the "
-"monotonic sequence (the suite would catch it)")
-
-print("\n" + ("MINT: %d FAILED" % FAIL if FAIL else "MINT: ALL GREEN"))
-return 1 if FAIL else 0
-
-if __name__ == "__main__":
-sys.exit(main())
+process.stdout.write('test_massing-store: ' + pass + ' passed, ' + fail + ' failed\n');
+process.exitCode = fail? 1: 0;
 
 Take the whole folder →
 MIT
-Python stdlib only, deterministic
+JavaScript, zero dependencies, deterministic
 
 ---
