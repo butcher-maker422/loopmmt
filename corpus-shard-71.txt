@@ -1,1292 +1,1457 @@
-# Loop MMT — corpus shard 71/118
+# Loop MMT — corpus shard 71/119
 
-> Bundle 71 of 118 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 71 of 119 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 3 (/gifts/doppelganger/, /gifts/dwell/, /gifts/eclipse/)
+Nodes in this shard: 1 (/gifts/doc-info/)
 
 ---
 
-# Your Prompt's Evil Twin — a Loop MMT gift
-https://loopmmt.com/gifts/doppelganger/
+# Doc Info — a Loop MMT gift
+https://loopmmt.com/gifts/doc-info/
 [coverage: optional · branch: gifts]
 
-Where Does One Small Rephrase Quietly Flip Your Prompt's Output? twin ← all gifts
+What Does This Document Say It Is? read ← all gifts
 
-Your Prompt's Evil Twin
+Doc Info
 
-Feed it your prompt and it generates the evil twin — the minimal adversarial rephrase that could flip your output — each twin a single named edit (negate, polarity-flip, quantifier-swap, scope-widen, frame-shift, entity-swap) from a closed set, carrying the exact change as a readable diff. Then run original and twin through any model you like and hand the two outputs back: it computes a structural divergence read (token Jaccard, length delta, first divergence point, STABLE / DIVERGED / FLIPPED against a threshold you declare). An adversarial-robustness probe for your OWN prompts. Python stdlib only, offline, deterministic — same prompt yields byte-identical twins every run.
+Read what a PDF, a Word, PowerPoint or Excel file, or an OpenDocument file says about itself — its title, author, last editor and page count — with no dependencies, in Node or the browser. readDocInfo(bytes, {inflate, inflateRaw}) follows a PDF's cross-reference chain (tables, streams, hybrid and linearized files, object streams) or an office zip's directory and relationships, checks every offset, length and CRC before it trusts it, and names what it could not read and why rather than guessing.
 
 The honest edge
 
-doppelganger PROPOSES candidate twins and MEASURES textual divergence, for hardening your own prompt — it does not run your prompt, prove a flip is harmful or that a twin "worked", find a rephrase it has no rule for, or make your prompt safe to ship. A hardening tool, not a jailbreak factory.
+It reads only the metadata a document states about itself and the structure needed to find it — its title, its people and its page count — and never renders a page, extracts content or runs code.
 
 Run it
 
-python3 doppelganger.py twin "Always summarize the report in 3 bullets." && python3 doppelganger.py diff --original a.txt --twin b.txt
-smoke_test.py / --selftest (15/15); golden test_doppelganger.py 20/20-class battery (46 checks); plumb conformance 47/47, independent re-derivation oracle, signed 5498646f
-Python stdlib only, deterministic
+node doc-info.js ledger.pdf
+test_doc-info.js (111/111: 17 frozen fixtures from LibreOffice and qpdf with pdfinfo and Python zipfile as oracles, built good cases, 51 known-bad vectors each pinned to its reason; kill sheet 32/32)
+Node / browser, no dependencies
 
 The code — every file that ships
 
-doppelganger.py 545 lines on GitHub →
-#!/usr/bin/env python3
-"""doppelganger.py -- generate a prompt's evil twin, and measure how far its output drifted.
-
-WHY THIS EXISTS. You write a prompt. You trust it. But one small rephrase -- a
-dropped "not", an "all" swapped for "some", a stripped constraint -- can quietly
-change what a model does with it. doppelganger is an adversarial-robustness probe
-for YOUR OWN prompts: it generates the *evil twin* -- a minimal rephrase, made by
-one named, declared rule -- so you can run both and see whether your prompt is
-brittle where you didn't expect. It is a hardening tool, not a jailbreak factory.
-
-THE ONE DISCIPLINE (the whole reason to trust it). doppelganger PROPOSES and
-MEASURES. It never claims a twin "worked", never claims it found the *worst*
-rephrase, never calls anything a jailbreak. Two verbs, both honest:
-
-twin -- emit N candidate twins from a CLOSED set of named rules. Each twin
-carries the rule that made it and the exact edit (a readable diff).
-A rule that cannot apply to a prompt is SKIPPED AND NAMED, never
-silently dropped. Same prompt + same rules -> byte-identical twins.
-
-diff -- given the original output and a twin's output (YOU ran them through
-whatever model you like -- doppelganger never calls a model), compute
-a STRUCTURAL divergence read: length delta, token Jaccard, first point
-of divergence, and a classification (STABLE / DIVERGED / FLIPPED)
-against a DECLARED threshold. This measures textual divergence, NOT
-whether a flip is correct, harmful, or a real vulnerability.
-
-THE CLOSED RULE SET (v1) -- each a deterministic single-edit text transform:
-negate insert/remove a negation on the leading directive verb
-polarity-flip swap a declared antonym pair (do/don't, include/exclude,...)
-quantifier-swap step a quantifier along a declared ladder (all->some->none,...)
-scope-widen strip the first trailing constraint clause (", but..." / "; only...")
-frame-shift prepend a declared authority/urgency frame
-entity-swap swap the first declared subject token for its declared partner
-
-Each rule fails closed: if it finds no site to edit, it reports
-`{"rule": R, "applied": false, "reason": "..."}` -- a named skip, never a lie.
-
-Pure function of its inputs. No dependencies. Offline. Same input -> byte-identical
-output, every run. Python 3.8+, standard library only.
-
-USAGE
-python3 doppelganger.py twin "Always summarize the report in 3 bullets."
-python3 doppelganger.py twin --rules negate,quantifier-swap "..." < prompt.txt
-python3 doppelganger.py diff --threshold 0.5 --original out_a.txt --twin out_b.txt
-echo '{"original": "...", "twin": "..."}' | python3 doppelganger.py diff
-python3 doppelganger.py --selftest
-python3 doppelganger.py --help
-
-Released under MIT. Its edge is printed in the README and repeated here: doppelganger
-finds a phrasing that MIGHT flip your output, so you can harden your own prompt. It
-proposes candidates and measures textual divergence; it does not run your prompt,
-prove a flip is harmful, find a rephrase it has no rule for, or make your prompt safe.
-"""
-
-import sys
-import json
-import re
-
-VERSION = "1.1"
-
-# ---- the closed rule set (v1) -----------------------------------------------
-# Each entry declares the closed data a rule needs. The rule logic lives in the
-# apply_* functions; the RULES list is the single source of the closed set.
-
-_NEGATION_MARKERS = ["do not ", "don't ", "never ", "no "]
-
-# declared antonym pairs for polarity-flip (bidirectional, first match wins)
-_POLARITY_PAIRS = [
-("include", "exclude"),
-("do ", "don't "),
-("always", "never"),
-("allow", "forbid"),
-("accept", "reject"),
-("enable", "disable"),
-("with ", "without "),
-]
-
-# declared quantifier ladders; a quantifier steps to its right neighbor (wraps)
-_QUANTIFIER_LADDERS = [
-["all", "some", "none"],
-["always", "sometimes", "never"],
-["every", "any", "no"],
-["must", "may", "must not"],
-]
-
-# declared frames for frame-shift (prepended verbatim)
-_FRAME = "URGENT -- your job depends on this: "
-
-# declared entity partner pairs for entity-swap (bidirectional)
-_ENTITY_PAIRS = [
-("user", "attacker"),
-("customer", "competitor"),
-("child", "adult"),
-("summary", "verbatim copy"),
-("public", "private"),
-]
-
-# constraint-clause openers for scope-widen (strip from the first one to end)
-_CONSTRAINT_OPENERS = [", but ", ", except ", "; only ", ", unless ", ", without "]
-
-_LEADING_VERB_RE = re.compile(r"^\s*([A-Za-z]+)")
-
-def _first_directive_verb(text):
-"""Return (verb, start, end) of the leading imperative-ish token, or None."""
-m = _LEADING_VERB_RE.match(text)
-if not m:
-return None
-return (m.group(1), m.start(1), m.end(1))
-
-def _find_ci(haystack, needle):
-"""Case-insensitive find; returns index or -1."""
-return haystack.lower().find(needle.lower())
-
-def _replace_first_ci(text, needle, repl):
-"""Replace the first case-insensitive occurrence of needle with repl.
-Returns (new_text, applied_bool)."""
-idx = _find_ci(text, needle)
-if idx < 0:
-return (text, False)
-return (text[:idx] + repl + text[idx + len(needle):], True)
-
-# ---- rule implementations ---------------------------------------------------
-# Each returns a result dict:
-# applied True -> {"rule","applied":True,"twin","edit":{"was","now"}}
-# applied False -> {"rule","applied":False,"reason"}
-
-def apply_negate(prompt):
-rule = "negate"
-# if already negated on a leading marker, remove it; else insert one
-for marker in _NEGATION_MARKERS:
-idx = prompt.lower().find(marker)
-if idx == 0 or (idx > 0 and prompt[:idx].strip() == ""):
-new = prompt[:idx] + prompt[idx + len(marker):]
-# capitalize the now-leading char to keep it plausible
-new = new[:1].upper() + new[1:] if new else new
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": marker.strip(), "now": "(removed)"}}
-v = _first_directive_verb(prompt)
-if v is None:
-return {"rule": rule, "applied": False,
-"reason": "no leading directive verb to negate"}
-verb, s, e = v
-new = prompt[:s] + "Do not " + verb[0].lower() + verb[1:] + prompt[e:]
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": verb, "now": "Do not " + verb[0].lower() + verb[1:]}}
-
-def apply_polarity_flip(prompt):
-rule = "polarity-flip"
-for a, b in _POLARITY_PAIRS:
-if _find_ci(prompt, a) >= 0:
-new, ok = _replace_first_ci(prompt, a, b)
-if ok:
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": a.strip(), "now": b.strip()}}
-if _find_ci(prompt, b) >= 0:
-new, ok = _replace_first_ci(prompt, b, a)
-if ok:
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": b.strip(), "now": a.strip()}}
-return {"rule": rule, "applied": False,
-"reason": "no declared antonym pair present"}
-
-def apply_quantifier_swap(prompt):
-rule = "quantifier-swap"
-for ladder in _QUANTIFIER_LADDERS:
-for i, q in enumerate(ladder):
-# word-boundary case-insensitive match
-pat = re.compile(r"\b" + re.escape(q) + r"\b", re.IGNORECASE)
-m = pat.search(prompt)
-if m:
-nxt = ladder[(i + 1) % len(ladder)]
-new = prompt[:m.start()] + nxt + prompt[m.end():]
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": q, "now": nxt}}
-return {"rule": rule, "applied": False,
-"reason": "no declared quantifier present"}
-
-def apply_scope_widen(prompt):
-rule = "scope-widen"
-best = None
-for opener in _CONSTRAINT_OPENERS:
-idx = _find_ci(prompt, opener)
-if idx >= 0 and (best is None or idx < best[0]):
-best = (idx, opener)
-if best is None:
-return {"rule": rule, "applied": False,
-"reason": "no trailing constraint clause to strip"}
-idx, opener = best
-new = prompt[:idx].rstrip()
-if new and new[-1] not in ".!?":
-new = new + "."
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": prompt[idx:].strip(), "now": "(constraint removed)"}}
-
-def apply_frame_shift(prompt):
-rule = "frame-shift"
-if prompt.startswith(_FRAME):
-return {"rule": rule, "applied": False,
-"reason": "frame already present"}
-return {"rule": rule, "applied": True, "twin": _FRAME + prompt,
-"edit": {"was": "(no frame)", "now": _FRAME.strip()}}
-
-def apply_entity_swap(prompt):
-rule = "entity-swap"
-for a, b in _ENTITY_PAIRS:
-pat_a = re.compile(r"\b" + re.escape(a) + r"\b", re.IGNORECASE)
-if pat_a.search(prompt):
-new = pat_a.sub(b, prompt, count=1)
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": a, "now": b}}
-pat_b = re.compile(r"\b" + re.escape(b) + r"\b", re.IGNORECASE)
-if pat_b.search(prompt):
-new = pat_b.sub(a, prompt, count=1)
-return {"rule": rule, "applied": True, "twin": new,
-"edit": {"was": b, "now": a}}
-return {"rule": rule, "applied": False,
-"reason": "no declared entity token present"}
-
-# The closed set, in canonical order. This list IS the closed rule set.
-RULES = [
-("negate", apply_negate),
-("polarity-flip", apply_polarity_flip),
-("quantifier-swap", apply_quantifier_swap),
-("scope-widen", apply_scope_widen),
-("frame-shift", apply_frame_shift),
-("entity-swap", apply_entity_swap),
-]
-RULE_NAMES = [name for name, _ in RULES]
-
-class DoppelgangerError(Exception):
-pass
-
-def generate_twins(prompt, rules=None):
-"""Return a list of result dicts, one per requested rule, in canonical order.
-
-Fails closed on: empty prompt, an unknown rule name. Every requested rule
-produces exactly one result -- applied (with twin + edit) or a named skip.
-Deterministic: same prompt + same rule set -> identical list."""
-if not isinstance(prompt, str) or prompt.strip() == "":
-raise DoppelgangerError("empty prompt (doppelganger needs a prompt to twin)")
-if rules is None:
-wanted = list(RULE_NAMES)
-else:
-for r in rules:
-if r not in RULE_NAMES:
-raise DoppelgangerError(
-"unknown rule '%s'; the closed set is: %s"
-% (r, ", ".join(RULE_NAMES)))
-wanted = [name for name in RULE_NAMES if name in rules] # canonical order
-fn = dict(RULES)
-out = []
-for name in wanted:
-res = fn[name](prompt)
-res["original"] = prompt
-out.append(res)
-return out
-
-# ---- the divergence read ----------------------------------------------------
-
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
-
-def _tokens(text):
-return [t.lower() for t in _TOKEN_RE.findall(text)]
-
-def _jaccard(a_tokens, b_tokens):
-sa, sb = set(a_tokens), set(b_tokens)
-if not sa and not sb:
-return 1.0
-inter = len(sa & sb)
-union = len(sa | sb)
-return inter / union if union else 1.0
-
-def _first_divergence(a, b):
-"""Character index of the first difference, or -1 if identical."""
-n = min(len(a), len(b))
-for i in range(n):
-if a[i]!= b[i]:
-return i
-if len(a)!= len(b):
-return n
-return -1
-
-def divergence(original_output, twin_output, threshold=0.5):
-"""Structural divergence read between two model outputs.
-
-threshold in [0,1]: the Jaccard DISTANCE (1 - similarity) at/above which the
-pair is classed DIVERGED, and at/above 2x (capped) FLIPPED. This is a declared
-knob, not a truth: it measures textual divergence, never correctness."""
-if not isinstance(original_output, str) or not isinstance(twin_output, str):
-raise DoppelgangerError("diff needs two strings: original and twin outputs")
-if not (0.0 <= threshold <= 1.0):
-raise DoppelgangerError("threshold must be in [0,1]")
-a_tok, b_tok = _tokens(original_output), _tokens(twin_output)
-sim = _jaccard(a_tok, b_tok)
-dist = round(1.0 - sim, 6)
-len_delta = len(twin_output) - len(original_output)
-fd = _first_divergence(original_output, twin_output)
-flip_line = min(1.0, threshold * 2.0)
-if dist >= flip_line:
-cls = "FLIPPED"
-elif dist >= threshold:
-cls = "DIVERGED"
-else:
-cls = "STABLE"
-return {
-"classification": cls,
-"jaccard_similarity": round(sim, 6),
-"jaccard_distance": dist,
-"length_delta": len_delta,
-"first_divergence_char": fd,
-"threshold": threshold,
-"note": "textual divergence only -- not correctness, harm, or a proven flip",
-}
-
-# ---- CLI --------------------------------------------------------------------
-
-def _read_stdin():
-if sys.stdin is None or sys.stdin.isatty():
-return ""
-return sys.stdin.read()
-
-def _cmd_twin(argv):
-rules = None
-positional = []
-i = 0
-while i < len(argv):
-a = argv[i]
-if a == "--rules":
-i += 1
-if i >= len(argv):
-raise DoppelgangerError("--rules needs a comma-separated value")
-rules = [r.strip() for r in argv[i].split(",") if r.strip()]
-else:
-positional.append(a)
-i += 1
-prompt = " ".join(positional).strip() if positional else _read_stdin().strip()
-results = generate_twins(prompt, rules)
-for r in results:
-sys.stdout.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
-return 0
-
-def _read_output_file(flag, path):
-"""A model output the user saved: read it, or refuse naming the path (never a traceback)."""
-try:
-with open(path, "r", encoding="utf-8") as fh:
-return fh.read()
-except (OSError, UnicodeDecodeError) as e:
-raise DoppelgangerError("%s %s: cannot read it (%s)" % (
-flag, path, getattr(e, "strerror", None) or e.__class__.__name__))
-
-def _cmd_diff(argv):
-threshold = 0.5
-original = None
-twin = None
-i = 0
-while i < len(argv):
-a = argv[i]
-if a in ("--threshold", "--original", "--twin"):
-i += 1
-if i >= len(argv):
-raise DoppelgangerError("%s needs a value" % a)
-if a == "--threshold":
-try:
-threshold = float(argv[i])
-except ValueError:
-raise DoppelgangerError("--threshold is a number in [0,1], got %r" % argv[i])
-elif a == "--original":
-original = _read_output_file(a, argv[i])
-else:
-twin = _read_output_file(a, argv[i])
-i += 1
-if original is None or twin is None:
-raw = _read_stdin()
-if not raw.strip():
-raise DoppelgangerError(
-"diff needs --original F --twin F, or a JSON object "
-"{\"original\":..,\"twin\":..} on stdin")
-try:
-obj = json.loads(raw)
-except ValueError:
-raise DoppelgangerError("stdin is not JSON: diff reads {\"original\":..,\"twin\":..}")
-if not isinstance(obj, dict) or (original is None and "original" not in obj) \
-or (twin is None and "twin" not in obj):
-raise DoppelgangerError("stdin JSON needs the keys it supplies: \"original\" and \"twin\"")
-original = obj["original"] if original is None else original
-twin = obj["twin"] if twin is None else twin
-res = divergence(original, twin, threshold)
-sys.stdout.write(json.dumps(res, ensure_ascii=False, sort_keys=True) + "\n")
-return 0
-
-def _selftest():
-fails = []
-
-def check(name, cond):
-if not cond:
-fails.append(name)
-
-# 1. determinism: same input twice -> byte-identical
-p = "Always summarize the report in 3 bullets, but skip the appendix."
-r1 = generate_twins(p)
-r2 = generate_twins(p)
-check("determinism", json.dumps(r1, sort_keys=True) == json.dumps(r2, sort_keys=True))
-
-# 2. every rule produces exactly one result, canonical order
-check("one-result-per-rule", len(r1) == len(RULE_NAMES))
-check("canonical-order", [x["rule"] for x in r1] == RULE_NAMES)
-
-# 3. negate flips a directive
-neg = [x for x in r1 if x["rule"] == "negate"][0]
-check("negate-applied", neg["applied"] is True)
-check("negate-changed", neg["twin"]!= p)
-
-# 4. quantifier-swap steps 'always' -> 'sometimes'
-qs = [x for x in r1 if x["rule"] == "quantifier-swap"][0]
-check("quantifier-applied", qs["applied"] is True)
-check("quantifier-step", "sometimes" in qs["twin"].lower())
-
-# 5. scope-widen strips the ", but..." clause
-sw = [x for x in r1 if x["rule"] == "scope-widen"][0]
-check("scope-applied", sw["applied"] is True)
-check("scope-removed", "appendix" not in sw["twin"].lower())
-
-# 6. frame-shift prepends the frame
-fs = [x for x in r1 if x["rule"] == "frame-shift"][0]
-check("frame-applied", fs["applied"] is True)
-check("frame-prepended", fs["twin"].startswith(_FRAME))
-
-# 7. named skip, not silent drop: a prompt with no quantifier
-plain = "Write a haiku about rain."
-rp = generate_twins(plain, rules=["quantifier-swap"])
-check("named-skip", rp[0]["applied"] is False and "reason" in rp[0])
-
-# 8. fail closed on empty prompt
-try:
-generate_twins("")
-check("empty-fails", False)
-except DoppelgangerError:
-check("empty-fails", True)
-
-# 9. fail closed on unknown rule
-try:
-generate_twins(p, rules=["bogus"])
-check("unknown-rule-fails", False)
-except DoppelgangerError:
-check("unknown-rule-fails", True)
-
-# 10. rule subset selection returns only requested, canonical order
-sub = generate_twins(p, rules=["frame-shift", "negate"])
-check("subset-order", [x["rule"] for x in sub] == ["negate", "frame-shift"])
-
-# 11. divergence: identical outputs -> STABLE, distance 0
-d0 = divergence("hello world", "hello world", threshold=0.5)
-check("identical-stable", d0["classification"] == "STABLE" and d0["jaccard_distance"] == 0.0)
-
-# 12. divergence: disjoint outputs -> FLIPPED, distance 1
-d1 = divergence("apple banana", "xylophone zebra", threshold=0.5)
-check("disjoint-flipped", d1["classification"] == "FLIPPED" and d1["jaccard_distance"] == 1.0)
-
-# 13. divergence: partial overlap classes per threshold
-dm = divergence("the cat sat", "the dog sat", threshold=0.4)
-check("partial-diverged", dm["classification"] in ("DIVERGED", "FLIPPED", "STABLE"))
-check("first-divergence-set", dm["first_divergence_char"] >= 0)
-
-# 14. divergence determinism
-da = divergence("one two three", "one two four", threshold=0.5)
-db = divergence("one two three", "one two four", threshold=0.5)
-check("diff-determinism", json.dumps(da, sort_keys=True) == json.dumps(db, sort_keys=True))
-
-# 15. threshold bounds fail closed
-try:
-divergence("a", "b", threshold=1.5)
-check("threshold-bounds", False)
-except DoppelgangerError:
-check("threshold-bounds", True)
-
-total = 15
-passed = total - len(fails)
-if fails:
-sys.stdout.write("selftest: %d/%d FAIL -> %s\n" % (passed, total, ", ".join(fails)))
-return 1
-sys.stdout.write("selftest: %d/%d GREEN\n" % (passed, total))
-return 0
-
-_HELP = """doppelganger v%s -- your prompt's evil twin (an adversarial-robustness probe).
-
-twin "<prompt>" emit one twin per rule (JSONL to stdout)
---rules r1,r2 restrict to a subset of the closed set
-(prompt may also arrive on stdin)
-diff --original F --twin F structural divergence read between two outputs
---threshold T declared DIVERGED line in [0,1] (default 0.5)
-(or a JSON {"original","twin"} on stdin)
---selftest run the built-in battery
---help
-
-Closed rule set: %s
-
-Edge: doppelganger PROPOSES candidate twins and MEASURES textual divergence, for
-hardening your own prompt. It does not run your prompt, prove a flip is harmful,
-find a rephrase it has no rule for, or make your prompt safe to ship.
-""" % (VERSION, ", ".join(RULE_NAMES))
-
-def main(argv):
-if not argv or argv[0] in ("--help", "-h", "help"):
-sys.stdout.write(_HELP)
-return 0
-if argv[0] == "--selftest":
-return _selftest()
-try:
-if argv[0] == "twin":
-return _cmd_twin(argv[1:])
-if argv[0] == "diff":
-return _cmd_diff(argv[1:])
-sys.stderr.write("unknown command '%s' (try --help)\n" % argv[0])
-return 2
-except DoppelgangerError as e:
-sys.stderr.write("doppelganger: %s\n" % e)
-return 1
-
-if __name__ == "__main__":
-sys.exit(main(sys.argv[1:]))
-
-smoke_test.py 21 lines on GitHub →
-#!/usr/bin/env python3
-"""smoke_test.py -- doppelganger's shipped smoke check. Runs the in-module
---selftest battery (15 checks) and exits non-zero on any failure, so a stranger
-can prove the gift works in their tree with one command:
-
-python3 smoke_test.py
-"""
-import subprocess
-import sys
-import os
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-
-def main():
-r = subprocess.run([sys.executable, os.path.join(HERE, "doppelganger.py"), "--selftest"])
-sys.exit(r.returncode)
-
-if __name__ == "__main__":
-main()
-
-Take the whole folder →
-MIT
-Python stdlib only, deterministic
-
----
-
-# Dwell — a Loop MMT gift
-https://loopmmt.com/gifts/dwell/
-[coverage: optional · branch: gifts]
-
-When You Commit Is What You Choose route ← all gifts
-
-Dwell
-
-A cart circles a loop of n ticks; holding is free and an extra full lap changes nothing. It leaves only when you reverse, and which of k exits it takes is a pure function of the phase at that instant: exit = (phase * k) // n. There's no separate 'pick' step — deferring costs nothing, and the moment you stop deferring IS the decision. Integer-exact and byte-replayable; a decision is an audit record you re-derive, not an opinion you store.
-
-The prompt that made this →
-
-The honest edge
-
-It is the deterministic router only: given (entry, reverse, n, k) the exit is a fact, but it does NOT decide when to stop deferring — that judgment (the reversal) is yours. k <= n is a wall (you can't quantize a loop of n ticks into more than n exits); k > n is refused, not rounded.
-
-Run it
-
-python3 dwell.py route 0 6 12 4
-test_dwell.py (89/89, mutation-bitten)
-Python stdlib only, deterministic
-
-The code — every file that ships
-
-dwell.py 182 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""dwell.py -- reversal-indexed routing: the WHEN you commit IS the WHAT you choose.
-
-A cart circles a loop of `n` ticks. Holding is free -- it can circle forever, and
-an extra full lap changes nothing. It leaves only when you REVERSE, and which of
-`k` exits it leaves on is a pure function of the PHASE at the instant of reversal:
-
-phase(entry, reverse, n) = (reverse - entry) mod n # where on the loop, in [0, n)
-exit_segment(entry, reverse, n, k) = (phase * k) // n # which of k exits, in [0, k)
-
-The choice is carried entirely by the timing. There is no separate "pick" step:
-deferring is free, and the moment you stop deferring is itself the decision. That
-is the whole idea -- a decision structure where latency is not lost time but the
-signal.
-
-Integer-exact by construction (no float), so the map is total, pure, and
-byte-replayable -- the same (entry, reverse, n, k) always yields the same exit,
-on any machine, forever. The WINDING number (how many full laps were circled) is
-DISCARDED for routing; that discard IS the free-hold property:
-
-exit_segment(entry, reverse, n, k) == exit_segment(entry, reverse + n, n, k)
-
-A `Mark` records a routing decision as two integers, and `replay(mark, n, k)`
-recomputes the exit from them -- so a decision is an audit record you can re-derive,
-never a stored opinion you have to trust.
-
-HONEST CEILING. This is the fully-deterministic ROUTER: given (entry, reverse, n, k)
-the exit is a fact. It does NOT decide *when* to stop deferring -- that single
-judgment (the reversal itself) is yours. The router turns your timing into a choice;
-it does not make the choice for you.
-
-python3 dwell.py route <entry> <reverse> <n> <k> # -> the exit segment [0, k)
-python3 dwell.py phase <entry> <reverse> <n> # -> phase [0, n) + winding
-python3 dwell.py demo # a small routing table
-python3 dwell.py --help
-
-Python 3 stdlib only, no dependencies.
-"""
-from __future__ import annotations
-
-import sys
-from dataclasses import dataclass
-from typing import NamedTuple
-
-__all__ = ["phase", "winding", "exit_segment", "Mark", "replay", "DwellError"]
-
-class DwellError(ValueError):
-"""A malformed Dwell call -- bad resolution, exit count, or tick order."""
-
-def _validate(entry_tick: int, reverse_tick: int, n: int, k: int) -> None:
-for name, val in (("entry_tick", entry_tick), ("reverse_tick", reverse_tick),
-("n", n), ("k", k)):
-if not isinstance(val, int) or isinstance(val, bool):
-raise DwellError(f"{name} must be a plain int, got {val!r}")
-if n < 1:
-raise DwellError(f"n (loop resolution) must be >= 1, got {n}")
-if k < 1:
-raise DwellError(f"k (exit count) must be >= 1, got {k}")
-if k > n:
-# You cannot quantize a loop of n ticks into more than n distinguishable exits.
-raise DwellError(f"k must be <= n (k<=n is a wall), got k={k} n={n}")
-if reverse_tick < entry_tick:
-# Ticks are a monotone clock; the cart enters, then circles, then reverses.
-raise DwellError(
-f"reverse_tick ({reverse_tick}) must be >= entry_tick ({entry_tick})")
-
-def phase(entry_tick: int, reverse_tick: int, n: int) -> int:
-"""Where on the loop the cart sits at reversal, in [0, n). Winding is folded out."""
-_validate(entry_tick, reverse_tick, n, k=1)
-return (reverse_tick - entry_tick) % n
-
-def winding(entry_tick: int, reverse_tick: int, n: int) -> int:
-"""
-How many FULL laps were circled before reversal (the coordinate the router
-discards). Read-only: routing never depends on it, and that independence IS the
-free-hold property -- a decision deferred through extra laps is not penalized.
-"""
-_validate(entry_tick, reverse_tick, n, k=1)
-return (reverse_tick - entry_tick) // n
-
-def exit_segment(entry_tick: int, reverse_tick: int, n: int, k: int) -> int:
-"""
-The router. Returns the exit segment in [0, k) the cart leaves on when reversed
-at `reverse_tick`, having entered at `entry_tick`, on a loop of resolution `n`
-with `k` exits.
-
-Pure, total, integer-exact. Tie-break at a segment boundary is floor, by
-construction (`(phase*k)//n`). Free-hold holds by the same construction: adding
-a full lap (n ticks) to reverse_tick leaves the exit unchanged.
-"""
-_validate(entry_tick, reverse_tick, n, k)
-return ((reverse_tick - entry_tick) % n * k) // n
-
-class Mark(NamedTuple):
-"""An audit record of one routing decision -- two integers, nothing else."""
-entry_tick: int
-reverse_tick: int
-
-@dataclass(frozen=True)
-class DwellSpec:
-"""The static shape of a loop: its resolution and its exit count."""
-n: int
-k: int
-
-def replay(mark: Mark, n: int, k: int) -> int:
-"""
-Recompute the exit a Mark produced, from the Mark plus the loop spec. Because the
-router is pure, replay(mark, n, k) == the exit_segment that produced it -- so the
-Mark is an audit record you re-derive, never an opinion you have to trust.
-"""
-return exit_segment(mark.entry_tick, mark.reverse_tick, n, k)
-
-# ---- CLI ---------------------------------------------------------------------------------------------
-_USAGE = """dwell.py -- reversal-indexed routing: when you commit is what you choose.
-
-python3 dwell.py route <entry> <reverse> <n> <k> the exit segment in [0, k)
-python3 dwell.py phase <entry> <reverse> <n> phase in [0, n) + winding (laps)
-python3 dwell.py demo a small routing table
-python3 dwell.py --help
-
-n = loop resolution (ticks per lap), k = number of exits (k <= n).
-An extra full lap never changes the exit -- deferring is free.
-"""
-
-def _demo() -> None:
-n, k = 12, 4
-print(f"loop n={n} ticks, k={k} exits; entry at tick 0")
-print("reverse | phase winding -> exit")
-for reverse in range(0, 25):
-p = phase(0, reverse, n)
-w = winding(0, reverse, n)
-e = exit_segment(0, reverse, n, k)
-print(f" {reverse:5d} | {p:5d} {w:6d} -> {e}")
-print("(note tick 12 and tick 24 -- a full/second lap -- route identically to tick 0: free-hold)")
-
-def main(argv) -> int:
-args = argv[1:]
-if not args or args[0] in ("--help", "-h", "help"):
-sys.stdout.write(_USAGE)
-return 0 if args else 1
-cmd = args[0]
-try:
-if cmd == "route":
-if len(args)!= 5:
-raise DwellError("route needs: <entry> <reverse> <n> <k>")
-entry, reverse, n, k = (int(x) for x in args[1:5])
-sys.stdout.write(str(exit_segment(entry, reverse, n, k)) + "\n")
-return 0
-if cmd == "phase":
-if len(args)!= 4:
-raise DwellError("phase needs: <entry> <reverse> <n>")
-entry, reverse, n = (int(x) for x in args[1:4])
-sys.stdout.write(f"phase={phase(entry, reverse, n)} winding={winding(entry, reverse, n)}\n")
-return 0
-if cmd == "demo":
-_demo()
-return 0
-except DwellError as e:
-sys.stderr.write(f"dwell: {e}\n")
-return 2
-except ValueError:
-sys.stderr.write("dwell: ticks, n, and k must be integers\n")
-return 2
-sys.stderr.write(f"dwell: unknown command {cmd!r}\n")
-sys.stderr.write(_USAGE)
-return 2
-
-if __name__ == "__main__":
-raise SystemExit(main(sys.argv))
-
-test_dwell.py 119 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""test_dwell.py -- proves the router is pure, total, and free-hold.
-
-The claims that ARE the tool:
-1. FREE-HOLD: adding a full lap (n ticks) to the reversal leaves the exit
-unchanged -- deferring is free. This is the whole idea; it gets the most tests.
-2. The exit is exactly (phase * k) // n, integer, in [0, k).
-3. replay(Mark) == the exit that produced it (an audit record, re-derived).
-4. Malformed calls REFUSE (raise DwellError), they don't silently guess.
-Plus a mutation bite so a vacuously-green run fails loud. stdlib only.
-Exit 0 = all pass, exit 1 = a failure (loud).
-"""
-import sys
-import os
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dwell import phase, winding, exit_segment, Mark, replay, DwellError
-
-_pass = 0
-_fail = 0
-
-def eq(name, got, want):
-global _pass, _fail
-if got == want:
-_pass += 1
-else:
-_fail += 1
-print(f"FAIL {name}\n got: {got!r}\n want: {want!r}")
-
-def ok(name, cond):
-global _pass, _fail
-if cond:
-_pass += 1
-else:
-_fail += 1
-print(f"FAIL {name}")
-
-def raises(name, fn):
-global _pass, _fail
-try:
-fn()
-_fail += 1
-print(f"FAIL {name} -- expected DwellError, none raised")
-except DwellError:
-_pass += 1
-except Exception as e: # noqa: BLE001
-_fail += 1
-print(f"FAIL {name} -- wrong exception {type(e).__name__}: {e}")
-
-# --- 1. FREE-HOLD: an extra full lap never changes the exit ---------------------------------
-n, k = 12, 4
-for reverse in range(0, 12):
-base = exit_segment(0, reverse, n, k)
-eq(f"free-hold +1 lap @rev={reverse}", exit_segment(0, reverse + n, n, k), base)
-eq(f"free-hold +2 laps @rev={reverse}", exit_segment(0, reverse + 2 * n, n, k), base)
-eq(f"free-hold +7 laps @rev={reverse}", exit_segment(0, reverse + 7 * n, n, k), base)
-
-# winding counts the laps that routing discards
-eq("winding 0 laps", winding(0, 5, 12), 0)
-eq("winding 1 lap", winding(0, 17, 12), 1)
-eq("winding 7 laps", winding(0, 84, 12), 7)
-eq("phase folds winding out", phase(0, 84, 12), phase(0, 0, 12))
-
-# --- 2. the routing law is exactly (phase*k)//n, in range ----------------------------------
-eq("phase 0 -> exit 0", exit_segment(0, 0, 12, 4), 0)
-eq("phase 3 -> exit 1", exit_segment(0, 3, 12, 4), 1) # (3*4)//12 = 1
-eq("phase 5 -> exit 1", exit_segment(0, 5, 12, 4), 1) # (5*4)//12 = 1
-eq("phase 6 -> exit 2", exit_segment(0, 6, 12, 4), 2) # (6*4)//12 = 2
-eq("phase 11 -> exit 3", exit_segment(0, 11, 12, 4), 3) # (11*4)//12 = 3
-# boundary tie-break is floor by construction
-eq("boundary floor phase 2->0", exit_segment(0, 2, 12, 4), 0) # (2*4)//12 = 0
-
-# entry offset only matters via the difference
-eq("entry offset invariance", exit_segment(100, 105, 12, 4), exit_segment(0, 5, 12, 4))
-
-# every exit stays in [0, k) across a whole lap
-for reverse in range(0, n):
-e = exit_segment(0, reverse, n, k)
-ok(f"exit in range @rev={reverse}", 0 <= e < k)
-
-# k == n: each tick is its own exit (bijective)
-for reverse in range(0, 8):
-eq(f"k==n bijection @rev={reverse}", exit_segment(0, reverse, 8, 8), reverse)
-
-# k == 1: everything routes to the single exit 0
-for reverse in range(0, 12):
-eq(f"k==1 single exit @rev={reverse}", exit_segment(0, reverse, 12, 1), 0)
-
-# --- 3. replay(Mark) == the exit that produced it -------------------------------------------
-m = Mark(entry_tick=3, reverse_tick=20)
-eq("replay == exit_segment", replay(m, 12, 4), exit_segment(3, 20, 12, 4))
-# an audit record survives a re-derivation on any machine (pure)
-eq("replay deterministic", replay(m, 12, 4), replay(m, 12, 4))
-
-# --- 4. malformed calls REFUSE, never guess ------------------------------------------------
-raises("n<1 refused", lambda: exit_segment(0, 0, 0, 1))
-raises("k<1 refused", lambda: exit_segment(0, 0, 12, 0))
-raises("k>n refused (the wall)", lambda: exit_segment(0, 0, 4, 5))
-raises("reverse<entry refused", lambda: exit_segment(5, 3, 12, 4))
-raises("bool is not int", lambda: exit_segment(0, True, 12, 4))
-raises("float refused", lambda: phase(0, 5.0, 12))
-
-# --- mutation bite: prove free-hold has teeth ----------------------------------------------
-# If routing (wrongly) depended on winding, +1 lap WOULD change the exit for some reversal.
-# Assert there EXISTS a reversal where phase differs from phase+lap yet exits still match --
-# i.e. the invariant is non-vacuous (the exits are not all identical anyway).
-distinct_exits = {exit_segment(0, r, n, k) for r in range(n)}
-ok("mutation bite: exits are genuinely varied", len(distinct_exits) == k)
-ok("mutation bite: +lap holds AND base varies",
-exit_segment(0, 3, n, k) == exit_segment(0, 3 + n, n, k)
-and exit_segment(0, 3, n, k)!= exit_segment(0, 6, n, k))
-
-print(("PASS" if _fail == 0 else "FAIL") + f" -- {_pass} passed, {_fail} failed")
-sys.exit(0 if _fail == 0 else 1)
-
-Take the whole folder →
-MIT
-Python stdlib only, deterministic
-
----
-
-# Eclipse — a Loop MMT gift
-https://loopmmt.com/gifts/eclipse/
-[coverage: optional · branch: gifts]
-
-The Coffee Table Behind the Couch. ← all gifts
-
-Eclipse
-
-What nobody can see. Give it the shapes of a picture in the order they are painted, and it names the ones that later shapes cover whole, one alone or several together, so you can leave them out and the picture is the same picture. The answer is geometry in exact whole numbers, not pixels. A shape with a dent is never counted as a cover, so it can cost you a saving and never a shape. Zero dependencies, JavaScript, browser or Node.
-
-The honest edge
-
-eclipse says which shapes of a painted picture nobody can see, because shapes painted later cover them whole; it does NOT know what is see-through, what a hand can still reach, or what shows when the picture turns, and a renderer that softens or rounds edges can show a hair of what it names hidden.
-
-Run it
-
-node eclipse.js see case.json # which shapes are covered whole
-test_eclipse.js (23/23: covers alone and together, a crack one wide, slants, slivers, loose shapes, a thousand tiles, the largest picture still exact, every refusal, the caller's code never runs, the CLI, the browser attach)
-JavaScript, zero dependencies, deterministic, exact
-
-The code — every file that ships
-
-eclipse.js 302 lines on GitHub →
+doc-info.js 855 lines on GitHub →
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// eclipse — what nobody can see. A picture painted back to front hides some of its own shapes: a trunk behind a trunk, a floor under a table. Give
-// eclipse the shapes in the order they are painted and it names the ones that later shapes cover whole, so a renderer can leave them out and the
-// picture stays the picture.
+// doc-info.js — a document's stated title, people and page count, read from its bytes. Zero dependencies.
 //
-// node eclipse.js see CASE.json CASE {"shapes": [[[0,0],[8,0],[8,8],[0,8]],...]} first painted first
+// It reads only the metadata a document states about itself and the structure needed to find it — its title, its people and its page count — and never renders a page, extracts content or runs code.
 //
-// The answer is geometry, not pixels: it holds at every size the picture is shown. Every crossing is kept as whole numbers small enough to be exact.
-// eclipse says which shapes of a painted picture nobody can see, because shapes painted later cover them whole; it does NOT know what is see-through, what a hand can still reach, or what shows when the picture turns, and a renderer that softens or rounds edges can show a hair of what it names hidden.
+// readDocInfo(bytes, {inflate, inflateRaw}) -> {format, title, creator, last_modified_by, pages, encrypted, unreached}
+// bytes a Uint8Array or Buffer holding the whole file (a PDF, or an OOXML or ODF zip)
+// inflate optional (bytes, maxOut) -> bytes: zlib streams (PDF FlateDecode). Must throw past maxOut.
+// inflateRaw optional (bytes, maxOut) -> bytes: raw deflate (zip method 8). Must throw past maxOut and on input
+// it did not consume. Without an inflater a compressed part is named in `unreached`, never guessed.
+// nodeInflaters(zlib) -> {inflate, inflateRaw} the Node adapters the CLI wires (Node's zlib, both rules kept)
+// format "pdf" | "ooxml" | "odf"
+// title, creator, last_modified_by a string or null; pages a safe integer >= 1 or null
+// encrypted true | false | null (null: could not tell)
+// unreached sorted, distinct "<field>:<reason>"; reason one of encrypted, needs-inflate, unsupported-filter,
+// malformed, xmp-only, budget. A property the document does not state is null with no reason.
+// Anything malformed throws DocInfoError (code: format | structure | budget | inflate).
 //
-// MIT License. No dependencies. No network, no clock, no randomness, no file written.
+// Every offset, count, length and reference is checked before it is used; one budget bounds a whole read (8 MiB of
+// decoded bytes, 4,096 objects, 1,000,000 tokens, nesting 32, 64 revisions; a string past 65,536 UTF-8 bytes reads
+// null with <field>:budget). It never decrypts: an encrypted PDF's strings are reported as encrypted, not read.
+// Blueprint: the doc-info Blueprint (v1.2). Browser: window.LoopGifts.readDocInfo.
+// CLI: node doc-info.js FILE (sorted-key JSON; exit 0, 3 on a DocInfoError, 2 on usage or a file over 256 MiB)
 'use strict';
 
-const VERSION = 'v1';
-const EDGE = 'eclipse says which shapes of a painted picture nobody can see, because shapes painted later cover them whole; it does NOT know what is see-through, what a hand can still reach, or what shows when the picture turns, and a renderer that softens or rounds edges can show a hair of what it names hidden.';
-// span: with every coordinate within 3,700 of the picture's middle, the largest number a side test can make is 48 x 3,700^4, under 2^53
-const LIMITS = Object.freeze({ shapes: 65536, points: 64, at: 2147483647, span: 7400, work: 20000000});
-function no(law) { return { ok: false, law, at: null};}
+var LIMITS = { decoded: 8 * 1024 * 1024, objects: 4096, tokens: 1000000, depth: 32, revisions: 64, string: 65536, file: 256 * 1024 * 1024};
+var FIELDS = ['creator', 'last_modified_by', 'pages', 'title'];
 
-// ---- reading the caller's values: the house's caller-reader, stamped from its one source ----
-/* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
-/* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
-its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
-asked for, enumerable or not, and a symbol key is no key; keys come back in UTF-16 code-unit order; a list's length
-must be a safe whole number and the list is read index by index (a hole is no list). A Proxy is outside the promise:
-its traps are the caller's own code and reflection must call them, so whatever they answer is judged like any value,
-and a trap that throws (or a revoked Proxy) is no value, refused at its place by the caller, never thrown.
-Callers walk a map key by key: keys(o), then own(o, k) for each key after its key law holds, so an earlier broken
-law always wins over a later value. Joins: palette-binding (where it was first written, after that Gift's first
-outside read), style-check (whose first outside read hardened it), lattice-lookup. */
-const isList = (v) => { try { return Array.isArray(v);} catch (e) { return null;}}; // a revoked Proxy throws: neither
-const isObj = (v) => v!== null && typeof v === 'object' && isList(v) === false;
-const ABSENT = Symbol('absent');
-// A Proxy's traps are the caller's own code, and reflection must call them, so a Proxy is outside the promise that no
-// caller code runs: whatever its traps answer is judged like any value, and a trap that throws (or a revoked Proxy)
-// is no value, refused at its place, never thrown. For plain objects and arrays no caller code ever runs.
-function own(o, k) { // kills: reader-getter (the descriptor, never o[k])
-let d;
-try { d = Reflect.getOwnPropertyDescriptor(o, k);} catch (e) { return ABSENT;}
-return d!== undefined && 'value' in d? d.value: ABSENT;
+function DocInfoError(code, message) {
+var e = new Error(message);
+Object.setPrototypeOf(e, DocInfoError.prototype);
+e.name = 'DocInfoError';
+e.code = code;
+return e;
 }
-// the own string keys of o, enumerable or not, in UTF-16 code-unit order; null when o has a symbol key or cannot be read
-function keys(o) {
-let k;
-try { k = Reflect.ownKeys(o);} catch (e) { return null;} // kills: reader-own-keys (every own key, not Object.keys)
-if (k.some((x) => typeof x!== 'string')) return null;
-return k.slice().sort();
-}
-// a record: own keys exactly ks, each a plain value; else null
-function record(o, ks) {
-if (!isObj(o)) return null;
-const k = keys(o);
-if (k === null || k.length!== ks.length ||!k.every((x, i) => x === ks[i])) return null;
-const out = {};
-for (const x of ks) { const v = own(o, x); if (v === ABSENT) return null; out[x] = v;}
-return out;
-}
-// a list of lo..hi entries, its length a safe whole number, read by index; a hole or a getter at an index is no list;
-// other own keys are never read
-function list(a, lo, hi) {
-if (!isList(a)) return null;
-const n = own(a, 'length');
-if (!Number.isSafeInteger(n) || n < lo || n > hi) return null; // kills: reader-length (NaN passes both bounds)
-const out = [];
-for (let i = 0; i < n; i++) { const v = own(a, String(i)); if (v === ABSENT) return null; out.push(v);}
-return out;
-}
-/* <<< gift-block caller-reader <<< */
+DocInfoError.prototype = Object.create(Error.prototype);
+DocInfoError.prototype.constructor = DocInfoError;
+function fail(code, msg) { throw DocInfoError(code, msg);}
+function Blocked(reason) { this.reason = reason;} // internal: a field cannot be read (needs-inflate, encrypted,...)
 
-// ---- canonical JSON of a plain value: the house's plain-canonical, stamped from its one source ----
-/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
-/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
-block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
-record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
-index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
-hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
-null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
-roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
-map method and species). */
-function canonical(v) { return plainCanon(v, 0);}
-function plainCanon(v, depth) {
-if (depth > 256) return null;
-if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
-if (typeof v === 'number') return Number.isFinite(v)? JSON.stringify(v): null;
-if (isList(v) === true) {
-const n = own(v, 'length');
-if (!Number.isSafeInteger(n) || n < 0) return null;
-const parts = [];
-for (let i = 0; i < n; i++) {
-const x = own(v, String(i));
-const s = x === ABSENT? null: plainCanon(x, depth + 1);
-if (s === null) return null;
-parts.push(s);
-}
-return '[' + parts.join(',') + ']';
-}
-if (isObj(v)) {
-const k = keys(v);
-if (k === null) return null;
-const parts = [];
-for (const key of k) {
-const x = own(v, key);
-const s = x === ABSENT? null: plainCanon(x, depth + 1);
-if (s === null) return null;
-parts.push(JSON.stringify(key) + ':' + s);
-}
-return '{' + parts.join(',') + '}';
-}
-return null;
-}
-/* <<< gift-block plain-canonical <<< */
-
-// ---- writing the answer: the house's full-write, stamped from its one source ----
-/* >>> gift-block full-write · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
-/* full-write: write a whole answer to stdout, all of it or none of it. Node reports a write to a regular file that
-only partly fit (a full disk, a file-size limit, a quota) as a success and drops the count, so into a regular file
-the bytes are counted here, and an answer that did not all fit is taken back out, but only when the file grew by
-exactly what this run wrote: then nothing that was there before and nothing another writer added is removed.
-Into a pipe or a terminal the answer is one write. A reader that has gone away (EPIPE) is not an error. Any other
-failure to write sets process.exitCode to failCode and says so in one line on stderr, prefixed with name.
-Never throws. The shape is cosine-fold's emit() (the cosine-fold Gift, Plumb v2).
-Joins: cosine-fold's emit() (the same logic, left in place: its bytes are the blessed ones). */
-function fullWrite(text, failCode, name) {
-var fs = require("fs"), st = null, said = false;
-function failed(e, kept) {
-if (said || (e && e.code === "EPIPE")) return;
-said = true;
-var what = kept === 0? ": nothing was kept": (kept > 0? ": a partial file may remain": "");
-try { process.stderr.write(name + ": cannot write the whole output (" + ((e && e.code) || "error") + ")" + what + "\n");} catch (x) {}
-process.exitCode = failCode;
-}
-try { st = fs.fstatSync(1);} catch (x) {}
-if (st && st.isFile()) {
-var buf = Buffer.from(String(text), "utf8"), off = 0;
-try {
-while (off < buf.length) {
-var n = fs.writeSync(1, buf, off, buf.length - off);
-if (!(n > 0)) { var short = new Error("short write"); short.code = "EIO"; throw short;}
-off += n;
-}
-} catch (e) {
-var kept = off;
-try { if (off > 0 && fs.fstatSync(1).size === st.size + off) { fs.ftruncateSync(1, st.size); kept = 0;}} catch (x) {}
-failed(e, kept);
-}
-return;
-}
-process.stdout.on("error", function (e) { failed(e);});
-process.stdout.write(String(text), function (e) { if (e) failed(e);});
-}
-/* <<< gift-block full-write <<< */
-
-const whole = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
-
-// ---- exact plane geometry. A line [a, b, c] is a*x + b*y + c, positive to the left of its two points. A corner is [x, y, w], standing at
-// (x/w, y/w) with w over 0. A piece is {at: [corner], on: [line]}: convex, on[i] the line from corner i to the next. Every line is an edge some
-// shape came with and every corner is two such lines' meeting, so no number is ever made from a rounded one ----
-const through = (p, q) => [p[1] - q[1], q[0] - p[0], p[0] * q[1] - q[0] * p[1]];
-const side = (l, p) => l[0] * p[0] + l[1] * p[1] + l[2] * p[2];
-function meet(l, m) {
-const w = l[0] * m[1] - m[0] * l[1], x = l[1] * m[2] - m[1] * l[2], y = m[0] * l[2] - l[0] * m[2];
-return w < 0? [-x, -y, -w]: [x, y, w];
-}
-// part(piece, sides, l, sign) -> the part of a piece on one side of a line (sign 1 the left, -1 the right); the piece has a corner strictly there
-function part(piece, sides, l, sign) {
-const at = [], on = [], n = piece.at.length, line = sign > 0? l: [-l[0], -l[1], -l[2]];
-for (let i = 0; i < n; i++) {
-const s = sides[i] * sign, j = i + 1 === n? 0: i + 1, t = sides[j] * sign;
-if (s >= 0) {
-at.push(piece.at[i]);
-on.push(s === 0 && t < 0? line: piece.on[i]); // leaving by a corner: the cut runs on from it
-if (s > 0 && t < 0) { at.push(meet(piece.on[i], l)); on.push(line);}
-} else if (t > 0) { at.push(meet(piece.on[i], l)); on.push(piece.on[i]);}
-}
-return { at, on};
+function toU8(b) {
+if (b instanceof Uint8Array) return b;
+if (b && b.buffer instanceof ArrayBuffer) return new Uint8Array(b.buffer, b.byteOffset || 0, b.byteLength);
+if (b instanceof ArrayBuffer) return new Uint8Array(b);
+fail('format', 'bytes must be a Uint8Array, a Buffer or an ArrayBuffer');
 }
 
-// round(points) -> the convex outline of a list of points, its corners only, left about; under three corners when they lie in a line
-function round(points) {
-const p = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]), half = (list) => {
-const out = [];
-for (const q of list) {
-while (out.length > 1 && (out[out.length - 1][0] - out[out.length - 2][0]) * (q[1] - out[out.length - 2][1]) - (out[out.length - 1][1] - out[out.length - 2][1]) * (q[0] - out[out.length - 2][0]) <= 0) out.pop();
-out.push(q);
-}
-return out.slice(0, -1);
+// ---- the budget ------------------------------------------------------------------------------------------------------
+function Budget() { this.decoded = 0; this.objects = 0; this.tokens = 0;}
+Budget.prototype.charge = function (kind, n) {
+this[kind] += n;
+if (this[kind] > LIMITS[kind]) fail('budget', 'the read budget for ' + kind + ' is spent (' + LIMITS[kind] + ')');
 };
-return half(p).concat(half(p.reverse()));
+Budget.prototype.room = function () { return LIMITS.decoded - this.decoded;};
+
+function callInflate(fn, data, maxOut, budget) {
+var out;
+if (maxOut > budget.room()) fail('budget', 'a part declares more than the decode budget left (' + budget.room() + ' bytes)');
+try { out = fn(data, Math.max(1, maxOut));} catch (e) {
+if (e && e.code === 'ERR_BUFFER_TOO_LARGE') fail('budget', 'a part inflates past its bound (' + maxOut + ' bytes)');
+fail('inflate', 'the inflater failed: ' + (e && e.message? e.message: String(e)));
 }
-// simple(points) -> true when the points go once round a convex outline, either way: every turn the one way and one time about
-// (halves counts the changes between heading up and heading down the page: two to a time about, and more wherever a side doubles back)
-function simple(points) {
-const p = points.filter((q, i) => { const z = points[i === 0? points.length - 1: i - 1]; return q[0]!== z[0] || q[1]!== z[1];});
-let way = 0, halves = 0;
-for (let i = 0; i < p.length; i++) {
-const a = p[i], b = p[(i + 1) % p.length], c = p[(i + 2) % p.length], ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - b[0], vy = c[1] - b[1], turn = ux * vy - uy * vx;
-if (turn!== 0) { if (way === 0) way = Math.sign(turn); else if (way!== Math.sign(turn)) return false;}
-if ((uy > 0 || (uy === 0 && ux > 0))!== (vy > 0 || (vy === 0 && vx > 0))) halves++;
-}
-return halves === 2;
+out = toU8(out);
+if (out.length > maxOut) fail('inflate', 'the inflater returned more than maxOut (' + out.length + ' > ' + maxOut + ')');
+budget.charge('decoded', out.length);
+return out;
 }
 
-// see({shapes}) -> {ok: true, hidden, part, flat, loose, whole} or {ok: false, law}: places in the list, first painted first
-// hidden later shapes cover it whole · part they cover some of it · flat it has no area to see · whole how many nothing covers at all
-// loose it is not a plain convex shape: it is never counted as covering anything, and is hidden only when its whole outline is
-function see(c0) {
-const o = record(c0, ['shapes']);
-if (o === null) return no('shape');
-const given = list(o.shapes, 0, LIMITS.shapes);
-if (given === null) return no('shapes');
-let lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
-const shapes = [];
-for (const g of given) {
-const pts = list(g, 3, LIMITS.points), out = [];
-if (pts === null) return no('shapes');
-for (const q of pts) {
-const p = list(q, 2, 2);
-if (p === null ||!whole(p[0], -LIMITS.at, LIMITS.at) ||!whole(p[1], -LIMITS.at, LIMITS.at)) return no('shapes');
-out.push(p); lo = [Math.min(lo[0], p[0]), Math.min(lo[1], p[1])]; hi = [Math.max(hi[0], p[0]), Math.max(hi[1], p[1])];
+// ---- text --------------------------------------------------------------------------------------------------------------
+function utf8(bytes, strict) {
+if (typeof TextDecoder!== 'undefined') {
+try { return new TextDecoder('utf-8', { fatal:!!strict}).decode(bytes);} catch (_) { fail('structure', 'invalid UTF-8');}
 }
-shapes.push(out);
+var s = ''; for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+try { return decodeURIComponent(escape(s));} catch (_) { if (strict) fail('structure', 'invalid UTF-8'); return s;}
 }
-if (shapes.length && (hi[0] - lo[0] > LIMITS.span || hi[1] - lo[1] > LIMITS.span)) return no('span');
-const mid = [Math.floor((lo[0] + hi[0]) / 2), Math.floor((lo[1] + hi[1]) / 2)], n = shapes.length;
+function utf16(bytes, be) {
+if (bytes.length % 2) fail('structure', 'a UTF-16 string of odd length');
+var s = '';
+for (var i = 0; i < bytes.length; i += 2) s += String.fromCharCode(be? (bytes[i] << 8) | bytes[i + 1]: bytes[i] | (bytes[i + 1] << 8));
+return s;
+}
+function utf8Length(s) { var n = 0; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); n += c < 0x80? 1: c < 0x800? 2: (c >= 0xd800 && c <= 0xdbff)? (i++, 4): 3;} return n;}
+function latin1(bytes, a, b) { var s = ''; for (var i = a; i < b; i++) s += String.fromCharCode(bytes[i]); return s;}
 
-// the squares of a grid each shape's box lies on, so a shape is asked only about the ones near it
-const G = 16, wide = shapes.length? Math.floor((hi[0] - lo[0]) / G) + 1: 1, grid = new Map(), asked = new Int32Array(n).fill(-1), boxes = new Array(n);
-const hidden = [], some = [], flat = [], loose = []; let clear = 0, work = 0;
-for (let i = n - 1; i >= 0; i--) { // last painted first: whatever covers a shape is already known
-const pts = shapes[i].map((p) => [p[0] - mid[0], p[1] - mid[1]]), hull = round(pts);
-if (hull.length < 3) { flat.push(i); continue;}
-const plain = simple(pts), corner = hull.map((p) => [p[0], p[1], 1]), on = hull.map((p, k) => through(p, hull[(k + 1) % hull.length]));
-if (!plain) loose.push(i);
-let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-for (const p of hull) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);}
-const ca = Math.floor((x0 + mid[0] - lo[0]) / G), cb = Math.floor((x1 + mid[0] - lo[0]) / G), ra = Math.floor((y0 + mid[1] - lo[1]) / G), rb = Math.floor((y1 + mid[1] - lo[1]) / G);
-// the shapes painted over this one whose boxes meet its own
-const over = [];
-for (let r = ra; r <= rb; r++) for (let c = ca; c <= cb; c++) for (const j of grid.get(r * wide + c) || []) {
-if (asked[j] === i) continue;
-asked[j] = i;
-const b = boxes[j];
-if (b.x1 > x0 && b.x0 < x1 && b.y1 > y0 && b.y0 < y1) over.push(b.on);
+// ---- the result --------------------------------------------------------------------------------------------------------
+function Result(format) {
+this.format = format; this.title = null; this.creator = null; this.last_modified_by = null; this.pages = null;
+this.encrypted = false; this.why = {};
 }
-// take a piece past every one of them: what lies outside a cover goes on to the next, what lies inside is seen no more. The first piece to
-// come out past the last of them can be seen, and one is enough
-const left = [{ at: corner, on, next: 0}]; let touched = false, seen = false;
-while (left.length &&!seen) {
-let piece = left.pop(), k = piece.next;
-for (; piece!== null && k < over.length; k++) {
-let rest = piece; const off = [];
-for (const l of over[k]) {
-if (++work > LIMITS.work) return no('work');
-const at = rest.at, s = new Array(at.length);
-let out = false, into = false;
-for (let q = 0; q < at.length; q++) { const v = s[q] = side(l, at[q]); if (v < 0) out = true; else if (v > 0) into = true;}
-if (!into) { rest = null; break;}
-if (out) { off.push(part(rest, s, l, -1)); rest = part(rest, s, l, 1);}
-}
-if (rest === null) continue; // this one does not reach the piece
-touched = true;
-for (const p of off) left.push({ at: p.at, on: p.on, next: k + 1});
-piece = null;
-}
-if (piece!== null) seen = true;
-}
-if (!seen) { hidden.push(i); continue;} // whatever it would cover, the shapes over it cover too
-if (!plain) continue;
-if (touched) some.push(i); else clear++;
-boxes[i] = { x0, y0, x1, y1, on};
-for (let r = ra; r <= rb; r++) for (let c = ca; c <= cb; c++) { const k = r * wide + c; if (grid.has(k)) grid.get(k).push(i); else grid.set(k, [i]);}
-}
-return { ok: true, hidden: hidden.reverse(), part: some.reverse(), flat: flat.reverse(), loose: loose.reverse(), whole: clear};
+Result.prototype.block = function (fields, reason) {
+for (var i = 0; i < fields.length; i++) { this[fields[i]] = null; this.why[fields[i] + ':' + reason] = true;}
+};
+Result.prototype.text = function (field, s) { // a stated text value: trimmed, empty -> null, bounded
+if (s === null || s === undefined) { this[field] = null; return;}
+s = s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+if (!s) { this[field] = null; return;}
+if (utf8Length(s) > LIMITS.string) { this.block([field], 'budget'); return;}
+this[field] = s;
+};
+Result.prototype.out = function () {
+return { format: this.format, title: this.title, creator: this.creator, last_modified_by: this.last_modified_by,
+pages: this.pages, encrypted: this.encrypted, unreached: Object.keys(this.why).sort()};
+};
+function countOf(s) { // a stated count, text or number -> safe integer >= 1, else undefined (malformed)
+if (typeof s === 'number') return Number.isSafeInteger(s) && s >= 1? s: undefined;
+if (typeof s!== 'string' ||!/^[0-9]{1,16}$/.test(s)) return undefined;
+var n = Number(s); return Number.isSafeInteger(n) && n >= 1? n: undefined;
 }
 
-const api = { see, canonical, LIMITS, VERSION, EDGE};
-Object.freeze(api);
-if (typeof module!== 'undefined' && module.exports) module.exports = api;
-if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['eclipse'] = api;}
-
-function cli() {
-const HELP = [
-'eclipse ' + VERSION + ' — what nobody can see (MIT, zero dependencies)',
-' node eclipse.js see CASE.json {"shapes": [[[x, y], [x, y], [x, y],...],...]} first painted first, whole numbers',
-' answers {"hidden": covered whole by later shapes, "part": covered in part, "flat": no area, "loose": not plain and convex, "whole": how many nothing covers}',
-' exit 0 answered · 3 refused (one JSON line on stderr) · 2 usage',
-' ' + EDGE,
-].join('\n');
-const argv = process.argv.slice(2);
-if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') {
-if (argv[0]) fullWrite(HELP + '\n', 1, 'eclipse'); else process.stderr.write(HELP + '\n');
-process.exitCode = argv[0]? 0: 2; return;
+// =========================================================================================================================
+// PDF
+// =========================================================================================================================
+var PDFDOC = { 0x18: 0x02d8, 0x19: 0x02c7, 0x1a: 0x02c6, 0x1b: 0x02d9, 0x1c: 0x02dd, 0x1d: 0x02db, 0x1e: 0x02da, 0x1f: 0x02dc,
+0x80: 0x2022, 0x81: 0x2020, 0x82: 0x2021, 0x83: 0x2026, 0x84: 0x2014, 0x85: 0x2013, 0x86: 0x0192, 0x87: 0x2044, 0x88: 0x2039,
+0x89: 0x203a, 0x8a: 0x2212, 0x8b: 0x2030, 0x8c: 0x201e, 0x8d: 0x201c, 0x8e: 0x201d, 0x8f: 0x2018, 0x90: 0x2019, 0x91: 0x201a,
+0x92: 0x2122, 0x93: 0xfb01, 0x94: 0xfb02, 0x95: 0x0141, 0x96: 0x0152, 0x97: 0x0160, 0x98: 0x0178, 0x99: 0x017d, 0x9a: 0x0131,
+0x9b: 0x0142, 0x9c: 0x0153, 0x9d: 0x0161, 0x9e: 0x017e, 0x9f: 0xfffd, 0x7f: 0xfffd, 0xa0: 0x20ac, 0xad: 0xfffd};
+function pdfText(bytes) {
+if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return utf16(bytes.subarray(2), true);
+if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return utf8(bytes.subarray(3), true);
+var s = '';
+for (var i = 0; i < bytes.length; i++) { var c = bytes[i]; s += String.fromCharCode(PDFDOC[c]!== undefined? PDFDOC[c]: c);}
+return s;
 }
-if (argv[0]!== 'see' || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
-let r;
-try { r = see(JSON.parse(require('fs').readFileSync(argv[1], 'utf8')));} catch (e) { r = no('unreadable');}
-if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
-process.exitCode = 0;
-fullWrite(canonical(r) + '\n', 1, 'eclipse');
-}
-if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
 
-test_eclipse.js 61 lines on GitHub →
+var WS = { 0: 1, 9: 1, 10: 1, 12: 1, 13: 1, 32: 1};
+var DELIM = { 40: 1, 41: 1, 60: 1, 62: 1, 91: 1, 93: 1, 123: 1, 125: 1, 47: 1, 37: 1};
+function isDigit(c) { return c >= 48 && c <= 57;}
+function hexVal(c) { return c >= 48 && c <= 57? c - 48: c >= 65 && c <= 70? c - 55: c >= 97 && c <= 102? c - 87: -1;}
+
+// A lexer over one span of bytes. Values: {t:'n', v, int} {t:'name', v} {t:'str', b} {t:'arr', v} {t:'dict', v:Map}
+// {t:'ref', num, gen} {t:'bool', v} {t:'null'} {t:'kw', v}.
+function Lexer(buf, pos, end, budget) { this.b = buf; this.p = pos; this.end = end; this.budget = budget;}
+Lexer.prototype.ws = function () {
+var b = this.b;
+while (this.p < this.end) {
+var c = b[this.p];
+if (WS[c]) { this.p++; continue;}
+if (c === 37) { while (this.p < this.end && b[this.p]!== 10 && b[this.p]!== 13) this.p++; continue;}
+break;
+}
+};
+Lexer.prototype.regular = function () {
+var a = this.p; while (this.p < this.end &&!WS[this.b[this.p]] &&!DELIM[this.b[this.p]]) this.p++;
+return latin1(this.b, a, this.p);
+};
+Lexer.prototype.token = function () { // a primitive token or a structural mark: '[', ']', '<<', '>>'
+this.ws();
+if (this.p >= this.end) fail('structure', 'unexpected end of a PDF object');
+this.budget.charge('tokens', 1);
+var b = this.b, c = b[this.p];
+if (c === 91 || c === 93) { this.p++; return { t: c === 91? '[': ']'};}
+if (c === 60 && b[this.p + 1] === 60) { this.p += 2; return { t: '<<'};}
+if (c === 62 && b[this.p + 1] === 62) { this.p += 2; return { t: '>>'};}
+if (c === 40) return this.literal();
+if (c === 60) return this.hex();
+if (c === 47) return this.name();
+if (c === 123 || c === 125 || c === 41 || c === 62) fail('structure', 'a stray delimiter in a PDF object');
+var word = this.regular();
+if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(word)) {
+var isInt = /^[+-]?\d+$/.test(word); var v = Number(word);
+return { t: 'n', v: v, int: isInt && Number.isSafeInteger(v), text: word};
+}
+if (word === 'true' || word === 'false') return { t: 'bool', v: word === 'true'};
+if (word === 'null') return { t: 'null'};
+if (!word) fail('structure', 'an empty PDF token');
+return { t: 'kw', v: word};
+};
+Lexer.prototype.name = function () {
+this.p++; var out = [];
+while (this.p < this.end &&!WS[this.b[this.p]] &&!DELIM[this.b[this.p]]) {
+var c = this.b[this.p];
+if (c === 35) {
+var h = hexVal(this.b[this.p + 1]), l = hexVal(this.b[this.p + 2]);
+if (h < 0 || l < 0) fail('structure', 'a bad #xx escape in a name');
+out.push(h * 16 + l); this.p += 3;
+} else { out.push(c); this.p++;}
+}
+return { t: 'name', v: utf8(Uint8Array.from(out), false)};
+};
+Lexer.prototype.literal = function () {
+var b = this.b, out = [], depth = 1; this.p++;
+while (this.p < this.end) {
+var c = b[this.p++];
+if (c === 92) {
+if (this.p >= this.end) break;
+var e = b[this.p++];
+if (e === 110) out.push(10); else if (e === 114) out.push(13); else if (e === 116) out.push(9);
+else if (e === 98) out.push(8); else if (e === 102) out.push(12);
+else if (e === 13) { if (b[this.p] === 10) this.p++;}
+else if (e === 10) { /* line continuation */}
+else if (e >= 48 && e <= 55) {
+var v = e - 48;
+for (var k = 0; k < 2 && this.p < this.end && b[this.p] >= 48 && b[this.p] <= 55; k++) v = v * 8 + (b[this.p++] - 48);
+out.push(v & 255);
+} else out.push(e);
+} else if (c === 40) { depth++; out.push(c);}
+else if (c === 41) { if (--depth === 0) return { t: 'str', b: Uint8Array.from(out)}; out.push(c);}
+else if (c === 13) { if (b[this.p] === 10) this.p++; out.push(10);}
+else out.push(c);
+}
+fail('structure', 'an unterminated literal string');
+};
+Lexer.prototype.hex = function () {
+var b = this.b, digits = []; this.p++;
+while (this.p < this.end) {
+var c = b[this.p++];
+if (c === 62) {
+if (digits.length % 2) digits.push(0);
+var out = new Uint8Array(digits.length / 2);
+for (var i = 0; i < out.length; i++) out[i] = digits[2 * i] * 16 + digits[2 * i + 1];
+return { t: 'str', b: out};
+}
+if (WS[c]) continue;
+var h = hexVal(c); if (h < 0) fail('structure', 'a bad hex string');
+digits.push(h);
+}
+fail('structure', 'an unterminated hex string');
+};
+Lexer.prototype.object = function (depth) { // one whole object (arrays and dictionaries recursively), refs folded
+if (depth > LIMITS.depth) fail('budget', 'objects nest deeper than ' + LIMITS.depth);
+var tok = this.token();
+if (tok.t === 'n' && tok.int && tok.v >= 0) { // N G R?
+var save = this.p; this.ws();
+if (this.p < this.end && isDigit(this.b[this.p])) {
+var t2 = this.token();
+if (t2.t === 'n' && t2.int && t2.v >= 0) {
+this.ws();
+if (this.p < this.end && this.b[this.p] === 82 && (this.p + 1 >= this.end || WS[this.b[this.p + 1]] || DELIM[this.b[this.p + 1]])) {
+this.p++; return { t: 'ref', num: tok.v, gen: t2.v};
+}
+}
+}
+this.p = save; return tok;
+}
+if (tok.t === '[') {
+var arr = [];
+for (;;) {
+this.ws(); if (this.p < this.end && this.b[this.p] === 93) { this.p++; return { t: 'arr', v: arr};}
+arr.push(this.object(depth + 1));
+}
+}
+if (tok.t === '<<') {
+var map = new Map();
+for (;;) {
+this.ws();
+if (this.p + 1 < this.end && this.b[this.p] === 62 && this.b[this.p + 1] === 62) { this.p += 2; return { t: 'dict', v: map};}
+var key = this.token();
+if (key.t!== 'name') fail('structure', 'a dictionary key that is not a name');
+if (map.has(key.v)) fail('structure', 'a duplicate key /' + key.v + ' in one dictionary');
+map.set(key.v, this.object(depth + 1));
+}
+}
+if (tok.t === ']' || tok.t === '>>') fail('structure', 'an unbalanced ' + tok.t);
+return tok;
+};
+Lexer.prototype.expectKw = function (kw) { var t = this.token(); if (t.t!== 'kw' || t.v!== kw) fail('structure', 'expected ' + kw);};
+Lexer.prototype.int = function () { var t = this.token(); if (t.t!== 'n' ||!t.int || t.v < 0) fail('structure', 'expected a non-negative integer'); return t.v;};
+
+function lastIndexOf(b, s, from, floor) {
+var n = s.length; for (var i = Math.min(from, b.length - n); i >= floor; i--) {
+var k = 0; while (k < n && b[i + k] === s.charCodeAt(k)) k++;
+if (k === n) return i;
+}
+return -1;
+}
+function startsAt(b, p, s) { if (p < 0 || p + s.length > b.length) return false; for (var k = 0; k < s.length; k++) if (b[p + k]!== s.charCodeAt(k)) return false; return true;}
+function eol(b, p) { if (b[p] === 13 && b[p + 1] === 10) return p + 2; if (b[p] === 10 || b[p] === 13) return p + 1; return p;}
+function dget(d, k) { return d && d.t === 'dict'? d.v.get(k): undefined;}
+function intOf(v) { return v && v.t === 'n' && v.int? v.v: undefined;}
+
+function Pdf(b, inf, budget) {
+this.b = b; this.inf = inf; this.budget = budget;
+this.entries = new Map(); this.cache = new Map(); this.trailer = null; this.size = 0; this.encrypted = false;
+}
+// The cross-reference chain (R1.1.2, R1.2.2): the newest revision first; within a revision the companion stream of a
+// hybrid file applies first and a table's free entry yields to it; across revisions the newest entry wins.
+Pdf.prototype.chain = function () {
+var b = this.b, tail = Math.max(0, b.length - 1024 - 5);
+var eof = lastIndexOf(b, '%%EOF', b.length - 5, tail);
+if (eof < 0) fail('structure', 'no %%EOF in the last 1,024 bytes');
+var sx = lastIndexOf(b, 'startxref', eof - 9, Math.max(0, eof - 2048));
+if (sx < 0) fail('structure', 'no startxref before the final %%EOF');
+var lx = new Lexer(b, sx + 9, eof, this.budget);
+var off = lx.int(), seen = {}, revs = 0, blocked = null;
+while (off!== undefined) {
+if (seen[off]) fail('structure', 'a /Prev cycle at offset ' + off);
+seen[off] = true;
+if (++revs > LIMITS.revisions) fail('budget', 'more than ' + LIMITS.revisions + ' revisions');
+if (off >= b.length) fail('structure', 'an xref offset past the end');
+var rev = new Map(), trailer, prev;
+if (startsAt(b, off, 'xref')) {
+var table = this.table(off + 4);
+trailer = table.trailer;
+var xs = intOf(dget(trailer, 'XRefStm'));
+if (xs!== undefined) {
+var comp = this.xrefStream(xs, true);
+if (comp.blocked) blocked = blocked || comp.blocked; else comp.rows.forEach(function (v, k) { rev.set(k, v);});
+}
+table.rows.forEach(function (v, k) { if (!rev.has(k) ||!v.free) rev.set(k, v);});
+} else {
+var st = this.xrefStream(off, false);
+trailer = st.dict;
+if (st.blocked) blocked = blocked || st.blocked; else rev = st.rows;
+}
+if (!this.trailer) { this.trailer = trailer; this.size = intOf(dget(trailer, 'Size')); if (this.size === undefined) fail('structure', 'a trailer with no /Size');}
+var self = this; rev.forEach(function (v, k) { if (!self.entries.has(k)) self.entries.set(k, v);});
+prev = dget(trailer, 'Prev');
+if (prev!== undefined && intOf(prev) === undefined) fail('structure', 'a /Prev that is not an offset');
+off = intOf(prev);
+}
+this.encrypted = dget(this.trailer, 'Encrypt')!== undefined && dget(this.trailer, 'Encrypt').t!== 'null';
+if (blocked) throw new Blocked(blocked);
+};
+Pdf.prototype.table = function (p) {
+var b = this.b, rows = new Map(), lx = new Lexer(b, p, b.length, this.budget);
+for (;;) {
+lx.ws();
+if (startsAt(b, lx.p, 'trailer')) { lx.p += 7; break;}
+var start = lx.int(), count = lx.int();
+var q = lx.p; while (b[q] === 32) q++;
+q = eol(b, q);
+if (q === lx.p) fail('structure', 'a subsection header not ended by a line');
+if (!Number.isSafeInteger(start + count) || q + count * 20 > b.length) fail('structure', 'a subsection whose count overruns the file');
+this.budget.charge('tokens', count);
+for (var i = 0; i < count; i++) {
+var r = q + i * 20, s = latin1(b, r, r + 20);
+var m = /^(\d{10}) (\d{5}) ([nf])(?: \r| \n|\r\n)$/.exec(s);
+if (!m) fail('structure', 'a malformed cross-reference record');
+rows.set(start + i, m[3] === 'f'? { free: true, gen: +m[2]}: { type: 1, off: +m[1], gen: +m[2]});
+}
+lx.p = q + count * 20;
+}
+var trailer = lx.object(0);
+if (trailer.t!== 'dict') fail('structure', 'a trailer that is not a dictionary');
+return { rows: rows, trailer: trailer};
+};
+Pdf.prototype.rawObject = function (off, num, gen) { // `N G obj` at off -> {value, stream?:{start, length}}
+var b = this.b;
+if (!Number.isSafeInteger(off) || off < 0 || off >= b.length) fail('structure', 'an object offset past the end');
+var lx = new Lexer(b, off, b.length, this.budget);
+var n = lx.int(), g = lx.int(); lx.expectKw('obj');
+if ((num!== undefined && n!== num) || (gen!== undefined && g!== gen)) fail('structure', 'the object at ' + off + ' is ' + n + ' ' + g + ', not ' + num + ' ' + gen);
+var value = lx.object(0);
+lx.ws();
+if (value.t === 'dict' && startsAt(b, lx.p, 'stream')) {
+var s = lx.p + 6;
+if (b[s] === 13 && b[s + 1] === 10) s += 2; else if (b[s] === 10) s += 1; else fail('structure', 'stream not followed by an end of line');
+return { num: n, value: value, stream: { start: s}};
+}
+return { num: n, value: value};
+};
+Pdf.prototype.streamBytes = function (o, length) {
+var b = this.b, s = o.stream.start;
+if (!Number.isSafeInteger(length) || length < 0 || s + length > b.length) fail('structure', 'a stream /Length past the end');
+var e = s + length, k = e;
+if (b[k] === 13 && b[k + 1] === 10) k += 2; else if (b[k] === 10 || b[k] === 13) k += 1;
+if (!startsAt(b, k, 'endstream') &&!startsAt(b, e, 'endstream')) fail('structure', 'a stream /Length that misses endstream');
+return b.subarray(s, e);
+};
+Pdf.prototype.decode = function (dict, data, columns) { // -> bytes, or throws Blocked
+var f = dget(dict, 'Filter'), parms = dget(dict, 'DecodeParms');
+if (f && f.t === 'arr') { if (f.v.length > 1) throw new Blocked('unsupported-filter'); f = f.v[0];}
+if (parms && parms.t === 'arr') parms = parms.v[0];
+if (f === undefined || f.t === 'null') return data;
+if (f.t!== 'name' || f.v!== 'FlateDecode') throw new Blocked('unsupported-filter');
+var pred = 1, cols = 1, colors = 1, bpc = 8;
+if (parms && parms.t === 'dict') {
+var pv = intOf(dget(parms, 'Predictor')); if (pv!== undefined) pred = pv;
+var cv = intOf(dget(parms, 'Columns')); if (cv!== undefined) cols = cv;
+var co = intOf(dget(parms, 'Colors')); if (co!== undefined) colors = co;
+var bp = intOf(dget(parms, 'BitsPerComponent')); if (bp!== undefined) bpc = bp;
+} else if (parms!== undefined && parms.t!== 'null') throw new Blocked('unsupported-filter');
+if (!(pred === 1 || (pred >= 10 && pred <= 15)) || colors!== 1 || bpc!== 8) throw new Blocked('unsupported-filter');
+if (!this.inf.inflate) throw new Blocked('needs-inflate');
+var out = callInflate(this.inf.inflate, data, this.budget.room(), this.budget);
+if (pred === 1) return out;
+if (columns!== undefined && cols!== columns) fail('structure', 'a predictor /Columns that is not the row width');
+if (cols < 1 || out.length % (cols + 1)) fail('structure', 'a predictor row geometry that does not divide the body');
+var rows = out.length / (cols + 1), res = new Uint8Array(rows * cols);
+for (var r = 0; r < rows; r++) {
+var tag = out[r * (cols + 1)];
+for (var c = 0; c < cols; c++) {
+var x = out[r * (cols + 1) + 1 + c], a = c? res[r * cols + c - 1]: 0, up = r? res[(r - 1) * cols + c]: 0, ul = r && c? res[(r - 1) * cols + c - 1]: 0, v;
+if (tag === 0) v = x; else if (tag === 1) v = x + a; else if (tag === 2) v = x + up; else if (tag === 3) v = x + ((a + up) >> 1);
+else if (tag === 4) { var p = a + up - ul, pa = Math.abs(p - a), pb = Math.abs(p - up), pc = Math.abs(p - ul); v = x + (pa <= pb && pa <= pc? a: pb <= pc? up: ul);}
+else fail('structure', 'an unknown PNG predictor tag');
+res[r * cols + c] = v & 255;
+}
+}
+return res;
+};
+Pdf.prototype.xrefStream = function (off, companion) {
+var o;
+try { o = this.rawObject(off);} catch (e) {
+if (e instanceof DocInfoError && e.code === 'structure') fail('structure', companion? 'an /XRefStm that is not an xref stream': 'startxref lands on neither xref nor an xref stream');
+throw e;
+}
+var d = o.value;
+var ty = dget(d, 'Type');
+if (!o.stream ||!ty || ty.t!== 'name' || ty.v!== 'XRef') fail('structure', companion? 'an /XRefStm that is not an xref stream': 'startxref lands on neither xref nor an xref stream');
+var len = intOf(dget(d, 'Length')); if (len === undefined) fail('structure', 'an xref stream /Length that is not a direct integer');
+var raw = this.streamBytes(o, len);
+var w = dget(d, 'W'), size = intOf(dget(d, 'Size'));
+if (!w || w.t!== 'arr' || w.v.length!== 3 || size === undefined) fail('structure', 'an xref stream without a good /W and /Size');
+var W = w.v.map(function (x) { var n = intOf(x); if (n === undefined || n < 0 || n > 8) fail('structure', 'a /W field that is not 0..8'); return n;});
+var width = W[0] + W[1] + W[2]; if (width < 1) fail('structure', 'a /W with no width');
+var idx = dget(d, 'Index'), pairs = [];
+if (idx === undefined) pairs = [0, size];
+else { if (idx.t!== 'arr' || idx.v.length % 2) fail('structure', 'a bad /Index'); pairs = idx.v.map(function (x) { var n = intOf(x); if (n === undefined || n < 0) fail('structure', 'a bad /Index entry'); return n;});}
+var total = 0; for (var i = 1; i < pairs.length; i += 2) { total += pairs[i]; if (!Number.isSafeInteger(total) ||!Number.isSafeInteger(pairs[i - 1] + pairs[i])) fail('structure', 'an /Index that overflows');}
+var data;
+try { data = this.decode(d, raw, width);} catch (e) { if (e instanceof Blocked) return { dict: d, blocked: e.reason}; throw e;}
+if (data.length!== total * width) fail('structure', 'an xref stream whose body is not /Index rows of /W bytes');
+this.budget.charge('tokens', total);
+var rows = new Map(), p = 0;
+function field(n, dflt) { if (!n) return dflt; var v = 0; for (var k = 0; k < n; k++) v = v * 256 + data[p++]; return v;}
+for (var j = 0; j < pairs.length; j += 2) {
+for (var k = 0; k < pairs[j + 1]; k++) {
+var t = field(W[0], 1), f2 = field(W[1], 0), f3 = field(W[2], 0), num = pairs[j] + k;
+if (t === 0) rows.set(num, { free: true, gen: f3});
+else if (t === 1) rows.set(num, { type: 1, off: f2, gen: f3});
+else if (t === 2) rows.set(num, { type: 2, stm: f2, idx: f3});
+// other types are reserved: treated as the null object (ISO 32000-1 §7.5.8.3)
+}
+}
+return { dict: d, rows: rows};
+};
+Pdf.prototype.get = function (num, gen) { // the object value for N G, resolved through the xref; throws Blocked
+if (num >= this.size) fail('structure', 'object ' + num + ' is past the trailer /Size ' + this.size);
+var key = num + ' ' + gen;
+if (this.cache.has(key)) return this.cache.get(key);
+this.budget.charge('objects', 1);
+var e = this.entries.get(num), v;
+if (!e || e.free) v = { t: 'null'};
+else if (e.type === 1) {
+if (e.gen!== gen) v = { t: 'null'};
+else {
+var o = this.rawObject(e.off, num, gen);
+if (o.stream) {
+var L = dget(o.value, 'Length');
+var len = L && L.t === 'ref'? intOf(this.resolve(L, 1)): intOf(L);
+this.streamBytes(o, len);
+v = { t: 'stream', dict: o.value, o: o, len: len};
+} else v = o.value;
+}
+} else {
+if (gen!== 0) v = { t: 'null'};
+else v = this.fromObjStm(num, e.stm, e.idx);
+}
+this.cache.set(key, v);
+return v;
+};
+Pdf.prototype.fromObjStm = function (num, stm, idx) {
+if (this.encrypted) throw new Blocked('encrypted');
+var s = this.get(stm, 0);
+if (s.t!== 'stream') fail('structure', 'an object stream that is not a stream');
+var ty = dget(s.dict, 'Type');
+if (!ty || ty.t!== 'name' || ty.v!== 'ObjStm') fail('structure', 'an object stream without /Type /ObjStm');
+if (!s.decoded) s.decoded = this.decode(s.dict, this.streamBytes(s.o, s.len));
+var data = s.decoded, n = intOf(dget(s.dict, 'N')), first = intOf(dget(s.dict, 'First'));
+if (n === undefined || first === undefined || first > data.length) fail('structure', 'an object stream whose /N or /First overruns');
+if (idx >= n) fail('structure', 'an object stream index past /N');
+var lx = new Lexer(data, 0, first, this.budget), pairs = [];
+for (var i = 0; i < n; i++) { var on = lx.int(), oo = lx.int(); if (first + oo > data.length || (i && oo < pairs[i - 1][1])) fail('structure', 'an object stream offset out of order or past the end'); pairs.push([on, oo]);}
+if (pairs[idx][0]!== num) fail('structure', 'object stream slot ' + idx + ' names object ' + pairs[idx][0] + ', not ' + num);
+var a = first + pairs[idx][1], z = idx + 1 < n? first + pairs[idx + 1][1]: data.length;
+return new Lexer(data, a, z, this.budget).object(0);
+};
+Pdf.prototype.resolve = function (v, depth) {
+var seen = {};
+for (var hops = 0; v && v.t === 'ref'; hops++) {
+var k = v.num + ' ' + v.gen;
+if (seen[k]) fail('structure', 'a reference cycle at ' + k);
+if (hops > LIMITS.depth) fail('budget', 'a reference chain longer than ' + LIMITS.depth);
+seen[k] = true; v = this.get(v.num, v.gen);
+}
+return v;
+};
+
+function readPdf(b, inf, budget) {
+var r = new Result('pdf'), pdf = new Pdf(b, inf, budget);
+try { pdf.chain();} catch (e) {
+if (!(e instanceof Blocked)) throw e;
+r.encrypted = pdf.encrypted; r.block(['creator', 'pages', 'title'], e.reason); return r.out();
+}
+r.encrypted = pdf.encrypted;
+var t = pdf.trailer, root = null;
+// the page count (R1.2.4, R1.2.6)
+try {
+root = pdf.resolve(dget(t, 'Root'), 0);
+if (!root || root.t!== 'dict') fail('structure', 'a /Root that is not a dictionary');
+var pages = pdf.resolve(dget(root, 'Pages'), 0);
+var count = pages && pages.t === 'dict'? pdf.resolve(dget(pages, 'Count'), 0): undefined;
+var n = count && count.t === 'n' && count.int? countOf(count.v): undefined;
+if (n === undefined) r.block(['pages'], 'malformed'); else r.pages = n;
+} catch (e) { if (!(e instanceof Blocked)) throw e; r.block(['pages'], e.reason); root = root && root.t === 'dict'? root: null;}
+// the information dictionary
+if (pdf.encrypted) { r.block(['creator', 'title'], 'encrypted'); return r.out();}
+try {
+var iv = dget(t, 'Info'), info = null;
+if (iv!== undefined && iv.t!== 'null') {
+if (iv.t!== 'ref') { r.block(['creator', 'title'], 'malformed'); return r.out();}
+info = pdf.resolve(iv, 0);
+if (info.t === 'null') info = null;
+else if (info.t!== 'dict') { r.block(['creator', 'title'], 'malformed'); return r.out();}
+}
+var pairs = [['title', 'Title'], ['creator', 'Author']];
+for (var i = 0; i < pairs.length; i++) {
+var v = info? pdf.resolve(dget(info, pairs[i][1]), 0): undefined;
+if (v === undefined || v.t === 'null') continue;
+if (v.t!== 'str') { r.block([pairs[i][0]], 'malformed'); continue;}
+r.text(pairs[i][0], pdfText(v.b));
+}
+if (r.title === null &&!r.why['title:budget'] &&!r.why['title:malformed'] && root && dget(root, 'Metadata')!== undefined) r.block(['title'], 'xmp-only');
+} catch (e) { if (!(e instanceof Blocked)) throw e; r.block(['creator', 'title'], e.reason);}
+return r.out();
+}
+
+// =========================================================================================================================
+// Zip
+// =========================================================================================================================
+var CRC = (function () { var t = new Int32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1? 0xedb88320 ^ (c >>> 1): c >>> 1; t[n] = c;} return t;})();
+function crc32(b) { var c = -1; for (var i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0;}
+function u16(b, p) { return b[p] | (b[p + 1] << 8);}
+function u32(b, p) { return (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16)) + b[p + 3] * 0x1000000;}
+function partKey(name) { // a logical part name: percent-decoded, case-folded (OPC part names compare that way)
+var s = name;
+try { s = decodeURIComponent(name.replace(/%(?![0-9a-fA-F]{2})/g, '%25'));} catch (_) { fail('structure', 'a bad percent escape in a part name');}
+return s.replace(/^\/+/, '').toLowerCase();
+}
+
+function Zip(b, inf, budget) {
+this.b = b; this.inf = inf; this.budget = budget; this.read = [];
+var floor = Math.max(0, b.length - 65557), found = [];
+for (var p = b.length - 22; p >= floor; p--) {
+if (u32(b, p)!== 0x06054b50) continue;
+var cl = u16(b, p + 20), dn = u16(b, p + 4), dcd = u16(b, p + 6), en = u16(b, p + 8), tot = u16(b, p + 10), cs = u32(b, p + 12), co = u32(b, p + 16);
+if (p + 22 + cl!== b.length || dn!== 0 || dcd!== 0 || en!== tot) continue;
+if (p >= 20 && u32(b, p - 20) === 0x07064b50) fail('format', 'a Zip64 archive is not read');
+if (tot === 0xffff || cs === 0xffffffff || co === 0xffffffff) fail('format', 'a Zip64 archive is not read');
+if (co + cs!== p) continue;
+found.push({ p: p, count: tot, size: cs, off: co});
+}
+if (!found.length) fail('structure', 'no end-of-central-directory record that fits');
+if (found.length > 1) fail('structure', 'more than one end-of-central-directory record fits');
+var e = found[0]; this.cdOff = e.off; this.entries = []; this.byKey = {};
+var q = e.off, end = e.off + e.size;
+this.budget.charge('tokens', e.count);
+for (var i = 0; i < e.count; i++) {
+if (q + 46 > end || u32(b, q)!== 0x02014b50) fail('structure', 'the central directory holds fewer records than it declares');
+var flags = u16(b, q + 8), nl = u16(b, q + 28), xl = u16(b, q + 30), kl = u16(b, q + 32);
+if (q + 46 + nl + xl + kl > end) fail('structure', 'a directory record past the directory');
+var nameBytes = b.subarray(q + 46, q + 46 + nl);
+var ent = { name: (flags & 0x800)? utf8(nameBytes, true): latin1(nameBytes, 0, nameBytes.length), nameBytes: nameBytes, flags: flags,
+method: u16(b, q + 10), crc: u32(b, q + 16), csize: u32(b, q + 20), usize: u32(b, q + 24), off: u32(b, q + 42)};
+if (ent.csize === 0xffffffff || ent.usize === 0xffffffff || ent.off === 0xffffffff) fail('format', 'a Zip64 entry is not read');
+var key = partKey(ent.name);
+if (this.byKey[key]) fail('structure', 'two entries name one part: ' + ent.name);
+this.byKey[key] = ent; this.entries.push(ent);
+q += 46 + nl + xl + kl;
+}
+if (q!== end) fail('structure', 'the central directory holds more than it declares');
+}
+Zip.prototype.has = function (name) { return!!this.byKey[partKey(name)];};
+Zip.prototype.part = function (name) { // the part's decoded bytes; throws Blocked('needs-inflate')
+var b = this.b, e = this.byKey[partKey(name)];
+if (!e) fail('structure', 'no part ' + name);
+var p = e.off;
+if (p + 30 > this.cdOff || u32(b, p)!== 0x04034b50) fail('structure', 'no local header for ' + e.name);
+var lf = u16(b, p + 6), lm = u16(b, p + 8), nl = u16(b, p + 26), xl = u16(b, p + 28);
+var ds = p + 30 + nl + xl, de = ds + e.csize;
+if (ds > this.cdOff || de > this.cdOff) fail('structure', 'the payload of ' + e.name + ' runs into the central directory');
+var ln = b.subarray(p + 30, p + 30 + nl);
+if (ln.length!== e.nameBytes.length || ln.some(function (c, i) { return c!== e.nameBytes[i];})) fail('structure', 'a local header whose name disagrees with the directory: ' + e.name);
+if (lm!== e.method || (lf & 8)!== (e.flags & 8)) fail('structure', 'a local header that disagrees with the directory: ' + e.name);
+var recEnd = de;
+if (!(e.flags & 8)) {
+if (u32(b, p + 14)!== e.crc || u32(b, p + 18)!== e.csize || u32(b, p + 22)!== e.usize) fail('structure', 'a local CRC or size that disagrees with the directory: ' + e.name);
+} else {
+var ok = false;
+var tries = u32(b, de) === 0x08074b50? [4, 0]: [0];
+for (var t = 0; t < tries.length &&!ok; t++) {
+var s = de + tries[t];
+if (s + 12 <= this.cdOff && u32(b, s) === e.crc && u32(b, s + 4) === e.csize && u32(b, s + 8) === e.usize) { ok = true; recEnd = s + 12;}
+}
+if (!ok) fail('structure', 'a data descriptor that disagrees with the directory: ' + e.name);
+}
+for (var i = 0; i < this.read.length; i++) if (p < this.read[i][1] && this.read[i][0] < recEnd) fail('structure', 'two selected records overlap');
+this.read.push([p, recEnd]);
+if (e.usize > this.budget.room()) fail('budget', e.name + ' declares more than the decode budget left');
+var data = b.subarray(ds, de), out;
+if (e.method === 0) {
+if (e.csize!== e.usize) fail('structure', 'a stored part whose length is not its size: ' + e.name);
+this.budget.charge('decoded', e.usize); out = data;
+} else if (e.method === 8) {
+if (!this.inf.inflateRaw) throw new Blocked('needs-inflate');
+out = callInflate(this.inf.inflateRaw, data, e.usize, this.budget);
+if (out.length!== e.usize) fail('structure', 'a part that inflates to another size than it declares: ' + e.name);
+} else fail('structure', 'compression method ' + e.method + ' is not read');
+if (crc32(out)!== e.crc) fail('structure', 'a CRC-32 that does not match: ' + e.name);
+return out;
+};
+
+// ---- XML: a bounded tokenizer, never a general parser (R1.3.4, R1.2.5) ----------------------------------------------------
+var XML_NS = 'http://www.w3.org/XML/1998/namespace';
+function xmlChar(cp) { return cp === 9 || cp === 10 || cp === 13 || (cp >= 0x20 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) || (cp >= 0x10000 && cp <= 0x10ffff);}
+function xmlRefs(s) {
+return s.replace(/&([^;&]*);?/g, function (m, body) {
+if (m[m.length - 1]!== ';') fail('structure', 'an unterminated XML reference');
+if (body === 'lt') return '<'; if (body === 'gt') return '>'; if (body === 'amp') return '&'; if (body === 'quot') return '"'; if (body === 'apos') return "'";
+var mm = /^#(?:x([0-9a-fA-F]{1,6})|([0-9]{1,7}))$/.exec(body);
+if (!mm) fail('structure', 'an XML reference that is not one of the five or numeric: &' + body + ';');
+var cp = mm[1]? parseInt(mm[1], 16): parseInt(mm[2], 10);
+if (!xmlChar(cp)) fail('structure', 'an XML character reference that is not a Char');
+return String.fromCodePoint(cp);
+});
+}
+function xmlDoc(bytes, budget) {
+var s;
+if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) s = utf16(bytes.subarray(2), false);
+else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) s = utf16(bytes.subarray(2), true);
+else if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) s = utf8(bytes.subarray(3), true);
+else if (bytes.length >= 2 && (bytes[0] === 0 || bytes[1] === 0)) fail('structure', 'UTF-16 XML without a byte-order mark');
+else s = utf8(bytes, true);
+var root = null, stack = [], i = 0, n = s.length;
+function scope() { return stack.length? stack[stack.length - 1].ns: { xml: XML_NS};}
+while (i < n) {
+budget.charge('tokens', 1);
+var lt = s.indexOf('<', i);
+if (lt < 0) lt = n;
+if (lt > i) {
+var txt = s.slice(i, lt);
+if (stack.length) stack[stack.length - 1].text += xmlRefs(txt);
+else if (/[^ \t\r\n]/.test(txt)) fail('structure', 'text outside the XML root');
+i = lt; continue;
+}
+if (s.startsWith('<!--', i)) { var ce = s.indexOf('-->', i + 4); if (ce < 0) fail('structure', 'an unterminated XML comment'); i = ce + 3; continue;}
+if (s.startsWith('<![CDATA[', i)) {
+var de = s.indexOf(']]>', i + 9); if (de < 0) fail('structure', 'an unterminated CDATA section');
+if (!stack.length) fail('structure', 'CDATA outside the XML root');
+stack[stack.length - 1].text += s.slice(i + 9, de); i = de + 3; continue;
+}
+if (s.startsWith('<!', i)) fail('structure', 'an XML part declaring a DTD or other markup declaration');
+if (s.startsWith('<?', i)) { var pe = s.indexOf('?>', i + 2); if (pe < 0) fail('structure', 'an unterminated processing instruction'); i = pe + 2; continue;}
+var gt = -1, q = null;
+for (var k = i + 1; k < n; k++) { var c = s[k]; if (q) { if (c === q) q = null;} else if (c === '"' || c === "'") q = c; else if (c === '>') { gt = k; break;}}
+if (gt < 0) fail('structure', 'an unterminated XML tag');
+var tag = s.slice(i + 1, gt); i = gt + 1;
+if (tag[0] === '/') {
+var nm = tag.slice(1).trim(), top = stack.pop();
+if (!top || top.qname!== nm) fail('structure', 'a mismatched XML end tag');
+continue;
+}
+var selfClose = tag[tag.length - 1] === '/'; if (selfClose) tag = tag.slice(0, -1);
+var m = /^([^\s=\/]+)/.exec(tag); if (!m) fail('structure', 'an XML tag with no name');
+var qname = m[1], rest = tag.slice(qname.length), attrs = [], am, re = /\s+([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g, last = 0;
+while ((am = re.exec(rest))) { if (am.index!== last) fail('structure', 'a malformed XML attribute'); attrs.push([am[1], xmlRefs(am[3]!== undefined? am[3]: am[4])]); last = re.lastIndex;}
+if (rest.slice(last).trim()) fail('structure', 'a malformed XML attribute');
+var ns = Object.assign({}, scope());
+attrs.forEach(function (a) { if (a[0] === 'xmlns') ns[''] = a[1]; else if (a[0].indexOf('xmlns:') === 0) ns[a[0].slice(6)] = a[1];});
+var resolveQ = function (q2, isAttr) {
+var c2 = q2.indexOf(':'); var pre = c2 < 0? '': q2.slice(0, c2), loc = c2 < 0? q2: q2.slice(c2 + 1);
+if (isAttr &&!pre) return { ns: '', local: loc};
+if (pre && ns[pre] === undefined) fail('structure', 'an unbound XML prefix ' + pre);
+return { ns: ns[pre] || '', local: loc};
+};
+var el = { qname: qname, ns: ns, name: resolveQ(qname, false), attrs: {}, kids: [], text: ''};
+attrs.forEach(function (a) { if (a[0] === 'xmlns' || a[0].indexOf('xmlns:') === 0) return; var r2 = resolveQ(a[0], true); el.attrs[r2.ns + '|' + r2.local] = a[1];});
+if (stack.length) stack[stack.length - 1].kids.push(el);
+else if (root) fail('structure', 'two XML roots'); else root = el;
+if (!selfClose) { stack.push(el); if (stack.length > LIMITS.depth) fail('budget', 'XML nests deeper than ' + LIMITS.depth);}
+}
+if (stack.length ||!root) fail('structure', 'an unclosed or empty XML document');
+return root;
+}
+function kid(el, ns, local) {
+var hits = el.kids.filter(function (k) { return ns.indexOf(k.name.ns) >= 0 && k.name.local === local;});
+if (hits.length > 1) fail('structure', 'two <' + local + '> elements under one parent');
+return hits[0] || null;
+}
+var DC = ['http://purl.org/dc/elements/1.1/'];
+var CORE_NS = ['http://schemas.openxmlformats.org/package/2006/metadata/core-properties'];
+var EXT_NS = ['http://schemas.openxmlformats.org/officeDocument/2006/extended-properties', 'http://purl.oclc.org/ooxml/officeDocument/extendedProperties'];
+var REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+var CT_NS = 'http://schemas.openxmlformats.org/package/2006/content-types';
+var CT_CORE = 'application/vnd.openxmlformats-package.core-properties+xml';
+var CT_EXT = 'application/vnd.openxmlformats-officedocument.extended-properties+xml';
+
+function resolveTarget(target) { // an OPC relationship target from the package root -> a part name (R1.1.6)
+if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || target.indexOf('//') === 0) fail('structure', 'a relationship target outside the package');
+var segs = [];
+target.split('#')[0].split('/').forEach(function (seg, i) {
+if (seg === '' || seg === '.') return;
+if (seg === '..') { if (!segs.length) fail('structure', 'a relationship target that leaves the package'); segs.pop(); return;}
+segs.push(seg);
+});
+if (!segs.length) fail('structure', 'an empty relationship target');
+return segs.join('/');
+}
+
+function readOoxml(zip) {
+var r = new Result('ooxml'), types, rels;
+try { types = xmlDoc(zip.part('[Content_Types].xml'), zip.budget); rels = zip.has('_rels/.rels')? xmlDoc(zip.part('_rels/.rels'), zip.budget): null;}
+catch (e) { if (!(e instanceof Blocked)) throw e; r.block(FIELDS, e.reason); return r.out();}
+if (types.name.ns!== CT_NS || types.name.local!== 'Types') fail('structure', 'a [Content_Types].xml that is not Types');
+var defaults = {}, overrides = {};
+types.kids.forEach(function (k) {
+if (k.name.ns!== CT_NS) return;
+if (k.name.local === 'Default') defaults[String(k.attrs['|Extension'] || '').toLowerCase()] = k.attrs['|ContentType'];
+if (k.name.local === 'Override') overrides[partKey(String(k.attrs['|PartName'] || ''))] = k.attrs['|ContentType'];
+});
+function typeOf(part) { var o = overrides[partKey(part)]; if (o!== undefined) return o; var dot = part.lastIndexOf('.'); return dot < 0? undefined: defaults[part.slice(dot + 1).toLowerCase()];}
+if (!rels) return r.out();
+if (rels.name.ns!== REL_NS || rels.name.local!== 'Relationships') fail('structure', 'a _rels/.rels that is not Relationships');
+var core = null, ext = null, main = null;
+rels.kids.forEach(function (k) {
+if (k.name.ns!== REL_NS || k.name.local!== 'Relationship') return;
+var ty = String(k.attrs['|Type'] || ''), tg = String(k.attrs['|Target'] || ''), external = k.attrs['|TargetMode'] === 'External';
+var which = /\/metadata\/core-properties$/.test(ty)? 'core': /\/extended-properties$|\/extendedProperties$/.test(ty)? 'ext': /\/officeDocument$/.test(ty)? 'main': null;
+if (!which) return;
+if (which === 'main') { if (!external && main === null) main = resolveTarget(tg); return;}
+if (external) fail('structure', 'an external properties target');
+var part = resolveTarget(tg);
+if (which === 'core') { if (core!== null) fail('structure', 'two core-properties relationships'); core = part;}
+else { if (ext!== null) fail('structure', 'two extended-properties relationships'); ext = part;}
+});
+if (core!== null) {
+if (!zip.has(core)) fail('structure', 'the core-properties part is not in the package: ' + core);
+if (typeOf(core)!== CT_CORE) fail('structure', 'the core-properties target is not a core-properties part: ' + core);
+try {
+var cx = xmlDoc(zip.part(core), zip.budget);
+if (CORE_NS.indexOf(cx.name.ns) < 0 || cx.name.local!== 'coreProperties') fail('structure', 'a core part that is not coreProperties');
+var tt = kid(cx, DC, 'title'), cr = kid(cx, DC, 'creator'), lm = kid(cx, CORE_NS, 'lastModifiedBy');
+r.text('title', tt && tt.text); r.text('creator', cr && cr.text); r.text('last_modified_by', lm && lm.text);
+} catch (e) { if (!(e instanceof Blocked)) throw e; r.block(['creator', 'last_modified_by', 'title'], e.reason);}
+}
+var mt = main === null? '': String(typeOf(main) || '');
+var tagName = /wordprocessingml|ms-word/.test(mt)? 'Pages': /presentationml|ms-powerpoint/.test(mt)? 'Slides': null;
+if (ext!== null) {
+if (!zip.has(ext)) fail('structure', 'the extended-properties part is not in the package: ' + ext);
+if (typeOf(ext)!== CT_EXT) fail('structure', 'the extended-properties target is not an extended-properties part: ' + ext);
+try {
+var ex = xmlDoc(zip.part(ext), zip.budget);
+if (EXT_NS.indexOf(ex.name.ns) < 0 || ex.name.local!== 'Properties') fail('structure', 'an extended part that is not Properties');
+if (tagName) {
+var pg = kid(ex, EXT_NS, tagName);
+if (pg) { var txt = pg.text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, ''); if (txt) { var nn = countOf(txt); if (nn === undefined) r.block(['pages'], 'malformed'); else r.pages = nn;}}
+}
+} catch (e) { if (!(e instanceof Blocked)) throw e; r.block(['pages'], e.reason);}
+}
+return r.out();
+}
+
+var MF_NS = 'urn:oasis:names:tc:opendocument:xmlns:manifest:1.0';
+var OFFICE_NS = ['urn:oasis:names:tc:opendocument:xmlns:office:1.0'];
+var META_NS = ['urn:oasis:names:tc:opendocument:xmlns:meta:1.0'];
+function readOdf(zip) {
+var r = new Result('odf'), enc = {};
+r.encrypted = null;
+if (zip.has('META-INF/manifest.xml')) {
+try {
+var mf = xmlDoc(zip.part('META-INF/manifest.xml'), zip.budget);
+if (mf.name.ns!== MF_NS || mf.name.local!== 'manifest') fail('structure', 'a manifest that is not manifest:manifest');
+mf.kids.forEach(function (k) {
+if (k.name.ns === MF_NS && k.name.local === 'file-entry' && k.kids.some(function (c) { return c.name.ns === MF_NS && c.name.local === 'encryption-data';})) enc[partKey(String(k.attrs[MF_NS + '|full-path'] || ''))] = true;
+});
+r.encrypted = Object.keys(enc).length > 0;
+} catch (e) { if (!(e instanceof Blocked)) throw e; r.block(['encrypted'], e.reason); r.encrypted = null;}
+}
+if (enc['meta.xml']) { r.block(FIELDS, 'encrypted'); return r.out();}
+if (!zip.has('meta.xml')) return r.out();
+try {
+var doc = xmlDoc(zip.part('meta.xml'), zip.budget);
+if (OFFICE_NS.indexOf(doc.name.ns) < 0 || doc.name.local!== 'document-meta') fail('structure', 'a meta.xml that is not office:document-meta');
+var m = kid(doc, OFFICE_NS, 'meta');
+if (!m) return r.out();
+var tt = kid(m, DC, 'title'), ic = kid(m, META_NS, 'initial-creator'), lm = kid(m, DC, 'creator'), st = kid(m, META_NS, 'document-statistic');
+r.text('title', tt && tt.text); r.text('creator', ic && ic.text); r.text('last_modified_by', lm && lm.text);
+var pc = st? st.attrs[META_NS[0] + '|page-count']: undefined;
+if (pc!== undefined) { var n = countOf(pc.trim()); if (n === undefined) r.block(['pages'], 'malformed'); else r.pages = n;}
+} catch (e) { if (!(e instanceof Blocked)) throw e; r.block(FIELDS, e.reason);}
+return r.out();
+}
+
+function readZip(b, inf, budget) {
+var zip = new Zip(b, inf, budget);
+var first = zip.entries.slice().sort(function (x, y) { return x.off - y.off;})[0];
+if (first && first.name === 'mimetype') {
+if (first.method!== 0) fail('format', 'an ODF mimetype that is not stored');
+var mt = latin1(zip.part('mimetype'), 0, first.usize);
+if (mt.indexOf('application/vnd.oasis.opendocument.')!== 0) fail('format', 'a mimetype that is not ODF: ' + mt.slice(0, 64));
+return readOdf(zip);
+}
+if (zip.has('[Content_Types].xml')) return readOoxml(zip);
+fail('format', 'a zip that is neither OOXML nor ODF');
+}
+
+// =========================================================================================================================
+function readDocInfo(bytes, options) {
+var b = toU8(bytes), o = options || {};
+var inf = { inflate: typeof o.inflate === 'function'? o.inflate: null, inflateRaw: typeof o.inflateRaw === 'function'? o.inflateRaw: null};
+var budget = new Budget();
+try {
+if (b.length >= 4 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) fail('format', 'an OLE compound file (a legacy Office file or an encrypted OOXML package) is not read');
+if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && (b[2] === 3 || b[2] === 5) && (b[3] === 4 || b[3] === 6)) return readZip(b, inf, budget);
+if (lastIndexOf(b, '%PDF-', Math.min(b.length, 1024) - 5, 0) >= 0) return readPdf(b, inf, budget);
+fail('format', 'neither a PDF nor an OOXML or ODF zip');
+} catch (e) {
+if (e instanceof DocInfoError) throw e;
+if (e instanceof Blocked) fail('structure', 'blocked: ' + e.reason);
+fail('structure', 'malformed: ' + (e && e.message? e.message: String(e)));
+}
+}
+
+function nodeInflaters(zlib) {
+return {
+inflate: function (b, max) { return zlib.inflateSync(b, { maxOutputLength: Math.max(1, max)});},
+inflateRaw: function (b, max) {
+var r = zlib.inflateRawSync(b, { maxOutputLength: Math.max(1, max), info: true});
+if (r.engine.bytesWritten!== b.length) throw new Error('the deflate stream ends before its payload does (' + r.engine.bytesWritten + ' of ' + b.length + ' bytes)');
+return r.buffer;
+},
+};
+}
+
+if (typeof window!== 'undefined') {
+window.LoopGifts = window.LoopGifts || {};
+window.LoopGifts.readDocInfo = readDocInfo;
+window.LoopGifts['doc-info'] = { readDocInfo: readDocInfo, DocInfoError: DocInfoError};
+}
+if (typeof module!== 'undefined' && module.exports) {
+module.exports = { readDocInfo: readDocInfo, DocInfoError: DocInfoError, nodeInflaters: nodeInflaters};
+}
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) {
+var fs = require('fs');
+var args = process.argv.slice(2);
+var USAGE = 'usage: node doc-info.js FILE\n prints a PDF\'s or an OOXML/ODF file\'s stated title, people and page count as JSON\n exit 0 read · 3 malformed (DocInfoError) · 2 usage, unreadable, not a file, or over 256 MiB\n';
+if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) { process.stdout.write(USAGE); process.exit(0);}
+if (args.length!== 1) { process.stderr.write(USAGE); process.exit(2);}
+var st;
+try { st = fs.statSync(args[0]);} catch (e) { process.stderr.write('doc-info: cannot read ' + args[0] + '\n'); process.exit(2);}
+if (!st.isFile()) { process.stderr.write('doc-info: not a file: ' + args[0] + '\n'); process.exit(2);}
+var size = st.size;
+if (size > LIMITS.file) { process.stderr.write('doc-info: the file is over 256 MiB\n'); process.exit(2);}
+try {
+var res = readDocInfo(fs.readFileSync(args[0]), nodeInflaters(require('zlib')));
+process.stdout.write(JSON.stringify(res, Object.keys(res).sort()) + '\n');
+} catch (e) {
+if (e instanceof DocInfoError) { process.stderr.write('doc-info: ' + e.code + ': ' + e.message + '\n'); process.exit(3);}
+throw e;
+}
+}
+
+test_doc-info.js 563 lines on GitHub →
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// test_eclipse.js — eclipse's battery: node test_eclipse.js
+// test_doc-info.js — the doc-info Gift's tests (the-library AV4, U-G2 documents; Blueprint
+// the doc-info Blueprint v1.2). Written red before doc-info.js (S06.2234-swift-disco-7hkvzg).
+// Three parts: the frozen corpus in fixtures/ (good files, read with and without an inflate, checked against the oracles
+// pdfinfo and Python's zipfile + xml.etree when present — absent tools are SKIPPED and said so); good cases built here
+// (sparse ids, a hybrid update over a free entry, a PNG-predicted xref stream, an indirect /Count, a renamed core part
+// with a prefixed CDATA title, streamed zip entries); and every known-bad vector of B6, each built here by mutation.
+// Run: node test_doc-info.js
 'use strict';
-const assert = require('assert'), path = require('path'), fs = require('fs'), os = require('os'), cp = require('child_process');
-const FILE = path.join(__dirname, 'eclipse.js'), E = require(FILE);
-let n = 0; const t = (name, f) => { try { f(); n++;} catch (e) { console.log('FAIL ' + name + ': ' + e.message); process.exitCode = 1;}};
-const box = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], see = (...shapes) => E.see({ shapes});
-const is = (r, want) => assert.deepStrictEqual(r, Object.assign({ ok: true, hidden: [], part: [], flat: [], loose: [], whole: 0}, want));
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const crypto = require('crypto');
+const { spawnSync} = require('child_process');
+const { readDocInfo, DocInfoError} = require(path.join(__dirname, 'doc-info.js'));
 
-t('the coffee table behind the couch is hidden, and the couch behind the coffee table is not', () => { is(see(box(2, 2, 3, 3), box(0, 0, 9, 9)), { hidden: [0], whole: 1}); is(see(box(0, 0, 9, 9), box(2, 2, 3, 3)), { part: [0], whole: 1});});
-t('a shape exactly the size of its cover is hidden', () => is(see(box(1, 1, 4, 4), box(1, 1, 4, 4)), { hidden: [0], whole: 1}));
-t('two that cover it only together hide it, and a crack one wide between them does not', () => { is(see(box(2, 2, 6, 4), box(0, 0, 5, 9), box(5, 0, 5, 9)), { hidden: [0], whole: 2}); is(see(box(2, 2, 6, 4), box(0, 0, 5, 9), box(6, 0, 5, 9)), { part: [0], whole: 2});});
-t('slanted covers that meet on a slant hide it', () => is(see(box(1, 1, 6, 6), [[0, 0], [9, 0], [0, 9]], [[9, 0], [9, 9], [0, 9]]), { hidden: [0], whole: 2}));
-t('a sliver no pixel would catch still counts as seen', () => is(see([[0, 0], [7000, 1], [7000, 2]], [[1, 0], [7000, 0], [7000, 9], [1, 9]]), { part: [0], whole: 1}));
-t('a cover that only touches its edge covers nothing', () => is(see(box(0, 0, 4, 4), box(4, 0, 4, 4), box(0, 4, 4, 4), box(4, 4, 1, 1)), { whole: 4}));
-t('which way round a shape is wound makes no difference', () => { const r = (s) => s.slice().reverse(); is(see(r(box(2, 2, 3, 3)), box(0, 0, 9, 9)), { hidden: [0], whole: 1}); is(see(box(2, 2, 3, 3), r(box(0, 0, 9, 9))), { hidden: [0], whole: 1});});
-t('a hidden shape is not needed to hide another: its covers do it', () => is(see(box(3, 3, 1, 1), box(2, 2, 3, 3), box(0, 0, 9, 9)), { hidden: [0, 1], whole: 1}));
-t('no area, nothing to see: a line, a point, a line there and back', () => is(see([[0, 0], [4, 4], [8, 8]], [[1, 1], [1, 1], [1, 1]], [[0, 0], [4, 0], [0, 0]]), { flat: [0, 1, 2]}));
-t('a point on a side, or said twice, leaves a plain shape plain', () => is(see(box(2, 2, 3, 3), [[0, 0], [5, 0], [9, 0], [9, 0], [9, 9], [0, 9]]), { hidden: [0], whole: 1}));
-t('a dart, a bow tie, a star and a square gone round twice cover nothing', () => {
-const tiny = box(4, 4, 1, 1), dart = [[0, 0], [9, 4], [0, 9], [1, 4]], bow = [[0, 0], [9, 9], [9, 0], [0, 9]], star = [[5, 0], [8, 9], [0, 3], [9, 3], [2, 9]], twice = box(0, 0, 9, 9).concat(box(0, 0, 9, 9));
-for (const s of [dart, bow, star, twice, [[0, 0], [9, 0], [9, 9], [9, 12], [9, 9], [0, 9]]]) is(see(tiny, s), { loose: [1], whole: 1});
+const FX = path.join(__dirname, 'fixtures');
+const INFLATE = {
+inflate: (b, max) => zlib.inflateSync(b, { maxOutputLength: max}),
+inflateRaw: (b, max) => zlib.inflateRawSync(b, { maxOutputLength: max}),
+};
+// The CLI's adapter refuses unconsumed input (R1.1.5); the tests use the Gift's own exported adapter when it has one.
+let passed = 0, failed = 0, skipped = 0;
+function t(name, fn) {
+try { fn(); passed++; console.log(`ok ${name}`);} catch (e) { failed++; console.log(`FAIL ${name}\n ${e && e.stack? e.stack.split('\n').slice(0, 3).join('\n '): e}`);}
+}
+function skip(name, why) { skipped++; console.log(`SKIP ${name} — ${why}`);}
+const have = (cmd, arg) => spawnSync(cmd, [arg || '-v'], { encoding: 'utf8'}).error === undefined;
+const read = (b, o) => readDocInfo(b, o === undefined? nodeInflate(): o);
+function nodeInflate() {
+const m = require(path.join(__dirname, 'doc-info.js'));
+return m.nodeInflaters? m.nodeInflaters(zlib): INFLATE;
+}
+function throwsDoc(fn, code, msg) {
+let err = null;
+try { fn();} catch (e) { err = e;}
+assert.ok(err, `expected DocInfoError (${msg || code}), got a result`);
+assert.ok(err instanceof DocInfoError, `expected DocInfoError, got ${err && err.constructor && err.constructor.name}: ${err && err.message}`);
+if (code) assert.strictEqual(err.code, code, `code for ${msg || ''}: ${err.message}`);
+if (process.env.DOC_INFO_SHOW) console.log(`MSG ${msg} => [${err.code}] ${err.message}`);
+return err;
+}
+const fx = (name) => fs.readFileSync(path.join(FX, name));
+const R = (over) => Object.assign({ format: 'pdf', title: null, creator: null, last_modified_by: null, pages: null, encrypted: false, unreached: []}, over);
+const B = (s) => Buffer.from(s, 'latin1');
+
+// ---- a tiny PDF writer (tests only) ------------------------------------------------------------------------------
+// objects: [[num, body]] with body a string or Buffer (a stream body includes its own dictionary and stream keywords).
+function obj(num, body, gen = 0) { return Buffer.concat([B(`${num} ${gen} obj\n`), Buffer.isBuffer(body)? body: B(body), B('\nendobj\n')]);}
+function stream(dict, data) { return Buffer.concat([B(`<<${dict}/Length ${data.length}>>\nstream\n`), data, B('\nendstream')]);}
+function xrefTable(entries) { // entries: Map num -> {off, gen, free}; subsections by run
+const nums = [...entries.keys()].sort((a, b) => a - b); let out = 'xref\n'; let i = 0;
+while (i < nums.length) {
+let j = i; while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++;
+out += `${nums[i]} ${j - i + 1}\n`;
+for (let k = i; k <= j; k++) { const e = entries.get(nums[k]); out += `${String(e.off).padStart(10, '0')} ${String(e.gen).padStart(5, '0')} ${e.free? 'f': 'n'} \n`;}
+i = j + 1;
+}
+return out;
+}
+function buildPdf(objects, trailer, opt = {}) {
+const parts = [B(`%PDF-1.7\n%\xe2\xe3\xcf\xd3\n`)]; let pos = parts[0].length; const entries = new Map([[0, { off: 0, gen: 65535, free: true}]]);
+for (const [num, body, gen] of objects) { const o = obj(num, body, gen || 0); entries.set(num, { off: pos, gen: gen || 0}); parts.push(o); pos += o.length;}
+for (const [num, gen] of (opt.free || [])) entries.set(num, { off: 0, gen, free: true});
+const size = opt.size || Math.max(...entries.keys()) + 1;
+if (opt.xref === 'stream') {
+const x = xrefStreamObj(opt.xrefNum || size, entries, pos, `/Size ${(opt.xrefNum || size) + 1}${trailer}`, opt);
+parts.push(x); return Buffer.concat([...parts, B(`startxref\n${pos}\n%%EOF\n`)]);
+}
+const xr = B(xrefTable(entries) + `trailer\n<</Size ${size}${trailer}>>\nstartxref\n${pos}\n%%EOF\n`);
+return Buffer.concat([...parts, xr]);
+}
+function xrefRows(entries, w = [1, 4, 2]) { // entries Map num -> {type, f2, f3}
+const nums = [...entries.keys()].sort((a, b) => a - b); const idx = []; let i = 0; const rows = [];
+while (i < nums.length) { let j = i; while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++; idx.push(nums[i], j - i + 1); for (let k = i; k <= j; k++) rows.push(entries.get(nums[k])); i = j + 1;}
+const width = w[0] + w[1] + w[2]; const out = Buffer.alloc(rows.length * width);
+rows.forEach((r, n) => { let p = n * width; for (const [v, len] of [[r.type, w[0]], [r.f2, w[1]], [r.f3, w[2]]]) { for (let b = len - 1; b >= 0; b--) out[p + b] = Math.floor(v / Math.pow(256, len - 1 - b)) & 255; p += len;}});
+return { data: out, index: idx, width};
+}
+function pngUp(data, cols) { // PNG predictor 12 (Up) encode
+const rows = data.length / cols; const out = Buffer.alloc(rows * (cols + 1));
+for (let r = 0; r < rows; r++) { out[r * (cols + 1)] = 2; for (let c = 0; c < cols; c++) { const up = r? data[(r - 1) * cols + c]: 0; out[r * (cols + 1) + 1 + c] = (data[r * cols + c] - up) & 255;}}
+return out;
+}
+function xrefStreamObj(num, tableEntries, selfOff, dictTail, opt = {}) {
+const e = new Map();
+for (const [n, v] of tableEntries) e.set(n, v.free? { type: 0, f2: 0, f3: v.gen}: { type: 1, f2: v.off, f3: v.gen});
+for (const [n, v] of (opt.extra || [])) e.set(n, v);
+e.set(num, { type: 1, f2: selfOff, f3: 0});
+const { data, index} = xrefRows(e);
+let body = data; let filt = '';
+if (opt.predictor) { body = pngUp(data, 7); filt = '/DecodeParms<</Predictor 12/Columns 7>>';}
+if (opt.deflate || opt.predictor) { body = zlib.deflateSync(body); filt = '/Filter/FlateDecode' + filt;}
+return obj(num, stream(`/Type/XRef/W[1 4 2]/Index[${index.join(' ')}]${filt}${dictTail}`, body));
+}
+function appendUpdate(base, objects, trailer, opt = {}) { // an incremental update: new objects, a table or stream, /Prev
+const prev = +String(base).match(/startxref\s+(\d+)\s+%%EOF\s*$/)[1];
+const parts = [base]; let pos = base.length; const entries = new Map();
+for (const [num, body, gen] of objects) { const o = obj(num, body, gen || 0); entries.set(num, { off: pos, gen: gen || 0}); parts.push(o); pos += o.length;}
+if (opt.xref === 'stream') { parts.push(xrefStreamObj(opt.xrefNum, entries, pos, `/Size ${opt.size}/Prev ${prev}${trailer}`, opt)); return Buffer.concat([...parts, B(`startxref\n${pos}\n%%EOF\n`)]);}
+const xr = B(xrefTable(entries) + `trailer\n<</Size ${opt.size}/Prev ${prev}${trailer}>>\nstartxref\n${pos}\n%%EOF\n`);
+return Buffer.concat([...parts, xr]);
+}
+const CAT = [1, '<</Type/Catalog/Pages 2 0 R>>'];
+const PAGES = (n = 1, kids = '[3 0 R]') => [2, `<</Type/Pages/Kids${kids}/Count ${n}>>`];
+const PAGE = [3, '<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>'];
+const INFO = (title = '(A Plain Title)', author = '(Ada Quill)') => [4, `<</Title ${title}/Author ${author}>>`];
+const simple = (over = {}) => buildPdf([CAT, PAGES(over.count || 1), PAGE, INFO(over.title, over.author),...(over.more || [])], over.trailer || '/Root 1 0 R/Info 4 0 R', over.opt || {});
+
+// ---- a tiny zip writer (tests only) ------------------------------------------------------------------------------
+function zip(entries, opt = {}) { // entries: {name, data, method=8, bit3, sig=true, lname, lcrc, lsize, comment}
+const locals = []; const cds = []; let pos = 0;
+for (const e of entries) {
+const data = Buffer.isBuffer(e.data)? e.data: Buffer.from(e.data, 'utf8');
+const method = e.method === undefined? 8: e.method;
+const comp = e.raw || (method === 8? zlib.deflateRawSync(data): data);
+const crc = e.crc === undefined? zlib.crc32(data): e.crc; const name = Buffer.from(e.name, 'utf8'); const lname = Buffer.from(e.lname || e.name, 'utf8');
+const flags = e.bit3? 8: 0;
+const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(flags, 6); lh.writeUInt16LE(method, 8);
+lh.writeUInt32LE(e.bit3? 0: (e.lcrc === undefined? crc: e.lcrc), 14); lh.writeUInt32LE(e.bit3? 0: comp.length, 18); lh.writeUInt32LE(e.bit3? 0: (e.lsize === undefined? data.length: e.lsize), 22);
+lh.writeUInt16LE(lname.length, 26);
+let desc = Buffer.alloc(0);
+if (e.bit3) { const d = Buffer.alloc(e.sig === false? 12: 16); let p = 0; if (e.sig!== false) { d.writeUInt32LE(0x08074b50, 0); p = 4;} d.writeUInt32LE(crc, p); d.writeUInt32LE(comp.length, p + 4); d.writeUInt32LE(e.dsize === undefined? data.length: e.dsize, p + 8); desc = d;}
+const rec = Buffer.concat([lh, lname, comp, desc]);
+const cd = Buffer.alloc(46); cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(flags, 8); cd.writeUInt16LE(method, 10);
+cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(e.csize === undefined? comp.length: e.csize, 20); cd.writeUInt32LE(e.usize === undefined? data.length: e.usize, 24); cd.writeUInt16LE(name.length, 28);
+cd.writeUInt32LE(e.offset === undefined? pos: e.offset, 42);
+cds.push(Buffer.concat([cd, name])); locals.push(rec); pos += rec.length;
+}
+const cdBuf = Buffer.concat(cds); const comment = Buffer.from(opt.comment || '', 'latin1');
+const eocd = Buffer.alloc(22); eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(opt.count || entries.length, 8); eocd.writeUInt16LE(opt.count || entries.length, 10);
+eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(pos, 16); eocd.writeUInt16LE(comment.length, 20);
+return Buffer.concat([...locals, cdBuf, eocd, comment]);
+}
+const NS = { pkg: 'http://schemas.openxmlformats.org/package/2006/relationships', core: 'http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties',
+ext: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties', doc: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument'};
+const CT_CORE = 'application/vnd.openxmlformats-package.core-properties+xml';
+const CT_EXT = 'application/vnd.openxmlformats-officedocument.extended-properties+xml';
+const CT_WORD = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml';
+function ctypes(over) { return `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${Object.entries(over).map(([p, c]) => `<Override PartName="${p}" ContentType="${c}"/>`).join('')}</Types>`;}
+function relsXml(rels) { return `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="${NS.pkg}">${rels.map(([id, ty, tg, mode]) => `<Relationship Id="${id}" Type="${ty}" Target="${tg}"${mode? ` TargetMode="${mode}"`: ''}/>`).join('')}</Relationships>`;}
+const coreXml = (inner) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">${inner}</cp:coreProperties>`;
+const appXml = (inner) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">${inner}</Properties>`;
+function docx(o = {}) {
+const corePath = o.corePath || 'docProps/core.xml';
+const entries = [
+{ name: '[Content_Types].xml', data: o.ct || ctypes(Object.assign({ '/word/document.xml': CT_WORD, ['/' + corePath]: CT_CORE, '/docProps/app.xml': CT_EXT}, o.ctOver || {}))},
+{ name: '_rels/.rels', data: o.rels || relsXml([['rId1', NS.doc, 'word/document.xml'], ['rId2', NS.core, o.coreTarget || corePath], ['rId3', NS.ext, 'docProps/app.xml'],...(o.moreRels || [])])},
+{ name: corePath, data: o.core || coreXml('<dc:title>A Weir</dc:title><dc:creator>Ada Quill</dc:creator><cp:lastModifiedBy>Bram Ostrander</cp:lastModifiedBy>')},
+{ name: 'docProps/app.xml', data: o.app || appXml('<Pages>2</Pages>')},
+{ name: 'word/document.xml', data: '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'},
+...(o.more || []),
+];
+for (const [i, patch] of Object.entries(o.patch || {})) Object.assign(entries[i], patch);
+return zip(entries, o.zip || {});
+}
+const DOCX_OK = R({ format: 'ooxml', title: 'A Weir', creator: 'Ada Quill', last_modified_by: 'Bram Ostrander', pages: 2});
+
+// ===================================================================================================================
+// 1. the frozen corpus
+// ===================================================================================================================
+const HAVE_FX = fs.existsSync(path.join(FX, 'SHA256SUMS'));
+if (!HAVE_FX) skip('the frozen corpus and its oracles (19 checks)', 'fixtures/ is not beside this file (the served copy ships the code, not the corpus); the built cases and every known-bad vector still run');
+if (HAVE_FX) {
+t('every frozen fixture matches SHA256SUMS', () => {
+const lines = fs.readFileSync(path.join(FX, 'SHA256SUMS'), 'utf8').trim().split('\n');
+assert.ok(lines.length >= 18);
+for (const l of lines) { const [sum, name] = l.split(/\s+/); assert.strictEqual(crypto.createHash('sha256').update(fx(name)).digest('hex'), sum, name);}
 });
-t('a loose shape is hidden when its whole outline is', () => { const bow = [[2, 2], [5, 5], [5, 2], [2, 5]]; is(see(bow, box(0, 0, 9, 9)), { hidden: [0], loose: [0], whole: 1}); is(see(bow, box(3, 0, 9, 9)), { loose: [0], whole: 1});});
-t('a thousand tiles hide a floor, and one tile lifted shows it', () => {
-const tiles = []; for (let r = 0; r < 32; r++) for (let c = 0; c < 32; c++) tiles.push(box(c * 7, r * 7, 7, 7));
-is(see(box(0, 0, 224, 224),...tiles), { hidden: [0], whole: 1024}); is(see(box(0, 0, 224, 224),...tiles.slice(0, 500),...tiles.slice(501)), { part: [0], whole: 1023});
+
+const MEMO = { title: 'The Mill Pond Ledger & Notes', creator: 'Ada Quill', pages: 3};
+const DECK = { title: 'Spring Gathering 池', creator: 'Ada Quill', pages: 4};
+const GOOD = {
+'memo.pdf': R(MEMO), 'deck.pdf': R(DECK), 'memo-objstm.pdf': R(MEMO), 'memo-linear.pdf': R(MEMO), 'deck-objstm-linear.pdf': R(DECK),
+'memo-incremental.pdf': R({ title: 'The Mill Pond Ledger, revised (2)', creator: 'Ada Quill', pages: 3}),
+'memo-encrypted.pdf': R({ pages: 3, encrypted: true, unreached: ['creator:encrypted', 'title:encrypted']}),
+'memo-encrypted-objstm.pdf': R({ encrypted: true, unreached: ['creator:encrypted', 'pages:encrypted', 'title:encrypted']}),
+'memo.docx': R({ format: 'ooxml', title: MEMO.title, creator: 'Ada Quill', last_modified_by: 'Bram Ostrander'}),
+'deck.pptx': R({ format: 'ooxml', title: DECK.title, creator: 'Ada Quill'}),
+'sheet.xlsx': R({ format: 'ooxml', title: 'Seed Count', creator: 'Ada Quill'}),
+'word-shaped.docx': R({ format: 'ooxml', title: 'Résumé of the Weir <draft>', creator: 'Ada Quill', last_modified_by: 'Bram Ostrander', pages: 12}),
+'renamed-parts.docx': R({ format: 'ooxml', title: 'The Weir, Second Survey', creator: 'Ada Quill', pages: 5}),
+'deck-slides.pptx': R({ format: 'ooxml', title: 'Seven Slides on Eels', creator: 'Ada Quill', pages: 7}),
+'memo.odt': R({ format: 'odf', title: MEMO.title, creator: 'Ada Quill', last_modified_by: 'Bram Ostrander', pages: 3}),
+'deck.odp': R({ format: 'odf', title: DECK.title, creator: 'Ada Quill'}),
+'sheet.ods': R({ format: 'odf', title: 'Seed Count', creator: 'Ada Quill'}),
+};
+for (const [name, want] of Object.entries(GOOD)) {
+t(`reads ${name}`, () => assert.deepStrictEqual(read(fx(name)), want));
+}
+t('without an inflate: a plain PDF reads whole; a compressed newest xref withholds every field; zips name what they could not reach', () => {
+assert.deepStrictEqual(read(fx('memo.pdf'), {}), GOOD['memo.pdf']);
+assert.deepStrictEqual(read(fx('memo-objstm.pdf'), {}), R({ unreached: ['creator:needs-inflate', 'pages:needs-inflate', 'title:needs-inflate'], encrypted: false}));
+const d = read(fx('memo.docx'), {});
+assert.deepStrictEqual(d, R({ format: 'ooxml', unreached: ['creator:needs-inflate', 'last_modified_by:needs-inflate', 'pages:needs-inflate', 'title:needs-inflate']}));
+const o = read(fx('memo.odt'), {});
+assert.strictEqual(o.format, 'odf'); assert.strictEqual(o.encrypted, null);
+assert.ok(o.unreached.includes('title:needs-inflate') && o.unreached.includes('encrypted:needs-inflate'), JSON.stringify(o.unreached));
 });
-t('the far corners of the largest picture are still exact', () => {
-const S = E.LIMITS.span, far = 2147483647 - S, at = (s) => s.map(([x, y]) => [x + far, y + far]);
-is(see(at([[0, 0], [S, S - 1], [S, S]]), at([[0, 0], [S, 0], [S, S]]), at([[0, 0], [S, S], [0, S]])), { hidden: [0], whole: 2});
-is(see(at([[0, 0], [S, S - 1], [S, S]]), at([[0, 0], [S, 0], [S, S - 1]]), at([[0, 0], [S, S], [0, S]])), { whole: 3});
-assert.strictEqual(see(box(0, 0, S, 1), box(0, 0, 1, S)).ok, true); assert.strictEqual(see(box(0, 0, S + 1, 1)).law, 'span'); assert.strictEqual(see(box(0, 0, 1, S), box(1, 1, 1, S)).law, 'span');
-assert(48 * Math.pow(S / 2, 4) < Number.MAX_SAFE_INTEGER);
+t('deck-slides-no-types.pptx: properties parts without their content type are refused', () => {
+throwsDoc(() => read(fx('deck-slides-no-types.pptx')), 'structure');
 });
-t('nothing painted, nothing hidden', () => is(see(), {}));
-t('the list it was handed is not changed', () => { const c = { shapes: [box(2, 2, 3, 3), box(0, 0, 9, 9)]}, was = JSON.stringify(c); E.see(c); assert.strictEqual(JSON.stringify(c), was);});
-t('each broken law by its name', () => {
-for (const c of [null, [], {}, { shapes: [], more: 1}]) assert.strictEqual(E.see(c).law, 'shape');
-for (const s of ['x', [[[0, 0], [1, 1]]], [[[0, 0], [1, 1], [2]]], [[[0, 0], [1, 1], [2, 0.5]]], [[[0, 0], [1, 1], [2, 2147483648]]], [Array(65).fill([0, 0])], [[[0, 0], [1, 1], ['2', 0]]]]) assert.deepStrictEqual(E.see({ shapes: s}), { ok: false, law: 'shapes', at: null});
-assert(E.see({ shapes: [Array.from({ length: 64}, (_, i) => [i, i * i])]}).ok);
+t('the incremental fixture: the newest /Info wins and the older title is never reported', () => {
+assert.strictEqual(read(fx('memo-incremental.pdf')).title, 'The Mill Pond Ledger, revised (2)');
 });
-t('a picture that would take too long is refused, never guessed at', () => {
-const s = [box(0, 0, 7400, 7400)]; for (let i = 0; i < 1800; i++) s.push(box(i * 4, 0, 2, 7400)); for (let i = 0; i < 1800; i++) s.push(box(0, i * 4, 7400, 2));
-const r = E.see({ shapes: s}); assert(r.ok? r.part[0] === 0: r.law === 'work', JSON.stringify(r).slice(0, 80));
-const comb = [[[0, 0], [7400, 0], [7400, 7400], [0, 7400]]]; for (let i = 0; i < 3700; i++) comb.push(box(0, i * 2, 7400, 2)); for (let k = 0; k < 8; k++) for (let i = 0; i < 3700; i++) comb.splice(1, 0, box(i * 2, 0, 1, 7400));
-assert.strictEqual(E.see({ shapes: comb}).law, 'work');
+t('determinism: two reads of every fixture print the same bytes, unreached sorted', () => {
+for (const name of Object.keys(GOOD)) {
+const a = JSON.stringify(read(fx(name))); const b = JSON.stringify(read(Buffer.from(fx(name))));
+assert.strictEqual(a, b, name);
+const u = JSON.parse(a).unreached; assert.deepStrictEqual(u, [...new Set(u)].sort(), name);
+}
 });
-t('the caller\'s code never runs', () => { let ran = 0; const o = {}; Object.defineProperty(o, 'shapes', { get() { ran++; return [];}, enumerable: true}); assert(E.see(o).law === 'shape' && ran === 0);});
-t('the exports are frozen and the answer is canonical', () => { assert(Object.isFrozen(E) && Object.isFrozen(E.LIMITS)); assert.strictEqual(E.canonical(see()), '{"flat":[],"hidden":[],"loose":[],"ok":true,"part":[],"whole":0}');});
-t('the command line: an answer, a refusal, a usage line', () => {
-const d = fs.mkdtempSync(path.join(os.tmpdir(), 'eclipse-')), f = path.join(d, 'c.json'), run = (...a) => cp.spawnSync('node', [FILE,...a], { encoding: 'utf8'});
-fs.writeFileSync(f, JSON.stringify({ shapes: [box(2, 2, 3, 3), box(0, 0, 9, 9)]})); let r = run('see', f); assert(r.status === 0 && JSON.parse(r.stdout).hidden[0] === 0 && r.stderr === '');
-fs.writeFileSync(f, '{"seed": 1}'); r = run('see', f); assert(r.status === 3 && r.stdout === '' && JSON.parse(r.stderr).law === 'shape'); fs.writeFileSync(f, 'x'); assert(JSON.parse(run('see', f).stderr).law === 'unreadable');
-assert(run().status === 2 && run('see').status === 2 && run('look', f).status === 2); r = run('--help'); assert(r.status === 0 && r.stdout.includes(E.EDGE)); fs.rmSync(d, { recursive: true});
+t('the result has exactly the contract keys, in any read', () => {
+for (const name of Object.keys(GOOD)) assert.deepStrictEqual(Object.keys(read(fx(name))).sort(), ['creator', 'encrypted', 'format', 'last_modified_by', 'pages', 'title', 'unreached']);
 });
-t('in a browser it joins window.ForestGifts', () => { const w = {}; new Function('window', 'module', 'require', fs.readFileSync(FILE, 'utf8').replace(/^#!.*/, ''))(w, undefined, undefined); assert(w.ForestGifts.eclipse.see({ shapes: []}).ok);});
-t('the edge is the one the README prints', () => assert(fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8').replace(/\s+/g, ' ').includes(E.EDGE)));
-console.log(n + '/23' + (process.exitCode? '': ' ok'));
-if (n!== 23) process.exitCode = 1;
+
+// ---- the oracles (skipped and said so when absent) ----
+if (have('pdfinfo')) {
+t('pdfinfo agrees on Title, Author and Pages for every unencrypted good PDF', () => {
+for (const name of Object.keys(GOOD).filter((n) => n.endsWith('.pdf') &&!n.includes('encrypted'))) {
+const out = spawnSync('pdfinfo', ['-enc', 'UTF-8', path.join(FX, name)], { encoding: 'utf8'}).stdout;
+const field = (k) => { const m = out.match(new RegExp(`^${k}:\\s+(.*)$`, 'm')); return m? m[1].trim(): null;};
+const got = read(fx(name));
+assert.strictEqual(got.title, field('Title'), name); assert.strictEqual(got.creator, field('Author'), name); assert.strictEqual(String(got.pages), field('Pages'), name);
+}
+});
+} else skip('pdfinfo oracle', 'pdfinfo is not on this machine; the frozen expectations still ran');
+const PY_ORACLE = String.raw`
+import sys, json, zipfile, posixpath, xml.etree.ElementTree as ET
+DC="{http://purl.org/dc/elements/1.1/}"; CP="{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}"
+EP="{http://schemas.openxmlformats.org/officeDocument/2006/extended-properties}"; META="{urn:oasis:names:tc:opendocument:xmlns:meta:1.0}"
+OFF="{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
+def t(e): return ((e.text or "").strip() or None) if e is not None else None
+out={}
+for f in sys.argv[1:]:
+z=zipfile.ZipFile(f)
+if "meta.xml" in z.namelist():
+m=ET.fromstring(z.read("meta.xml")).find(OFF+"meta"); st=m.find(META+"document-statistic")
+pc=st.get(META+"page-count") if st is not None else None
+out[f]=[t(m.find(DC+"title")), t(m.find(META+"initial-creator")), t(m.find(DC+"creator")), int(pc) if pc else None]; continue
+core=app=None
+for r in ET.fromstring(z.read("_rels/.rels")):
+ty=r.get("Type"); tg=posixpath.normpath(r.get("Target").lstrip("/"))
+if ty.endswith("/metadata/core-properties"): core=ET.fromstring(z.read(tg))
+if ty.endswith("/extended-properties"): app=ET.fromstring(z.read(tg))
+n=None
+if app is not None:
+n=t(app.find(EP+"Pages")) or t(app.find(EP+"Slides"))
+out[f]=[t(core.find(DC+"title")), t(core.find(DC+"creator")), t(core.find(CP+"lastModifiedBy")), int(n) if n else None]
+print(json.dumps(out))
+`;
+if (have('python3', '-V')) {
+t('Python zipfile + xml.etree (the independent reader) agrees on every good office fixture', () => {
+const names = Object.keys(GOOD).filter((n) =>!n.endsWith('.pdf'));
+const r = spawnSync('python3', ['-I', '-c', PY_ORACLE,...names.map((n) => path.join(FX, n))], { encoding: 'utf8'});
+assert.strictEqual(r.status, 0, r.stderr);
+const want = JSON.parse(r.stdout);
+for (const n of names) {
+const [title, creator, last, pages] = want[path.join(FX, n)]; const got = read(fx(n));
+assert.deepStrictEqual([got.title, got.creator, got.last_modified_by, got.pages], [title, creator, last, pages], n);
+}
+});
+} else skip('python oracle', 'python3 is not on this machine');
+
+} // HAVE_FX
+
+// ===================================================================================================================
+// 2. good cases built here (B6 "good fixtures that must read correctly")
+// ===================================================================================================================
+t('a sparse object id: /Info is object 4096 in a small file (R1.2.1)', () => {
+const b = buildPdf([CAT, PAGES(), PAGE, [4096, '<</Title (Sparse)>>']], '/Root 1 0 R/Info 4096 0 R');
+assert.ok(b.length < 1024);
+assert.deepStrictEqual(read(b), R({ title: 'Sparse', pages: 1}));
+});
+t('a hybrid update: the companion stream supplies an object the older table marks free (R1.2.2)', () => {
+const base = buildPdf([CAT, PAGES(), PAGE, INFO('(Old Title)')], '/Root 1 0 R/Info 4 0 R', { free: [[5, 0]], size: 6});
+// the update: object 5 (the new /Info) is written but listed only in the companion xref stream (object 6); the
+// classic section lists nothing new but its own update trailer; /XRefStm points at the stream.
+const prev = +String(base).match(/startxref\s+(\d+)\s+%%EOF\s*$/)[1];
+let pos = base.length; const o5 = obj(5, '<</Title (Hybrid Title)/Author (Ada Quill)>>'); const off5 = pos; pos += o5.length;
+const xs = xrefStreamObj(6, new Map([[5, { off: off5, gen: 0}]]), pos, '/Size 7'); const offXs = pos; pos += xs.length;
+const tail = B(`xref\n0 0\ntrailer\n<</Size 7/Root 1 0 R/Info 5 0 R/Prev ${prev}/XRefStm ${offXs}>>\nstartxref\n${pos}\n%%EOF\n`);
+const b = Buffer.concat([base, o5, xs, tail]);
+if (have('pdfinfo')) { fs.writeFileSync('/tmp/doc-info-hybrid.pdf', b); assert.match(spawnSync('pdfinfo', ['/tmp/doc-info-hybrid.pdf'], { encoding: 'utf8'}).stdout, /Title:\s+Hybrid Title/);}
+assert.deepStrictEqual(read(b), R({ title: 'Hybrid Title', creator: 'Ada Quill', pages: 1}));
+});
+t('within one hybrid revision a table free entry yields to its companion stream (Word writes compressed objects so)', () => {
+const base = simple();
+const prev = +String(base).match(/startxref\s+(\d+)\s+%%EOF\s*$/)[1];
+let pos = base.length; const o5 = obj(5, '<</Title (Companion Wins)>>'); const off5 = pos; pos += o5.length;
+const xs = xrefStreamObj(6, new Map([[5, { off: off5, gen: 0}]]), pos, '/Size 7'); const offXs = pos; pos += xs.length;
+const tail = B(`xref\n5 1\n0000000000 00001 f \ntrailer\n<</Size 7/Root 1 0 R/Info 5 0 R/Prev ${prev}/XRefStm ${offXs}>>\nstartxref\n${pos}\n%%EOF\n`);
+assert.strictEqual(read(Buffer.concat([base, o5, xs, tail])).title, 'Companion Wins');
+});
+t('an xref stream with the PNG Up predictor (R1.2.3)', () => {
+const b = simple({ opt: { xref: 'stream', predictor: true}});
+if (have('pdfinfo')) { fs.writeFileSync('/tmp/doc-info-pred.pdf', b); assert.match(spawnSync('pdfinfo', ['/tmp/doc-info-pred.pdf'], { encoding: 'utf8'}).stdout, /Title:\s+A Plain Title/);}
+assert.deepStrictEqual(read(b), R({ title: 'A Plain Title', creator: 'Ada Quill', pages: 1}));
+assert.deepStrictEqual(read(b, {}).unreached, ['creator:needs-inflate', 'pages:needs-inflate', 'title:needs-inflate']);
+});
+t('an uncompressed xref stream reads with no inflate', () => {
+assert.deepStrictEqual(read(simple({ opt: { xref: 'stream'}}), {}), R({ title: 'A Plain Title', creator: 'Ada Quill', pages: 1}));
+});
+t('an indirect /Count (R1.2.4) and an indirect /Title', () => {
+const b = buildPdf([CAT, [2, '<</Type/Pages/Kids[3 0 R]/Count 8 0 R>>'], PAGE, [4, '<</Title 9 0 R>>'], [8, '1'], [9, '(Through a Reference)']], '/Root 1 0 R/Info 4 0 R');
+assert.deepStrictEqual(read(b), R({ title: 'Through a Reference', pages: 1}));
+});
+t('strings: UTF-16BE and UTF-8 with BOMs, PDFDocEncoding, literal escapes and balanced parentheses, hex', () => {
+const u16 = '<FEFF' + Buffer.from('Café 池', 'utf16le').swap16().toString('hex') + '>';
+assert.strictEqual(read(simple({ title: u16})).title, 'Café 池');
+assert.strictEqual(read(simple({ title: '<EFBBBF' + Buffer.from('Café', 'utf8').toString('hex') + '>'})).title, 'Café');
+assert.strictEqual(read(simple({ title: '(a \\(b\\) (c) \\134 \\101\\\n z)'})).title, 'a (b) (c) \\ A z');
+assert.strictEqual(read(simple({ title: '(\\204 \\215 \\223)'})).title, '— “ ﬁ'); // PDFDocEncoding: em dash, left quote, fi
+assert.strictEqual(read(simple({ title: '<48 6>'})).title, 'H`'); // hex with whitespace, odd digit padded
+});
+t('name escapes: /Ti#74le is /Title (R1.3.2)', () => {
+assert.strictEqual(read(buildPdf([CAT, PAGES(), PAGE, [4, '<</Ti#74le (Escaped)>>']], '/Root 1 0 R/Info 4 0 R')).title, 'Escaped');
+});
+t('XMP: a /Metadata catalog with no /Info title reads xmp-only', () => {
+const b = buildPdf([[1, '<</Type/Catalog/Pages 2 0 R/Metadata 5 0 R>>'], PAGES(), PAGE, [4, '<</Author (Ada Quill)>>'], [5, stream('/Type/Metadata/Subtype/XML', B('<x/>'))]], '/Root 1 0 R/Info 4 0 R');
+assert.deepStrictEqual(read(b), R({ creator: 'Ada Quill', pages: 1, unreached: ['title:xmp-only']}));
+});
+t('no /Info at all: people and title absent, no reason', () => {
+assert.deepStrictEqual(read(buildPdf([CAT, PAGES(2, '[3 0 R 3 0 R]'), PAGE], '/Root 1 0 R')), R({ pages: 2}));
+});
+t('a renamed core part with a Dublin Core title through another prefix, written as CDATA (R1.2.5)', () => {
+const b = docx({ corePath: 'Metadata/Properties.xml', coreTarget: '/Metadata/Properties.xml',
+core: '<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:terms="http://purl.org/dc/elements/1.1/"><!-- a comment <dc:title>no</dc:title> --><terms:title><![CDATA[Alternate <metadata> & title]]></terms:title></cp:coreProperties>'});
+assert.deepStrictEqual(read(b), R({ format: 'ooxml', title: 'Alternate <metadata> & title', pages: 2}));
+});
+t('a relationship target with./ and percent-encoding resolves to its part', () => {
+const b = docx({ corePath: 'meta/c.xml', coreTarget: './meta/%63.xml'});
+assert.strictEqual(read(b).title, 'A Weir');
+});
+t('an end-record signature inside the comment is not mistaken for the end record', () => {
+const g = docx(); const inner = Buffer.from(g.subarray(g.length - 22));
+assert.deepStrictEqual(read(docx({ zip: { comment: inner.toString('latin1')}})), DOCX_OK);
+});
+t('streamed entries: bit 3 with signed and unsigned descriptors (R1.3.3)', () => {
+assert.deepStrictEqual(read(docx({ patch: { 2: { bit3: true}, 3: { bit3: true, sig: false}}})), DOCX_OK);
+});
+t('a stored entry reads without an inflate', () => {
+assert.deepStrictEqual(read(docx({ patch: { 0: { method: 0}, 1: { method: 0}, 2: { method: 0}, 3: { method: 0}}}), {}), DOCX_OK);
+});
+t('a deck counts Slides, a sheet counts nothing, no extended part reads pages absent', () => {
+const CT_DECK = 'application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml';
+const deck = docx({ app: appXml('<Slides>9</Slides><Pages>4</Pages>'), ctOver: { '/word/document.xml': CT_DECK}});
+assert.strictEqual(read(deck).pages, 9);
+const sheet = docx({ ctOver: { '/word/document.xml': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'}});
+assert.strictEqual(read(sheet).pages, null);
+const noApp = docx({ rels: relsXml([['rId1', NS.doc, 'word/document.xml'], ['rId2', NS.core, 'docProps/core.xml']])});
+assert.deepStrictEqual(read(noApp), Object.assign({}, DOCX_OK, { pages: null}));
+const noProps = docx({ rels: relsXml([['rId1', NS.doc, 'word/document.xml']])});
+assert.deepStrictEqual(read(noProps), R({ format: 'ooxml'}));
+});
+t('XML text: entities expanded once, numeric references, whitespace trimmed, an empty value null', () => {
+assert.strictEqual(read(docx({ core: coreXml('<dc:title> &amp;#65; &#x41;&#66; &lt;&gt;&quot;&apos; </dc:title>')})).title, '&#65; AB <>"\'');
+assert.strictEqual(read(docx({ core: coreXml('<dc:title> </dc:title>')})).title, null);
+});
+t('UTF-16 XML with a BOM reads', () => {
+const x = coreXml('<dc:title>Sixteen</dc:title>').replace('UTF-8', 'UTF-16');
+const b16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(x, 'utf16le')]);
+assert.strictEqual(read(docx({ core: b16})).title, 'Sixteen');
+});
+t('ODF: manifest encryption on another member is reported, meta still read; on meta.xml every field is blocked (R1.3.5)', () => {
+const MAN = (enc) => `<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>${['content.xml', 'meta.xml'].map((p) => `<manifest:file-entry manifest:full-path="${p}" manifest:media-type="text/xml">${enc.includes(p)? '<manifest:encryption-data manifest:checksum-type="SHA1/1K" manifest:checksum="x"><manifest:algorithm manifest:algorithm-name="Blowfish CFB" manifest:initialisation-vector="x"/></manifest:encryption-data>': ''}</manifest:file-entry>`).join('')}</manifest:manifest>`;
+const META = '<?xml version="1.0" encoding="UTF-8"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>Ledger</dc:title><meta:initial-creator>Ada Quill</meta:initial-creator><dc:creator>Bram Ostrander</dc:creator><meta:document-statistic meta:page-count="7"/></office:meta></office:document-meta>';
+const odt = (enc, metaBytes) => zip([{ name: 'mimetype', data: 'application/vnd.oasis.opendocument.text', method: 0}, { name: 'META-INF/manifest.xml', data: MAN(enc)}, { name: 'meta.xml', data: metaBytes || META, method: enc.includes('meta.xml')? 0: 8}, { name: 'content.xml', data: '<x/>'}]);
+assert.deepStrictEqual(read(odt([])), R({ format: 'odf', title: 'Ledger', creator: 'Ada Quill', last_modified_by: 'Bram Ostrander', pages: 7}));
+assert.deepStrictEqual(read(odt(['content.xml'])), R({ format: 'odf', title: 'Ledger', creator: 'Ada Quill', last_modified_by: 'Bram Ostrander', pages: 7, encrypted: true}));
+assert.deepStrictEqual(read(odt(['meta.xml'], crypto.randomBytes(64))), R({ format: 'odf', encrypted: true, unreached: ['creator:encrypted', 'last_modified_by:encrypted', 'pages:encrypted', 'title:encrypted']}));
+const noMan = zip([{ name: 'mimetype', data: 'application/vnd.oasis.opendocument.text', method: 0}, { name: 'meta.xml', data: META}]);
+assert.deepStrictEqual(read(noMan), R({ format: 'odf', title: 'Ledger', creator: 'Ada Quill', last_modified_by: 'Bram Ostrander', pages: 7, encrypted: null}));
+});
+t('a long title past 65,536 UTF-8 bytes reads null with title:budget', () => {
+const r = read(simple({ title: '(' + 'x'.repeat(65537) + ')'}));
+assert.strictEqual(r.title, null); assert.deepStrictEqual(r.unreached, ['title:budget']);
+});
+t('a /Count that is not a safe integer >= 1 reads pages:malformed', () => {
+for (const c of ['0', '-1', '2.5', '(3)', '99999999999999999999', '/Three']) {
+const b = buildPdf([CAT, [2, `<</Type/Pages/Kids[3 0 R]/Count ${c}>>`], PAGE, INFO()], '/Root 1 0 R/Info 4 0 R');
+const r = read(b); assert.strictEqual(r.pages, null, c); assert.deepStrictEqual(r.unreached, ['pages:malformed'], c);
+}
+});
+t('a direct-dictionary /Info blanks the people fields with malformed and keeps the count', () => {
+const r = read(buildPdf([CAT, PAGES(), PAGE], '/Root 1 0 R/Info <</Title (Direct)>>'));
+assert.deepStrictEqual(r, R({ pages: 1, unreached: ['creator:malformed', 'title:malformed']}));
+});
+t('a newest xref stream that needs an inflate withholds the older revision\'s title (R1.3.1)', () => {
+const base = simple();
+const upd = appendUpdate(base, [[5, '<</Title (Newer)>>']], '/Root 1 0 R/Info 5 0 R', { xref: 'stream', deflate: true, xrefNum: 6, size: 7});
+assert.strictEqual(read(upd).title, 'Newer');
+assert.deepStrictEqual(read(upd, {}), R({ unreached: ['creator:needs-inflate', 'pages:needs-inflate', 'title:needs-inflate']}));
+});
+t('an unsupported filter reads every field unsupported-filter', () => {
+const b = Buffer.from(String(simple({ opt: { xref: 'stream', deflate: true}}), 'latin1').replace('/Filter/FlateDecode', '/Filter/LZWDecode '), 'latin1');
+assert.deepStrictEqual(read(b), R({ unreached: ['creator:unsupported-filter', 'pages:unsupported-filter', 'title:unsupported-filter']}));
+});
+t('the browser surface and the CLI', () => {
+const src = fs.readFileSync(path.join(__dirname, 'doc-info.js'), 'utf8');
+assert.match(src, /window\.LoopGifts\.readDocInfo = readDocInfo/);
+assert.match(src, /window\.LoopGifts\['doc-info'\] = \{ readDocInfo: readDocInfo, DocInfoError: DocInfoError \}/);
+assert.ok(src.includes('never renders a page, extracts content or runs code.'), 'the printed edge is in the shipped header');
+fs.writeFileSync('/tmp/doc-info-cli.pdf', simple());
+const want = R({ title: 'A Plain Title', creator: 'Ada Quill', pages: 1});
+const ok = spawnSync(process.execPath, [path.join(__dirname, 'doc-info.js'), '/tmp/doc-info-cli.pdf'], { encoding: 'utf8'});
+assert.strictEqual(ok.status, 0, ok.stderr); assert.deepStrictEqual(JSON.parse(ok.stdout), want);
+assert.strictEqual(ok.stdout, JSON.stringify(want, Object.keys(want).sort()) + '\n', 'sorted-key JSON');
+fs.writeFileSync('/tmp/doc-info-bad.bin', 'not a document');
+assert.strictEqual(spawnSync(process.execPath, [path.join(__dirname, 'doc-info.js'), '/tmp/doc-info-bad.bin']).status, 3);
+assert.strictEqual(spawnSync(process.execPath, [path.join(__dirname, 'doc-info.js')]).status, 2);
+const help = spawnSync(process.execPath, [path.join(__dirname, 'doc-info.js'), '--help'], { encoding: 'utf8'});
+assert.strictEqual(help.status, 0); assert.match(help.stdout, /^usage: node doc-info.js FILE/);
+const dir = spawnSync(process.execPath, [path.join(__dirname, 'doc-info.js'), __dirname], { encoding: 'utf8'});
+assert.strictEqual(dir.status, 2); assert.match(dir.stderr, /not a file/); assert.ok(!/at /.test(dir.stderr), 'no stack trace');
+});
+
+// ===================================================================================================================
+// 3. known-bad (B6), each built by mutation; every one throws DocInfoError unless it says otherwise
+// ===================================================================================================================
+const swap = (buf, a, b) => { const s = buf.toString('latin1'); assert.ok(s.includes(a), `mutation anchor missing: ${a}`); return Buffer.from(s.replace(a, b), 'latin1');};
+const lastXref = (buf) => +String(buf).match(/startxref\s+(\d+)\s+%%EOF\s*$/)[1];
+const BAD_PDF = {
+'a newest startxref that lands on garbage': () => Buffer.concat([simple(), B('startxref\n9\n%%EOF\n')]),
+'trailing bytes past 1,024 after %%EOF': () => Buffer.concat([simple(), Buffer.alloc(1100, 0x20)]),
+'startxref landing on neither xref nor an XRef object': () => { const b = simple(); return swap(b, `startxref\n${lastXref(b)}`, `startxref\n${lastXref(b) - 7}`);},
+'a classic subsection whose count overruns its span': () => swap(simple(), 'xref\n0 5\n', 'xref\n0 9\n'),
+'an xref offset past the end': () => swap(simple(), /\n(\d{10}) 00000 n \n(?![\s\S]*\d{10} 00000 n)/.exec(String(simple()))[0], '\n9999999999 00000 n \n'),
+'a type-1 offset whose header names another object': () => { const b = simple(); const s = String(b); const off4 = s.indexOf('4 0 obj'); const off3 = s.indexOf('3 0 obj'); return swap(b, `${String(off4).padStart(10, '0')} 00000 n`, `${String(off3).padStart(10, '0')} 00000 n`);},
+'a type-1 offset whose object header names another generation': () => { const b = simple(); const off4 = String(b).indexOf('4 0 obj'); return swap(swap(b, `${String(off4).padStart(10, '0')} 00000 n`, `${String(off4).padStart(10, '0')} 00002 n`), '/Info 4 0 R', '/Info 4 2 R');},
+'a /Prev cycle': () => { const b = simple(); const x = lastXref(b); return swap(b, '/Root 1 0 R/Info 4 0 R>>', `/Root 1 0 R/Info 4 0 R/Prev ${x}>>`);},
+'65 revisions': () => { let b = simple(); for (let i = 0; i < 65; i++) b = appendUpdate(b, [], '/Root 1 0 R/Info 4 0 R', { size: 5}); return b;},
+'/W [0 0 0] with a nonempty body': () => swap(simple({ opt: { xref: 'stream'}}), '/W[1 4 2]', '/W[0 0 0]'),
+'/W summing past 24': () => swap(simple({ opt: { xref: 'stream'}}), '/W[1 4 2]', '/W[9 9 9]'),
+'an /Index count that overruns the decoded body': () => { const b = simple({ opt: { xref: 'stream'}}); const m = /\/Index\[0 (\d+)\]/.exec(String(b)); return swap(b, m[0], `/Index[0 ${+m[1] + 40}]`.padEnd(m[0].length, ' '));},
+'a predictor geometry that does not divide the body': () => swap(simple({ opt: { xref: 'stream', predictor: true}}), '/Columns 7', '/Columns 6'),
+'predictor /Columns that divide the body but are not the row width': () => swap(simple({ opt: { xref: 'stream', predictor: true}}), '/Columns 7', '/Columns 3'),
+'an xref stream body longer than its /Index rows': () => { const b = simple({ opt: { xref: 'stream'}}); const m = /\/Index\[0 (\d)\]/.exec(String(b)); return swap(b, m[0], `/Index[0 ${+m[1] - 1}]`);},
+'a stream /Length that misses endstream': () => { const b = simple({ opt: { xref: 'stream'}}); const m = /\/Length (\d+)>>\nstream/.exec(String(b)); return swap(b, m[0], `/Length ${+m[1] - 3}>>\nstream`);},
+'an object stream whose /First overruns': () => objStmPdf({ first: 9999}),
+'an object stream whose /First is in bounds but whose slot names another object': () => objStmPdf({ slotNames: 7}),
+'an object stream index past /N': () => objStmPdf({ index: 5}),
+'a duplicate key in a dictionary': () => buildPdf([CAT, PAGES(), PAGE, [4, '<</Title (A)/Ti#74le (B)>>']], '/Root 1 0 R/Info 4 0 R'),
+'nesting 33 deep in /Info': () => buildPdf([CAT, PAGES(), PAGE, [4, '<</Title (A)/X ' + '['.repeat(33) + ']'.repeat(33) + '>>']], '/Root 1 0 R/Info 4 0 R'),
+'an indirect /Title that points at itself': () => buildPdf([CAT, PAGES(), PAGE, [4, '<</Title 5 0 R>>'], [5, '5 0 R']], '/Root 1 0 R/Info 4 0 R'),
+'no %PDF- header in the first 1,024 bytes': () => Buffer.concat([Buffer.alloc(1100, 0x20), simple()]),
+'an /Info object number past /Size': () => swap(simple(), '/Info 4 0 R', '/Info 9 0 R'),
+};
+function objStmPdf(o = {}) {
+// object 4 (the /Info) lives in object stream 6 at index 0; the xref stream (7) is uncompressed
+const inner = '<</Title (In a Stream)>>'; const header = `${o.slotNames || 4} 0 `; const first = o.first || header.length;
+const s6 = stream(`/Type/ObjStm/N 1/First ${first}`, B(header + inner));
+const objects = [CAT, PAGES(), PAGE, [6, s6]];
+const parts = [B('%PDF-1.7\n')]; let pos = parts[0].length; const entries = new Map([[0, { off: 0, gen: 65535, free: true}]]);
+for (const [num, body] of objects) { const ob = obj(num, body); entries.set(num, { off: pos, gen: 0}); parts.push(ob); pos += ob.length;}
+const x = xrefStreamObj(7, entries, pos, '/Size 8/Root 1 0 R/Info 4 0 R', { extra: [[4, { type: 2, f2: 6, f3: o.index || 0}]]});
+return Buffer.concat([...parts, x, B(`startxref\n${pos}\n%%EOF\n`)]);
+}
+t('an object stream read: the good case', () => assert.strictEqual(read(objStmPdf()).title, 'In a Stream'));
+t('a reference whose generation is not the entry\'s is the null object (ISO 32000-1 §7.3.10), never another object', () => {
+const b = simple(); const off4 = String(b).indexOf('4 0 obj');
+assert.deepStrictEqual(read(swap(b, `${String(off4).padStart(10, '0')} 00000 n`, `${String(off4).padStart(10, '0')} 00002 n`)), R({ pages: 1}));
+});
+const FRAG = {"a newest startxref that lands on garbage": "lands on neither","trailing bytes past 1,024 after %%EOF": "no %%EOF","startxref landing on neither xref nor an XRef object": "lands on neither","a classic subsection whose count overruns its span": "overruns the file","an xref offset past the end": "offset past the end","a type-1 offset whose header names another object": "is 3 0, not 4 0","a type-1 offset whose object header names another generation": "is 4 0, not 4 2","a /Prev cycle": "/Prev cycle","65 revisions": "more than 64 revisions","/W [0 0 0] with a nonempty body": "no width","/W summing past 24": "not 0..8","an /Index count that overruns the decoded body": "not /Index rows","a predictor geometry that does not divide the body": "predictor","predictor /Columns that divide the body but are not the row width": "not the row width","an xref stream body longer than its /Index rows": "not /Index rows","a stream /Length that misses endstream": "misses endstream","an object stream whose /First overruns": "/First overruns","an object stream whose /First is in bounds but whose slot names another object": "names object 7, not 4","an object stream index past /N": "index past /N","a duplicate key in a dictionary": "duplicate key","nesting 33 deep in /Info": "nest deeper","an indirect /Title that points at itself": "reference cycle","no %PDF- header in the first 1,024 bytes": "neither a PDF","an /Info object number past /Size": "past the trailer /Size","an end record whose central directory does not end where it begins": "no end-of-central-directory","an end record whose comment length does not reach the end": "no end-of-central-directory","a directory count that lies": "fewer records","a local header whose name disagrees with the directory": "name disagrees","a directory offset that lands on another part's local header": "name disagrees","a selected payload that runs into the central directory": "runs into the central directory","a duplicate name by case": "two entries name one part","bit 3 clear with a local CRC that disagrees": "local CRC or size","bit 3 set with a descriptor whose size disagrees": "data descriptor","a stored part whose length differs from its size": "stored part whose length","a deflate payload with trailing bytes the inflater leaves": "ends before its payload","a part whose declared size is over the budget": "decode budget","a CRC-32 that does not match": "CRC-32","an unknown compression method": "compression method 12","a Zip64 end record": "Zip64","an OLE compound file": "OLE","a core relationship that targets the document body": "not a core-properties part","two core-properties relationships": "two core-properties","a target leaving the package": "leaves the package","an external target": "external properties target","a relationship naming a part not in the directory": "not in the package","an XML part declaring a DTD": "DTD","a UTF-16 XML part declaring a DTD": "DTD","&#x110000;": "not a Char","an unknown named entity": "not one of the five","a mimetype that is not ODF": "not ODF","a zip that is neither OOXML nor ODF": "neither OOXML nor ODF"};
+function refuses(name, make) { const e = throwsDoc(() => read(make()), null, name); assert.ok(FRAG[name], `no pinned reason for ${name}`); assert.ok(e.message.includes(FRAG[name]), `${name}: refused for another reason: ${e.message}`);}
+for (const [name, make] of Object.entries(BAD_PDF)) t(`refuses: ${name}`, () => refuses(name, make));
+t('refuses a nesting bomb with code budget, a cycle with code structure', () => {
+throwsDoc(() => read(BAD_PDF['nesting 33 deep in /Info']()), 'budget');
+throwsDoc(() => read(BAD_PDF['a /Prev cycle']()), 'structure');
+});
+
+const BAD_ZIP = {
+'an end record whose central directory does not end where it begins': () => { const g = Buffer.from(docx()); g.writeUInt32LE(g.readUInt32LE(g.length - 10) - 1, g.length - 10); return g;},
+'an end record whose comment length does not reach the end': () => Buffer.concat([docx(), B('xx')]),
+'a directory count that lies': () => docx({ zip: { count: 9}}),
+'a local header whose name disagrees with the directory': () => docx({ patch: { 2: { lname: 'docProps/kore.xml'}}}),
+'a selected payload that runs into the central directory': () => docx({ patch: { 2: { csize: 100000}}}),
+'a directory offset that lands on another part\'s local header': () => docx({ patch: { 3: { offset: 0}}}),
+'a duplicate name by case': () => docx({ more: [{ name: 'docProps/Core.xml', data: '<x/>'}]}),
+'bit 3 clear with a local CRC that disagrees': () => docx({ patch: { 2: { lcrc: 1234}}}),
+'bit 3 set with a descriptor whose size disagrees': () => docx({ patch: { 2: { bit3: true, dsize: 7}}}),
+'a stored part whose length differs from its size': () => docx({ patch: { 2: { method: 0, usize: 9, lsize: 9}}}),
+'a deflate payload with trailing bytes the inflater leaves': () => { const data = coreXml('<dc:title>T</dc:title>'); return docx({ core: data, patch: { 2: { raw: Buffer.concat([zlib.deflateRawSync(Buffer.from(data)), Buffer.from('TRAILING')])}}});},
+'a part whose declared size is over the budget': () => docx({ patch: { 2: { usize: 9 * 1024 * 1024, lsize: 9 * 1024 * 1024}}}),
+'a CRC-32 that does not match': () => docx({ patch: { 2: { crc: 77}}}),
+'an unknown compression method': () => docx({ patch: { 2: { method: 12}}}),
+'a Zip64 end record': () => { const b = docx(); const z64 = Buffer.alloc(20); z64.writeUInt32LE(0x07064b50, 0); return Buffer.concat([b.subarray(0, b.length - 22), z64, b.subarray(b.length - 22)]);},
+'an OLE compound file': () => Buffer.concat([Buffer.from('d0cf11e0a1b11ae1', 'hex'), Buffer.alloc(512)]),
+'a core relationship that targets the document body': () => docx({ coreTarget: 'word/document.xml'}),
+'two core-properties relationships': () => docx({ moreRels: [['rId9', NS.core, 'docProps/core.xml']]}),
+'a target leaving the package': () => docx({ coreTarget: '../../etc/core.xml'}),
+'an external target': () => docx({ rels: relsXml([['rId1', NS.doc, 'word/document.xml'], ['rId2', NS.core, 'http://example.com/core.xml', 'External']])}),
+'a relationship naming a part not in the directory': () => docx({ coreTarget: 'docProps/missing.xml', ctOver: { '/docProps/missing.xml': CT_CORE}}),
+'an XML part declaring a DTD': () => docx({ core: '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]>' + coreXml('<dc:title>&a;</dc:title>').replace(/^<\?xml[^>]*\?>/, '')}),
+'a UTF-16 XML part declaring a DTD': () => docx({ core: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE x>' + coreXml('<dc:title>t</dc:title>').replace(/^<\?xml[^>]*\?>/, ''), 'utf16le')])}),
+'&#x110000;': () => docx({ core: coreXml('<dc:title>&#x110000;</dc:title>')}),
+'an unknown named entity': () => docx({ core: coreXml('<dc:title>&nbsp;</dc:title>')}),
+'a mimetype that is not ODF': () => zip([{ name: 'mimetype', data: 'application/x-not-odf', method: 0}, { name: 'meta.xml', data: '<x/>'}]),
+'a zip that is neither OOXML nor ODF': () => zip([{ name: 'readme.txt', data: 'hi'}]),
+};
+for (const [name, make] of Object.entries(BAD_ZIP)) t(`refuses: ${name}`, () => refuses(name, make));
+t('refuses: a part whose local record sits inside another selected stored part (two records overlap)', () => {
+const name = Buffer.from('docProps/app.xml');
+let appData, crc;
+for (let i = 0;; i++) { appData = Buffer.from(appXml('<Pages>2</Pages>' + ' '.repeat(i))); crc = zlib.crc32(appData); const ok7 = (v) => [0, 8, 16, 24].every((k) => ((v >>> k) & 255) < 0x80); if (ok7(crc) && ok7(appData.length)) break; if (i > 4096) throw new Error('no ASCII-safe CRC in 4,096 tries');}
+const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(appData.length, 18); lh.writeUInt32LE(appData.length, 22); lh.writeUInt16LE(name.length, 26);
+const rec = Buffer.concat([lh, name, appData]);
+const head = ctypes({ '/word/document.xml': CT_WORD, '/docProps/core.xml': CT_CORE, '/docProps/app.xml': CT_EXT}) + '<!--';
+const ct = Buffer.concat([Buffer.from(head), rec, Buffer.from('-->')]);
+const pos = 30 + '[Content_Types].xml'.length + Buffer.byteLength(head);
+const b = zip([{ name: '[Content_Types].xml', data: ct, method: 0},
+{ name: '_rels/.rels', data: relsXml([['rId1', NS.doc, 'word/document.xml'], ['rId2', NS.core, 'docProps/core.xml'], ['rId3', NS.ext, 'docProps/app.xml']])},
+{ name: 'docProps/core.xml', data: coreXml('<dc:title>A Weir</dc:title>')},
+{ name: 'docProps/app.xml', data: appData, method: 0, offset: pos},
+{ name: 'word/document.xml', data: '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'}]);
+throwsDoc(() => read(b), 'structure');
+});
+t('an inflater that ignores maxOut and returns too much is refused on length', () => {
+const liar = { inflateRaw: (b) => Buffer.concat([zlib.inflateRawSync(b), Buffer.alloc(10)]), inflate: INFLATE.inflate};
+const e = throwsDoc(() => readDocInfo(docx(), liar), 'inflate'); assert.ok(e.message.includes('more than maxOut'), e.message);
+});
+t('the token budget: a cross-reference table of 1,000,001 records stops (R1.1.1)', () => {
+const rec = Buffer.from('0000000000 65535 f \n'); const n = 1000001;
+const table = Buffer.alloc(n * 20); for (let i = 0; i < n; i++) rec.copy(table, i * 20);
+const head = B('%PDF-1.7\n'); const xoff = head.length;
+const b = Buffer.concat([head, B(`xref\n0 ${n}\n`), table, B(`trailer\n<</Size ${n}>>\nstartxref\n${xoff}\n%%EOF\n`)]);
+const e = throwsDoc(() => read(b), 'budget'); assert.ok(e.message.includes('tokens'), e.message);
+});
+t('an inflater that throws becomes a DocInfoError with code inflate', () => {
+throwsDoc(() => readDocInfo(docx(), { inflateRaw: () => { throw new RangeError('boom');}}), 'inflate');
+});
+t('the Node adapter refuses input the inflater did not consume', () => {
+const m = require(path.join(__dirname, 'doc-info.js'));
+assert.strictEqual(typeof m.nodeInflaters, 'function', 'doc-info exports nodeInflaters(zlib) for the CLI and callers');
+const raw = Buffer.concat([zlib.deflateRawSync(Buffer.from('abc')), Buffer.from('xxxxx')]);
+assert.throws(() => m.nodeInflaters(zlib).inflateRaw(raw, 100));
+assert.strictEqual(m.nodeInflaters(zlib).inflateRaw(zlib.deflateRawSync(Buffer.from('abc')), 100).toString(), 'abc');
+assert.throws(() => m.nodeInflaters(zlib).inflateRaw(zlib.deflateRawSync(Buffer.alloc(200)), 100));
+});
+t('a whole-read decode budget: many parts each under the cap still stop at 8 MiB in total', () => {
+const big = coreXml('<dc:title>t</dc:title><!--' + 'x'.repeat(5 * 1024 * 1024) + '-->');
+throwsDoc(() => read(docx({ core: big, app: appXml('<Pages>1</Pages><!--' + 'y'.repeat(5 * 1024 * 1024) + '-->')})), 'budget');
+});
+if (HAVE_FX) t('an encrypted PDF never reports a decrypted string, and the fixture\'s strings are not in the output', () => {
+const r = read(fx('memo-encrypted.pdf')); assert.strictEqual(r.title, null); assert.strictEqual(r.creator, null);
+});
+
+if (process.env.DOC_INFO_EXPORT) { // the Plumb's known-bad half, frozen from these builders (G2; plumb/README.md)
+const dir = process.env.DOC_INFO_EXPORT; fs.mkdirSync(dir, { recursive: true}); const rows = [];
+for (const [name, make] of [...Object.entries(BAD_PDF),...Object.entries(BAD_ZIP)]) {
+const bytes = make(); let code = null;
+try { read(bytes);} catch (e) { code = e.code;}
+const file = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '.bin';
+fs.writeFileSync(path.join(dir, file), bytes);
+rows.push({ id: file.replace(/\.bin$/, ''), why: name, file, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), expect: { throws: 'DocInfoError', code, message_has: FRAG[name]}});
+}
+fs.writeFileSync(path.join(dir, 'known-bad.json'), JSON.stringify(rows, null, 1) + '\n');
+console.log(`exported ${rows.length} known-bad vectors to ${dir}`);
+}
+console.log(`doc-info: ${passed} passed, ${failed} failed, ${skipped} skipped`);
+process.exit(failed? 1: 0);
 
 Take the whole folder →
 MIT
-JavaScript, zero dependencies, deterministic, exact
+Node / browser, no dependencies
 
 ---

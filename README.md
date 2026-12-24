@@ -39,7 +39,7 @@ system produces on its own at the end of every session — a handoff, a near-mis
 close bundle, a work timesheet derived from the git record. They prove the work is real
 by being honest, including about the mistakes.
 
-**Take something.** Three small tools in [`gifts/`](gifts/) — a structure-vs-random smell
+**Take something.** Small tools in [`gifts/`](gifts/) — a structure-vs-random smell
 test, self-healing multi-store git redundancy, and a status board that won't go green on
 hope. Standalone, no methodology inside, released **MIT** so you can use them in anything,
 including something you sell. Each one prints its own honest limits. They're yours.

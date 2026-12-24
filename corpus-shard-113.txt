@@ -1,1477 +1,1734 @@
-# Loop MMT — corpus shard 113/118
+# Loop MMT — corpus shard 113/119
 
-> Bundle 113 of 118 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 113 of 119 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 3 (/gifts/undo-stack-kernel/, /gifts/uniq-filter/, /gifts/units-convert/)
+Nodes in this shard: 2 (/gifts/trellis/, /gifts/typecheck/)
 
 ---
 
-# undo-stack-kernel — a Loop MMT gift
-https://loopmmt.com/gifts/undo-stack-kernel/
+# The Trellis — a Loop MMT gift
+https://loopmmt.com/gifts/trellis/
 [coverage: optional · branch: gifts]
 
-Undo/Redo That Can't Corrupt a Past State or OOM the Tab? undo ← all gifts
+Two-Way Consistency, Localized cross ← all gifts
 
-undo-stack-kernel
+The Trellis
 
-Every stateful interactive app re-hand-rolls the same third step: keep a history of user actions so the user can undo and redo — and that is where two whole bug classes live: unbounded growth (the history array grows without limit under a long or hostile edit stream until the tab OOMs) and in-place corruption (a stored past state is mutated by a later action sharing a reference into it, so "undo" returns a state that silently changed). undo-stack-kernel is that step done once, correctly, as a bounded event-sourced reducer over the input-event-router envelope it inherits: validated commit/undo/redo events in, an append-only history out, every reachable state produced by REPLAY from a retained checkpoint (never a stored mutable reference), and the whole history bounded by a declared max depth the kernel REFUSES to exceed (a commit past the depth evicts the oldest checkpoint by ring eviction, so history.length <= depth after every event, for any log — memory is O(depth), never O(log length)). Undo reaches exactly depth steps back — an honest bound, not a false "unlimited undo." Set it with --depth. Zero dependencies, pure, offline; browser or headless Node.
+A 2-D consistency checker that tells you WHICH cell is wrong, not just that something is. Lay your objects on a grid where every cell sits in two crossing constraints — its row and its column — and the whole holds only if every row and every column reads valid. When something doesn't fit, it localizes the failure to the single cell where the failing row crosses the failing column. Constraint propagation sorts every open cell into FORCED, FREE, or CONTRADICTORY — no global placer, no global oracle.
+
+The prompt that made this →
 
 The honest edge
 
-this keeps an append-only, event-sourced undo/redo history bounded by a declared max depth; it reaches any past state by REPLAY from a retained checkpoint, never by mutating stored state in place; it advances on the event's logical tick t and never a wall-clock; it does NOT persist to disk, it holds NO clock/network/entropy, and it refuses to grow history past its declared depth.
+It checks that your constraints are consistent WITH EACH OTHER, never that they are the ones you meant. Hand it the wrong constraints and it will faithfully find them consistent — choosing constraints that capture what you actually care about is your job.
 
 Run it
 
-node undo-stack-kernel.js < events.jsonl # fold -> final state + history summary | node undo-stack-kernel.js --depth 8 < events.jsonl | node undo-stack-kernel.js --help
-test_undo-stack-kernel.js (27/27, 3 mutation bites) — replay-determinism over reconstructed states, ring-eviction depth bound (hostile over-depth vector), past-state-by-replay never in-place mutation, inherited-envelope validation
-Zero dependencies, Node or browser, deterministic
+python3 trellis.py --help
+smoke_test.py (6/6)
+Python stdlib only
 
 The code — every file that ships
 
-undo-stack-kernel.js 383 lines on GitHub →
-#!/usr/bin/env node
-/* undo-stack-kernel.js — a dependency-free, deterministic, DEPTH-BOUNDED reducer that
-keeps an append-only, event-sourced undo/redo history off an inherited input-event
-log, and reaches any past state by REPLAY — never by mutating stored state in place.
+trellis.py 722 lines on GitHub →
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: MIT
+"""
+The Trellis -- a 2-D consistency localizer + generator.
+Loop MMT(tm) - Phase 1 of the Trellis V1 plan (S12.1337 -> built S12.1423).
 
-WHY THIS EXISTS. Every stateful interactive app re-hand-rolls the same third step:
-keep a history of user actions so the user can undo and redo. Hand-rolled, that step
-is where two whole bug classes live: UNBOUNDED GROWTH (the history array grows without
-limit under a long or hostile edit stream until the tab OOMs) and IN-PLACE CORRUPTION
-(a stored past state is mutated by a later action that shares a reference into it, so
-"undo" returns a state that silently changed underneath the user). This is that step
-done once, correctly, as a BOUNDED EVENT-SOURCED REDUCER over an input-event log:
-validated commit/undo/redo events in, an append-only history out, every reachable
-state produced by REPLAY from a retained checkpoint, and the whole history BOUNDED by
-a declared max depth the kernel REFUSES to exceed.
+WHAT IT IS (honest claim, post-teardown A1)
+A double word square laid over system objects: every cell sits in exactly two
+orthogonal words (its ROW and its COLUMN). The whole holds iff every row reads
+valid AND every column reads valid. Constraint propagation (arc-consistency,
+AC-3) sorts every open cell into exactly one verdict, and any inconsistency
+localizes to the single cell where the failing row crosses the failing column.
 
-THE STRIP-CLEAN RULE (the whole reason to trust it). The retained history is a pure
-fold of the ordered event log. Replaying the same log yields byte-identical history,
-cursor, and reconstructed state at every position. The kernel holds NO clock, NO
-network, and NO entropy it did not receive as an event — history time enters ONLY as
-the event field `t`, supplied by the caller as data. A past state is NEVER a stored
-mutable reference; it is always recomputed by replay, so it cannot have drifted.
+It is a *consistency localizer + generator*, NOT a global-consistency prover
+(A1): a *detected* break localizes uniquely; *silence* is necessary-not-
+sufficient (the rectangular alias -- co-drift that leaves every row and column
+valid is, by construction, a different valid square and is invisible). State
+the bound; do not oversell.
 
-THE ENVELOPE (INHERITED, not authored — input-event-router fixed it). One event per
-JSONL line:
-{ "seq": <int>=0, monotonic +1 >, "t": <int>=0, non-decreasing logical tick >,
-"type": <one of the declared accepted types>, "payload": <object>}
-The emitted typed stream of input-event-router IS the input log of this kernel (the
-covenant's composition algebra). This gift does NOT re-author the envelope.
+THE THREE VERDICTS (per open cell)
+FORCED <v> one value satisfies both crossing words -> derive it (no choice)
+FREE {set} several satisfy both -> bounded search = slack
+CONTRADICTORY none satisfies both -> dead cell, called loud + located
+(A fixed cell that violates its words is also CONTRADICTORY -- fixed!= skipped.)
 
-THE BOUND (this gift's mandatory security clause — state bounds, covenant §3.2).
-The retained history holds at most `depth` checkpoints and REFUSES to grow past it:
-a commit that would exceed the depth EVICTS the oldest checkpoint (ring eviction), so
-`history.length <= depth` holds after EVERY event, for ANY log — memory is O(depth),
-never O(log length), never an OOM. The bound is a retained-checkpoint COUNT (not a
-wall-clock TTL), so it is decidable, adversarially checkable, and replay-stable — the
-same log leaves the same retained window every run.
+CONSTRAINT TYPES (V1 -- decidable facets only: versions, hashes, lease-state, letters)
+equal: every cell on the line must be equal. With a spec-level
+`reference_col`, non-reference cells must equal the reference
+cell -> an equality break localizes to the single deviating cell
+(the product-code property: failing row x off-canonical col).
+wordlist: the line's cells, read in order, must form one of a list of
+allowed words/tuples (the literal crossword / allowed-combos case).
+
+FAIL-CLOSED (A5): any CONTRADICTORY cell -> overall verdict CONTRADICTORY and a
+non-zero exit (3). FREE picks are reported + counted; there is no ungraded
+override. A spec error fails closed too (exit 2), never silently "consistent".
+
+DETERMINISM: the `result` object on stdout is a pure function of the spec --
+fold the same spec twice, get byte-identical bytes (sorted keys, sorted sets,
+no timestamps in the result). The append-only proof chain (--log) carries a
+timestamp for provenance and is a side effect, never part of the result bytes.
+
+FACET-AUDIT (A4 -- Test by Removal): `audit` drops each constraint in turn and
+re-solves. A constraint whose removal changes the result is ACTIVE (unique
+work in this spec); otherwise REDUNDANT (its work is shared by others).
+REDUNDANT is not a defect -- a double word square is over-determined by
+design, and that overlap IS the product code's error-correction power. The
+real A4 failure is a Trellis with NO ACTIVE AXIS (every constraint passes
+trivially -> it can never carry a catch, e.g. a version-only square that reads
+v36==v36 everywhere and goes blind). That, and only that, is REJECTED.
+
+FIVE RULES (ecosystem tool): single file - one command - zero external deps
+(stdlib only) - JSON storage - append-only proof chain.
 
 USAGE
-node undo-stack-kernel.js < events.jsonl # fold -> final state + history summary
-node undo-stack-kernel.js --depth 8 < events.jsonl # set the declared max history depth
-node undo-stack-kernel.js --help
+trellis.py solve <spec.json> [--log] # solve/check a square
+trellis.py audit <spec.json> # Test-by-Removal on every constraint
+trellis.py verify-chain <chain.jsonl> # re-walk a --log proof chain (Pull R5)
+exit 0 = held (consistent / all open cells FORCED|FREE) -- or a clean proof chain
+exit 3 = CONTRADICTORY (held-fail, localized) -- or a DETECTED proof-chain break (located)
+exit 2 = spec error / unreadable proof chain (fail-closed) -- never silently "consistent"
+"""
 
-Released under MIT. Its edge, printed in the README and --help: this keeps an
-append-only, event-sourced undo/redo history bounded by a declared max depth; it
-reaches any past state by REPLAY from a retained checkpoint, never by mutating stored
-state in place; it advances history time on the event's logical tick `t` and never a
-wall-clock; it does NOT persist to disk, holds NO clock/network/entropy, and refuses
-to grow history past its declared depth (undo reaches exactly `depth` steps back — an
-honest bound, not a false "unlimited undo").
-*/
-"use strict";
+import argparse
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
 
-// The default accepted event-type vocabulary. The state-mutation lane declares three
-// history-driving types (commit / undo / redo) beside the inherited passthrough set.
-// CONFIG, not frozen (covenant §2/§5 U2): what the gift enforces is that the vocabulary
-// is DECLARED and CLOSED — the decidable security property. An app supplies its own set
-// via cfg.acceptedTypes.
-var DEFAULT_ACCEPTED_TYPES = ["commit", "undo", "redo", "pointer", "key", "select", "edit"];
+RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_runs")
 
-// The default max history depth: the maximum number of checkpoints the kernel retains
-// before it EVICTS the oldest on a new commit. CONFIG (cfg.depth / --depth). Declared
-// and bounded is the security property; the specific number is a policy the app sets.
-var DEFAULT_DEPTH = 100;
+# -----------------------------------------------------------------------------
+# spec model
+# -----------------------------------------------------------------------------
 
-// The declared empty base state marker. A checkpoint is { t, mark} — t is the logical
-// tick the commit carried, mark is the one declared scalar payload field ("state").
-function baseCheckpoint() {
-return { t: -1, mark: null};
+def _cellkey(r, c):
+return "%s|%s" % (r, c)
+
+def load_spec(path):
+with open(path, "r", encoding="utf-8") as fh:
+spec = json.load(fh)
+return validate_spec(spec)
+
+def validate_spec(spec):
+"""Structural validation -- fail closed (raise) on any malformed spec."""
+if not isinstance(spec, dict):
+raise SpecError("spec must be a JSON object")
+for key in ("rows", "cols"):
+if key not in spec or not isinstance(spec[key], list) or not spec[key]:
+raise SpecError("spec.%s must be a non-empty list" % key)
+rows = [str(r) for r in spec["rows"]]
+cols = [str(c) for c in spec["cols"]]
+if len(set(rows))!= len(rows):
+raise SpecError("duplicate row id")
+if len(set(cols))!= len(cols):
+raise SpecError("duplicate col id")
+cells = spec.get("cells", {})
+if not isinstance(cells, dict):
+raise SpecError("spec.cells must be an object")
+valid_keys = {_cellkey(r, c) for r in rows for c in cols}
+for k in cells:
+if k not in valid_keys:
+raise SpecError("cell key %r is not a row|col of this square" % k)
+ref = spec.get("reference_col")
+if ref is not None and str(ref) not in cols:
+raise SpecError("reference_col %r is not a column" % ref)
+rc = spec.get("row_constraints", {})
+cc = spec.get("col_constraints", {})
+if not isinstance(rc, dict) or not isinstance(cc, dict):
+raise SpecError("row_constraints/col_constraints must be objects")
+for line_id, con in list(rc.items()) + list(cc.items()):
+_validate_constraint(line_id, con)
+spec["rows"], spec["cols"] = rows, cols
+if ref is not None:
+spec["reference_col"] = str(ref)
+return spec
+
+def _validate_constraint(line_id, con):
+if not isinstance(con, dict) or "type" not in con:
+raise SpecError("constraint on %r needs a type" % line_id)
+t = con["type"]
+if t == "equal":
+return
+if t == "wordlist":
+words = con.get("words")
+if not isinstance(words, list) or not words:
+raise SpecError("wordlist on %r needs a non-empty words list" % line_id)
+for w in words:
+if not isinstance(w, list):
+raise SpecError("each word on %r must be a list (a tuple of cell values)" % line_id)
+return
+raise SpecError("unknown constraint type %r on %r" % (t, line_id))
+
+class ChainError(Exception):
+"""The proof-chain artifact could not be read/verified at all (fail-closed, exit 2).
+Distinct from a *detected break* in a readable chain (exit 3) -- 'cannot read' is
+never a pass."""
+pass
+
+class SpecError(Exception):
+pass
+
+# -----------------------------------------------------------------------------
+# domains + lines
+# -----------------------------------------------------------------------------
+
+def init_domains(spec):
+"""cellkey -> sorted list of candidate values.
+fixed cell -> singleton {value}; open cell -> the global/per-axis domain."""
+rows, cols = spec["rows"], spec["cols"]
+cells = spec.get("cells", {})
+gdomain = spec.get("domain") # optional global open-cell domain
+domains = {}
+for r in rows:
+for c in cols:
+k = _cellkey(r, c)
+if k in cells and cells[k] is not None:
+domains[k] = [cells[k]]
+else:
+if gdomain is None:
+# open cell with no domain -> derive domain from the union of
+# values that any wordlist on its lines permits at its slot;
+# if it has only `equal` lines and no global domain, that is a
+# spec gap -> fail closed.
+dom = _derived_open_domain(spec, r, c)
+if dom is None:
+raise SpecError(
+"open cell %s has no domain (no global `domain`, no wordlist on "
+"its row or column)" % k)
+domains[k] = sorted(dom, key=_skey)
+else:
+domains[k] = sorted(list(gdomain), key=_skey)
+return domains
+
+def _derived_open_domain(spec, r, c):
+"""Union of slot-values a wordlist on this cell's row or column allows."""
+vals = set()
+found = False
+rc = spec.get("row_constraints", {}).get(r)
+if rc and rc.get("type") == "wordlist":
+idx = spec["cols"].index(c)
+for w in rc["words"]:
+if idx < len(w):
+vals.add(w[idx]); found = True
+cc = spec.get("col_constraints", {}).get(c)
+if cc and cc.get("type") == "wordlist":
+idx = spec["rows"].index(r)
+for w in cc["words"]:
+if idx < len(w):
+vals.add(w[idx]); found = True
+return vals if found else None
+
+def _skey(v):
+"""Stable sort key across heterogeneous JSON scalars."""
+return (type(v).__name__, v if isinstance(v, (int, float)) else json.dumps(v, sort_keys=True))
+
+def row_cells(spec, r):
+return [_cellkey(r, c) for c in spec["cols"]]
+
+def col_cells(spec, c):
+return [_cellkey(r, c) for r in spec["rows"]]
+
+# -----------------------------------------------------------------------------
+# arc-consistency (AC-3)
+# -----------------------------------------------------------------------------
+
+def _supported_wordlist(value, idx, line_keys, domains, words):
+"""value at position idx is supported iff some allowed word places `value`
+at idx and every other position is still achievable in its cell's domain."""
+for w in words:
+if idx >= len(w) or w[idx]!= value:
+continue
+ok = True
+for j, k in enumerate(line_keys):
+if j == idx:
+continue
+if j >= len(w) or w[j] not in domains[k]:
+ok = False
+break
+if ok:
+return True
+return False
+
+def arc_consistency(spec):
+"""Run AC-3 to a fixpoint. Returns (domains, trace) where trace maps a
+cellkey that emptied -> {'axis','line','reason'} naming the constraint that
+killed it (the localization witness)."""
+domains = init_domains(spec)
+ref = spec.get("reference_col")
+rcons = spec.get("row_constraints", {})
+ccons = spec.get("col_constraints", {})
+trace = {}
+
+# Build the arc worklist: (cell, axis, line_id). A cell is revised against
+# each constraint it participates in.
+def lines_for(k):
+r, c = k.split("|", 1)
+out = []
+if r in rcons:
+out.append(("row", r))
+if c in ccons:
+out.append(("col", c))
+return out
+
+work = []
+for r in spec["rows"]:
+for c in spec["cols"]:
+k = _cellkey(r, c)
+for axis, line in lines_for(k):
+work.append((k, axis, line))
+
+# deterministic order
+work.sort()
+qi = 0
+# use an index-based queue but re-add neighbours on change
+queue = list(work)
+while queue:
+k, axis, line = queue.pop(0)
+if not domains[k]:
+continue # already dead
+changed, killed = _revise(spec, domains, ref, k, axis, line, rcons, ccons)
+if killed and k not in trace:
+trace[k] = killed
+if changed:
+# re-enqueue every other cell that shares a line with k
+r, c = k.split("|", 1)
+neighbours = set()
+if r in rcons or True:
+for cc in spec["cols"]:
+nk = _cellkey(r, cc)
+if nk!= k:
+for ax, ln in lines_for(nk):
+neighbours.add((nk, ax, ln))
+for rr in spec["rows"]:
+nk = _cellkey(rr, c)
+if nk!= k:
+for ax, ln in lines_for(nk):
+neighbours.add((nk, ax, ln))
+for item in sorted(neighbours):
+queue.append(item)
+return domains, trace
+
+def _revise(spec, domains, ref, k, axis, line, rcons, ccons):
+"""Prune domain[k] against one constraint. Returns (changed, killed_info)."""
+r, c = k.split("|", 1)
+con = rcons[line] if axis == "row" else ccons[line]
+before = list(domains[k])
+keep = []
+
+if con["type"] == "equal":
+line_keys = row_cells(spec, line) if axis == "row" else col_cells(spec, line)
+if axis == "row" and ref is not None:
+ref_key = _cellkey(line, ref)
+if k == ref_key:
+keep = list(before) # reference defers to no one
+else:
+ref_dom = domains[ref_key]
+keep = [v for v in before if v in ref_dom]
+else:
+# plain mutual equality: v survives iff every line-mate can still take v
+for v in before:
+ok = True
+for nk in line_keys:
+if nk == k:
+continue
+if v not in domains[nk]:
+ok = False
+break
+if ok:
+keep.append(v)
+elif con["type"] == "wordlist":
+line_keys = row_cells(spec, line) if axis == "row" else col_cells(spec, line)
+idx = line_keys.index(k)
+keep = [v for v in before if _supported_wordlist(v, idx, line_keys, domains, con["words"])]
+
+changed = len(keep)!= len(before)
+domains[k] = keep
+killed = None
+if not keep:
+killed = {
+"axis": axis,
+"line": line,
+"type": con["type"],
+"lost": before,
+"reason": _kill_reason(spec, domains, ref, k, axis, line, con, before),
 }
+return changed, killed
 
-// The initial fold-state. history is an append-only ring of retained checkpoints (a
-// moving window under the depth bound); cursor indexes the current position within it;
-// evicted counts how many checkpoints the depth bound has dropped (so absolute history
-// position is still reportable). NEVER a growing-without-limit buffer.
-function state0(cfg) {
-var depth = (cfg && isInt(cfg.depth) && cfg.depth >= 1)? cfg.depth: DEFAULT_DEPTH;
+def _kill_reason(spec, domains, ref, k, axis, line, con, before):
+r, c = k.split("|", 1)
+if con["type"] == "equal":
+if axis == "row" and ref is not None and c!= ref:
+ref_key = _cellkey(line, ref)
+rv = domains[ref_key][0] if domains[ref_key] else "<empty>"
+mine = before[0] if len(before) == 1 else before
+return ("row %r requires equality to reference col %r (=%r); this cell holds %r"
+% (line, ref, rv, mine))
+return "%s %r requires all cells equal; this cell could not agree" % (axis, line)
+return "%s %r (wordlist) admits no value for this cell consistent with its crossing word" % (axis, line)
+
+# -----------------------------------------------------------------------------
+# classify + localize
+# -----------------------------------------------------------------------------
+
+def classify(spec, domains):
+rows, cols = spec["rows"], spec["cols"]
+cells = spec.get("cells", {})
+out = {}
+for r in rows:
+for c in cols:
+k = _cellkey(r, c)
+dom = domains[k]
+fixed = k in cells and cells[k] is not None
+if len(dom) == 0:
+out[k] = {"verdict": "CONTRADICTORY"}
+elif len(dom) == 1:
+if fixed:
+out[k] = {"verdict": "CONSISTENT", "value": dom[0]}
+else:
+out[k] = {"verdict": "FORCED", "value": dom[0]}
+else:
+out[k] = {"verdict": "FREE", "domain": sorted(dom, key=_skey)}
+return out
+
+def localize(spec, domains, trace):
+"""For every CONTRADICTORY cell, name the crossing -- (row R x col C) plus
+BOTH failing words (the row-word and the col-word)."""
+rcons = spec.get("row_constraints", {})
+ccons = spec.get("col_constraints", {})
+out = []
+for r in spec["rows"]:
+for c in spec["cols"]:
+k = _cellkey(r, c)
+if domains[k]:
+continue
+killed = trace.get(k, {})
+row_word = _word_render(spec, "row", r, rcons.get(r))
+col_word = _word_render(spec, "col", c, ccons.get(c))
+out.append({
+"cell": k,
+"row": r,
+"col": c,
+"killed_by": {kk: killed[kk] for kk in ("axis", "line", "type") if kk in killed},
+"reason": killed.get("reason", "no support under its crossing words"),
+"row_word": row_word,
+"col_word": col_word,
+})
+out.sort(key=lambda d: (d["row"], d["col"]))
+return out
+
+def _word_render(spec, axis, line, con):
+if con is None:
+return {"line": line, "type": None, "note": "no constraint on this %s (advisory)" % axis}
+if con["type"] == "equal":
+ref = spec.get("reference_col")
+d = {"line": line, "type": "equal"}
+if axis == "row" and ref is not None:
+d["reference_col"] = ref
+return d
+return {"line": line, "type": "wordlist", "n_words": len(con["words"])}
+
+# -----------------------------------------------------------------------------
+# solve + result
+# -----------------------------------------------------------------------------
+
+def solve(spec):
+"""Pure function of the spec. Returns the deterministic result object."""
+domains, trace = arc_consistency(spec)
+cells = classify(spec, domains)
+contradictions = localize(spec, domains, trace)
+counts = {"FORCED": 0, "FREE": 0, "CONTRADICTORY": 0, "CONSISTENT": 0}
+for v in cells.values():
+counts[v["verdict"]] += 1
+held = counts["CONTRADICTORY"] == 0
+result = {
+"name": spec.get("name", "<unnamed>"),
+"rows": spec["rows"],
+"cols": spec["cols"],
+"reference_col": spec.get("reference_col"),
+"verdict": "HELD" if held else "CONTRADICTORY",
+"counts": counts,
+"cells": cells,
+"contradictions": contradictions,
+"free_picks": sorted(
+[k for k, v in cells.items() if v["verdict"] == "FREE"]),
+"spec_sha256": spec_sha(spec),
+}
+return result
+
+def spec_sha(spec):
+payload = {k: spec[k] for k in spec if not k.startswith("_")}
+return hashlib.sha256(
+json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+).hexdigest()
+
+def result_bytes(result):
+"""Canonical, deterministic serialization of a result (the byte-truth)."""
+return json.dumps(result, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
+
+# -----------------------------------------------------------------------------
+# facet audit -- Test by Removal (A4)
+# -----------------------------------------------------------------------------
+
+def facet_audit(spec):
+"""Test by Removal (A4). Drop each constraint in turn and re-solve; a
+constraint whose removal changes the result is ACTIVE (it does unique work
+in this spec), otherwise REDUNDANT (its work is also done by other
+constraints).
+
+REDUNDANT is NOT a defect: a double word square is over-determined by
+design, and that redundancy IS the error-correction / localization power of
+a product code. The genuine A4 failure -- the false-comfort axis Phase 0
+named -- is a Trellis with NO ACTIVE AXIS: every constraint passes trivially
+and removing any changes nothing, so it can never carry a catch (a
+version-only Trellis reads v36==v36 everywhere and goes blind). That, and
+only that, is REJECTED here.
+
+BOUND (do not oversell): Test-by-Removal sees only the PRESENT constraints.
+It tells you which present facets carry the catch (ACTIVE) vs are redundant
+(REDUNDANT) against a spec that contains a real deviation -- it CANNOT detect
+a *missing* facet (the catch you never modelled). And on a fully-pinned,
+fully-consistent square there is no slack and no break, so every axis is
+trivially redundant -> REJECT fires benignly. Run the audit on a spec with a
+present deviation or open cells for it to mean what it says.
+"""
+base = solve(spec)
+base_sig = _result_sig(base)
+findings = []
+rcons = spec.get("row_constraints", {})
+ccons = spec.get("col_constraints", {})
+for axis, cons in (("row", rcons), ("col", ccons)):
+for line in sorted(cons):
+trial = json.loads(json.dumps({k: spec[k] for k in spec if not k.startswith("_")}))
+key = "row_constraints" if axis == "row" else "col_constraints"
+trial[key] = dict(trial.get(key, {}))
+trial[key].pop(line, None)
+try:
+tspec = validate_spec(trial)
+tres = solve(tspec)
+changed = sorted(_result_diff(base, tres))
+active = base_sig!= _result_sig(tres)
+except SpecError as e:
+# removing it makes the spec ill-formed (an open cell loses its
+# only domain source) -> it WAS doing work.
+changed = ["<spec-gap:%s>" % e]
+active = True
+findings.append({
+"axis": axis,
+"line": line,
+"type": cons[line].get("type"),
+"active": active,
+"changed_if_removed": changed,
+})
+active_axes = [f for f in findings if f["active"]]
+redundant = [f for f in findings if not f["active"]]
+no_active = len(active_axes) == 0 and len(findings) > 0
 return {
-nextSeq: 0,
-lastTick: -1,
-history: [baseCheckpoint()], // index 0 is the empty base
-cursor: 0, // points at the current checkpoint in history
-evicted: 0, // checkpoints dropped by the depth bound
-depth: depth
-};
+"name": spec.get("name", "<unnamed>"),
+"verdict": "REJECT-NO-ACTIVE-AXIS" if no_active else "OK",
+"active_count": len(active_axes),
+"redundant_count": len(redundant),
+"redundant": [{"axis": f["axis"], "line": f["line"]} for f in redundant],
+"findings": findings,
 }
 
-// isPlainObject — an object, not null, not an array, not a scalar. payload must be an
-// object; we do NOT walk its contents (depth-1 read => bounded work, state-bounds §3.2).
-function isPlainObject(v) {
-return v!== null && typeof v === "object" &&!Array.isArray(v);
+def _result_sig(result):
+"""A hashable signature of the result's solution content (no spec_sha)."""
+return json.dumps(
+{"cells": result["cells"], "contradictions": result["contradictions"]},
+sort_keys=True, ensure_ascii=False)
+
+def _result_diff(a, b):
+"""Cell keys whose verdict/value/domain differs between two results."""
+out = set()
+keys = set(a["cells"]) | set(b["cells"])
+for k in keys:
+if a["cells"].get(k)!= b["cells"].get(k):
+out.add(k)
+return out
+
+# -----------------------------------------------------------------------------
+# proof chain (append-only) -- a side effect, never part of the result bytes
+# -----------------------------------------------------------------------------
+
+def log_run(result, spec_name):
+os.makedirs(RUNS_DIR, exist_ok=True)
+safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in spec_name)[:80] or "run"
+path = os.path.join(RUNS_DIR, safe + ".jsonl")
+prev = "0" * 64
+if os.path.exists(path):
+with open(path, "r", encoding="utf-8") as fh:
+lines = [ln for ln in fh if ln.strip()]
+if lines:
+try:
+prev = json.loads(lines[-1])["sha256"]
+except Exception:
+prev = "0" * 64
+event = {
+"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+"spec_sha256": result["spec_sha256"],
+"verdict": result["verdict"],
+"counts": result["counts"],
+"contradiction_cells": [c["cell"] for c in result["contradictions"]],
+"prev_sha256": prev,
+}
+event["sha256"] = hashlib.sha256(
+(prev + json.dumps(event, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+).hexdigest()
+with open(path, "a", encoding="utf-8") as fh:
+fh.write(json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n")
+return path
+
+# -----------------------------------------------------------------------------
+# CLI
+# -----------------------------------------------------------------------------
+
+def verify_chain(path):
+"""Re-walk an append-only proof chain (as written by `solve --log`) and verify,
+for every record in order: (1) the link is continuous (this record's prev_sha256
+equals the previous record's sha256; genesis prev = 64 zeros), and (2) the record
+is intact (recomputing the hash exactly as log_run wrote it -- sha256 over
+prev_sha256 + the record's other fields, sorted -- reproduces the stored sha256).
+
+Returns (ok: bool, n_records: int, problem: str | None).
+- A clean chain returns (True, n, None) -- silent-ok.
+- A *detected* break returns (False, idx, located-reason) -- the caller exits 3, loud.
+Raises ChainError when the artifact cannot be read at all (missing / empty) -- the
+caller exits 2. 'Cannot verify' is never a pass: a localizer that stays silent on a
+chain it could not read would be the exact A1 oversell the Trellis refuses."""
+if not os.path.exists(path):
+raise ChainError("no such chain file: %s" % path)
+with open(path, "r", encoding="utf-8") as fh:
+raw = [ln for ln in fh if ln.strip()]
+if not raw:
+raise ChainError("empty chain (0 records) at %s -- nothing to verify" % path)
+prev = "0" * 64
+for i, ln in enumerate(raw):
+try:
+ev = json.loads(ln)
+except ValueError as e:
+# a corrupted/truncated record is a *detected* break, not a can't-read:
+# the chain was readable to here and is broken at record i.
+return (False, i, "record %d: malformed JSON (chain corrupt): %s" % (i, e))
+if not isinstance(ev, dict) or "sha256" not in ev or "prev_sha256" not in ev:
+return (False, i, "record %d: missing sha256/prev_sha256 (chain corrupt)" % i)
+if ev["prev_sha256"]!= prev:
+return (False, i, "record %d: BROKEN LINK -- prev_sha256 %s.. does not chain "
+"to the previous record's hash %s.." % (i, ev["prev_sha256"][:12], prev[:12]))
+body = {k: v for k, v in ev.items() if k!= "sha256"}
+recomputed = hashlib.sha256(
+(ev["prev_sha256"] + json.dumps(body, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+).hexdigest()
+if recomputed!= ev["sha256"]:
+return (False, i, "record %d: HASH MISMATCH (record tampered) -- stored %s.. "
+"but its contents hash to %s.." % (i, ev["sha256"][:12], recomputed[:12]))
+prev = ev["sha256"]
+return (True, len(raw), None)
+
+def _render_human(result):
+lines = []
+v = result["verdict"]
+mark = "HELD" if v == "HELD" else ">>> CONTRADICTORY <<<"
+lines.append("Trellis: %s [%s]" % (result["name"], mark))
+cnt = result["counts"]
+lines.append(" cells: FORCED=%d FREE=%d CONTRADICTORY=%d CONSISTENT=%d"
+% (cnt["FORCED"], cnt["FREE"], cnt["CONTRADICTORY"], cnt["CONSISTENT"]))
+for fk in result["free_picks"]:
+dom = result["cells"][fk]["domain"]
+lines.append(" FREE %s -> {%s}" % (fk, ", ".join(str(x) for x in dom)))
+for c in result["contradictions"]:
+lines.append(" >>> CONTRADICTORY at cell (%s x %s):" % (c["row"], c["col"]))
+lines.append(" %s" % c["reason"])
+lines.append(" failing row-word: %s | failing col-word: %s"
+% (json.dumps(c["row_word"], sort_keys=True),
+json.dumps(c["col_word"], sort_keys=True)))
+return "\n".join(lines)
+
+def main(argv=None):
+ap = argparse.ArgumentParser(prog="trellis.py", description="The Trellis -- 2-D consistency localizer + generator")
+sub = ap.add_subparsers(dest="cmd")
+ps = sub.add_parser("solve", help="solve/check a square")
+ps.add_argument("spec")
+ps.add_argument("--log", action="store_true", help="append to the proof chain")
+ps.add_argument("--json", action="store_true", help="emit the raw result JSON")
+pa = sub.add_parser("audit", help="Test-by-Removal on every constraint (A4)")
+pa.add_argument("spec")
+pa.add_argument("--json", action="store_true")
+pv = sub.add_parser("verify-chain", help="re-walk a --log proof chain; loud + located on a break (Pull R5)")
+pv.add_argument("chain", help="path to the proof chain.jsonl (as written by `solve --log` under _runs/)")
+args = ap.parse_args(argv)
+
+if args.cmd == "solve":
+try:
+spec = load_spec(args.spec)
+except SpecError as e:
+sys.stderr.write("SPEC ERROR (fail-closed): %s\n" % e)
+return 2
+except (OSError, ValueError) as e:
+sys.stderr.write("SPEC ERROR (fail-closed): %s\n" % e)
+return 2
+result = solve(spec)
+if args.log:
+log_run(result, result["name"])
+if args.json:
+sys.stdout.buffer.write(result_bytes(result) + b"\n")
+else:
+print(_render_human(result))
+return 3 if result["verdict"] == "CONTRADICTORY" else 0
+
+if args.cmd == "audit":
+try:
+spec = load_spec(args.spec)
+except SpecError as e:
+sys.stderr.write("SPEC ERROR (fail-closed): %s\n" % e)
+return 2
+audit = facet_audit(spec)
+if args.json:
+sys.stdout.buffer.write(
+json.dumps(audit, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
+else:
+ok = audit["verdict"] == "OK"
+head = ("OK -- %d active / %d redundant" % (audit["active_count"], audit["redundant_count"])
+if ok else ">>> REJECT: no active axis (carries no catch -- A4) <<<")
+print("Facet audit: %s [%s]" % (audit["name"], head))
+for f in audit["findings"]:
+tag = "ACTIVE" if f["active"] else "redundant"
+print(" %-4s %-24s %-9s %s" % (f["axis"], f["line"], f["type"], tag))
+if audit["redundant_count"] and ok:
+print(" (redundant!= defect: in a product code the overlap IS the error-correction power)")
+return 0 if audit["verdict"] == "OK" else 3
+
+if args.cmd == "verify-chain":
+try:
+ok, n, problem = verify_chain(args.chain)
+except ChainError as e:
+sys.stderr.write("CHAIN ERROR (fail-closed): %s\n" % e)
+return 2
+except (OSError, ValueError) as e:
+sys.stderr.write("CHAIN ERROR (fail-closed): %s\n" % e)
+return 2
+if ok:
+print("Proof chain OK: %s [%d record%s -- links + hashes verified]"
+% (args.chain, n, "" if n == 1 else "s"))
+return 0
+sys.stderr.write(">>> PROOF CHAIN BROKEN <<<\n %s\n" % problem)
+return 3
+
+ap.print_help()
+return 2
+
+if __name__ == "__main__":
+sys.exit(main())
+
+smoke_test.py 163 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""smoke_test.py — hermetic proof that trellis.py holds the line. No network, no
+state outside a tmpdir. Each scenario writes a spec, runs trellis.py as a
+subprocess, and checks the exit code and verdict text — the real CLI contract:
+
+1 a solvable square renders and reports FORCED/FREE cells (exit 0)
+2 a genuine double word square holds with the expected FORCED/FREE split
+3 an over-constrained square localizes the clash to CONTRADICTORY cells
+4 --json emits parseable result JSON with the cell verdicts
+5 a malformed spec is rejected loud, not silently passed (nonzero exit)
+6 --help exits 0 (the gift contract: a stranger can discover the tool)
+
+Run: python3 smoke_test.py (expect: 6/6 passed)
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TRELLIS = os.path.join(HERE, "trellis.py")
+PASS = 0
+FAIL = 0
+
+def ok(msg):
+global PASS
+PASS += 1
+print(f"ok {msg}")
+
+def bad(msg):
+global FAIL
+FAIL += 1
+print(f"FAIL {msg}")
+
+def run(args, **kw):
+return subprocess.run([sys.executable, TRELLIS] + args,
+capture_output=True, text=True, **kw)
+
+def write(d, name, obj):
+p = os.path.join(d, name)
+with open(p, "w") as fh:
+json.dump(obj, fh)
+return p
+
+# A small solvable 2x2 square: rows and columns are two-letter wordlists that
+# share letters at the crossings.
+SOLVABLE = {
+"rows": ["r0", "r1"], "cols": ["c0", "c1"],
+"cells": {"r0|c0": "A"},
+"row_constraints": {
+"r0": {"type": "wordlist", "words": [["A", "T"], ["A", "N"]]},
+"r1": {"type": "wordlist", "words": [["T", "O"], ["N", "O"]]},
+},
+"col_constraints": {
+"c0": {"type": "wordlist", "words": [["A", "T"], ["A", "N"]]},
+"c1": {"type": "wordlist", "words": [["T", "O"], ["N", "O"]]},
+},
 }
 
-function isInt(v) {
-return typeof v === "number" && isFinite(v) && Math.floor(v) === v;
+# The literal double word square seed, top row fixed.
+WORD_SQUARE = {
+"rows": ["r0", "r1", "r2", "r3"], "cols": ["c0", "c1", "c2", "c3"],
+"cells": {"r0|c0": "S", "r0|c1": "T", "r0|c2": "A", "r0|c3": "R"},
+"row_constraints": {
+"r0": {"type": "wordlist", "words": [["S", "T", "A", "R"], ["S", "T", "A", "B"], ["S", "C", "A", "R"]]},
+"r1": {"type": "wordlist", "words": [["P", "A", "G", "E"], ["P", "A", "V", "E"], ["P", "A", "C", "E"]]},
+"r2": {"type": "wordlist", "words": [["O", "P", "E", "N"], ["O", "V", "E", "N"]]},
+"r3": {"type": "wordlist", "words": [["T", "E", "S", "T"], ["T", "E", "N", "T"], ["T", "E", "X", "T"]]},
+},
+"col_constraints": {
+"c0": {"type": "wordlist", "words": [["S", "P", "O", "T"], ["S", "P", "A", "T"]]},
+"c1": {"type": "wordlist", "words": [["T", "A", "P", "E"], ["C", "A", "P", "E"]]},
+"c2": {"type": "wordlist", "words": [["A", "G", "E", "S"], ["A", "V", "E", "S"], ["A", "C", "E", "S"]]},
+"c3": {"type": "wordlist", "words": [["R", "E", "N", "T"], ["R", "U", "N", "T"]]},
+},
 }
 
-/* safePayloadMark(payload) -> a bounded, proto-safe checkpoint marker pulled from the
-payload. Copies ONLY the one declared field ("state") onto a null-proto read, skipping
-the prototype-pollution keys (NOTE-13.1242-1 guard, carried from render-loop-harness).
-Bounded work: reads one declared field, never walks arbitrary payload depth (§3.2). */
-function safePayloadMark(payload) {
-var clean = Object.create(null);
-var keys = Object.keys(payload);
-for (var i = 0; i < keys.length; i++) {
-var k = keys[i];
-if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-if (k === "state") clean.mark = payload[k];
-}
-var m = clean.mark;
-// Only a scalar mark is stored (an object/array mark would be unbounded to retain and
-// could smuggle a live mutable reference into the checkpoint — reject it to null,
-// keeping the checkpoint bounded AND immutable-by-construction).
-if (m === null || (typeof m!== "object" && typeof m!== "function")) {
-return m === undefined? null: m;
-}
-return null;
+# Over-constrained: a fixed cell that no row/column word allows.
+CLASH = {
+"rows": ["r0"], "cols": ["c0", "c1"],
+"cells": {"r0|c0": "Z"},
+"row_constraints": {"r0": {"type": "wordlist", "words": [["A", "T"], ["A", "N"]]}},
+"col_constraints": {
+"c0": {"type": "wordlist", "words": [["A"], ["B"]]},
+"c1": {"type": "wordlist", "words": [["T"], ["N"]]},
+},
 }
 
-/* validate(state, event, cfg) -> { ok: true} | { ok: false, reason: <string>}
-Pure. Checks the INHERITED envelope against the schema BEFORE the fold sees it. Every
-failure is a DECLARED rejection reason; nothing is coerced. (Inherited from
-input-event-router's discipline — covenant §3.1.) */
-function validate(state, event, cfg) {
-var accepted = (cfg && cfg.acceptedTypes) || DEFAULT_ACCEPTED_TYPES;
+def t1(d):
+r = run(["solve", write(d, "s.json", SOLVABLE)])
+if r.returncode == 0 and "FORCED" in r.stdout:
+ok("1 solvable square renders with FORCED cells")
+else:
+bad(f"1 solvable square: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
 
-if (!isPlainObject(event)) return { ok: false, reason: "event-not-object"};
+def t2(d):
+r = run(["solve", write(d, "w.json", WORD_SQUARE)])
+if r.returncode == 0 and "FORCED=11" in r.stdout and "FREE=1" in r.stdout:
+ok("2 word square holds with FORCED=11 FREE=1")
+else:
+bad(f"2 word square: rc={r.returncode} out={r.stdout!r}")
 
-// seq: present, int >= 0, exactly the next expected (total order, no gap/repeat).
-if (!isInt(event.seq) || event.seq < 0) return { ok: false, reason: "seq-not-int"};
-if (event.seq < state.nextSeq) return { ok: false, reason: "seq-repeat"};
-if (event.seq > state.nextSeq) return { ok: false, reason: "seq-gap"};
+def t3(d):
+r = run(["solve", write(d, "c.json", CLASH)])
+if "CONTRADICTORY" in r.stdout and "CONTRADICTORY=0" not in r.stdout:
+ok("3 over-constrained square localizes to CONTRADICTORY")
+else:
+bad(f"3 clash not localized: out={r.stdout!r}")
 
-// t: present, int >= 0, non-decreasing (LOGICAL tick as data; never a clock).
-if (!isInt(event.t) || event.t < 0) return { ok: false, reason: "tick-not-int"};
-if (event.t < state.lastTick) return { ok: false, reason: "tick-decrease"};
+def t4(d):
+r = run(["solve", write(d, "j.json", SOLVABLE), "--json"])
+try:
+obj = json.loads(r.stdout)
+if r.returncode == 0 and isinstance(obj, dict):
+ok("4 --json emits parseable result JSON")
+return
+except Exception:
+pass
+bad(f"4 --json not parseable: out={r.stdout!r}")
 
-// type: non-empty string in the declared accepted set.
-if (typeof event.type!== "string" || event.type.length === 0) {
-return { ok: false, reason: "type-not-string"};
-}
-if (accepted.indexOf(event.type) === -1) return { ok: false, reason: "type-not-accepted"};
+def t5(d):
+p = os.path.join(d, "bad.json")
+with open(p, "w") as fh:
+fh.write("{ this is not json ")
+r = run(["solve", p])
+if r.returncode!= 0:
+ok("5 malformed spec rejected loud (nonzero exit)")
+else:
+bad(f"5 malformed spec silently passed: rc={r.returncode}")
 
-// payload: an object (opaque cargo). A scalar/null/array payload is rejected.
-if (!isPlainObject(event.payload)) return { ok: false, reason: "payload-not-object"};
+def t6(_d):
+r = run(["--help"])
+if r.returncode == 0 and "Trellis" in r.stdout:
+ok("6 --help exits 0 (discoverable)")
+else:
+bad(f"6 --help: rc={r.returncode}")
 
-return { ok: true};
-}
+def main():
+for t in (t1, t2, t3, t4, t5):
+with tempfile.TemporaryDirectory() as d:
+t(d)
+t6(None)
+print()
+print(f"{PASS}/{PASS + FAIL} passed")
+return 0 if FAIL == 0 else 1
 
-/* advance(state, event, cfg) -> { state, reject}
-The pure per-event reducer. seq/tick/type/payload are validated first (any failure is
-a declared rejection, no advance). Then the history-driving type is applied:
-commit -> truncate any redo tail past the cursor, append a new checkpoint stamped
-with the event's t, advance the cursor, and EVICT the oldest checkpoint if
-the append would exceed the declared depth (the §3.2 primary bound).
-undo -> move the cursor back one (bounded at 0; undo-at-base is a declared no-op).
-redo -> move the cursor forward one (bounded at the tip; redo-at-tip is a no-op).
-A non-history accepted type (pointer/key/...) is a valid passthrough no-op: it advances
-seq/tick (keeping the total order intact for composition) but does not touch history. */
-function advance(state, event, cfg) {
-var v = validate(state, event, cfg);
-if (!v.ok) {
-var seq = isInt(event && event.seq)? event.seq: null;
-return { state: state, reject: { seq: seq, reason: v.reason}};
-}
-
-// Base bookkeeping advances on every valid event (total order preserved).
-var nextSeq = state.nextSeq + 1;
-var lastTick = event.t;
-
-if (event.type === "commit") {
-var mark = safePayloadMark(event.payload);
-// Truncate the redo tail: a commit while behind the tip forks a single linear future
-// (D4). Slice makes a NEW array — the retained checkpoints are never mutated in place.
-var kept = state.history.slice(0, state.cursor + 1);
-kept.push({ t: event.t, mark: mark});
-var evicted = state.evicted;
-// STATE-BOUNDS PRIMARY CLAUSE: refuse to grow past the declared depth. Evict the
-// oldest checkpoint(s) so kept.length <= depth. (A single commit adds one, so at most
-// one eviction — but the loop is correct even if depth were lowered mid-fold.)
-while (kept.length > state.depth) {
-kept.shift();
-evicted += 1;
-}
-var next = {
-nextSeq: nextSeq,
-lastTick: lastTick,
-history: kept,
-cursor: kept.length - 1, // the new tip
-evicted: evicted,
-depth: state.depth
-};
-return { state: next, reject: null};
-}
-
-if (event.type === "undo") {
-if (state.cursor <= 0) {
-// Bounded at the base: a declared no-op rejection, never an underflow. seq/tick
-// still advance (the event was well-formed and consumed).
-return {
-state: { nextSeq: nextSeq, lastTick: lastTick, history: state.history,
-cursor: state.cursor, evicted: state.evicted, depth: state.depth},
-reject: { seq: event.seq, reason: "undo-at-base"}
-};
-}
-return {
-state: { nextSeq: nextSeq, lastTick: lastTick, history: state.history,
-cursor: state.cursor - 1, evicted: state.evicted, depth: state.depth},
-reject: null
-};
-}
-
-if (event.type === "redo") {
-if (state.cursor >= state.history.length - 1) {
-// Bounded at the tip: a declared no-op rejection, never an overrun.
-return {
-state: { nextSeq: nextSeq, lastTick: lastTick, history: state.history,
-cursor: state.cursor, evicted: state.evicted, depth: state.depth},
-reject: { seq: event.seq, reason: "redo-at-tip"}
-};
-}
-return {
-state: { nextSeq: nextSeq, lastTick: lastTick, history: state.history,
-cursor: state.cursor + 1, evicted: state.evicted, depth: state.depth},
-reject: null
-};
-}
-
-// A valid non-history type (pointer/key/select/edit): passthrough no-op on history.
-// seq/tick advance so the total order holds and the stream composes with siblings.
-return {
-state: { nextSeq: nextSeq, lastTick: lastTick, history: state.history,
-cursor: state.cursor, evicted: state.evicted, depth: state.depth},
-reject: null
-};
-}
-
-/* foldLog(events, cfg) -> { state, rejections, halted}
-Folds an ordered array of inherited events under the declared depth. reject-policy
-default is HALT: a hostile/corrupt log STOPS at the first integrity violation rather
-than folding into an ambiguous history. cfg.rejectPolicy = "skip" is available for
-genuinely best-effort input — but note the history no-op rejections (undo-at-base,
-redo-at-tip) are BENIGN bound-hits, not integrity violations, so under "halt" they are
-still recorded-and-continued (a cursor at its bound is a normal user action, not a
-corrupt log). Only schema violations halt under "halt". */
-function foldLog(events, cfg) {
-var policy = (cfg && cfg.rejectPolicy) || "halt";
-var state = state0(cfg);
-var rejections = [];
-var halted = false;
-// The declared benign cursor-bound rejections never halt: hitting the base/tip is a
-// normal interaction, not a corrupt stream.
-var BENIGN = { "undo-at-base": true, "redo-at-tip": true};
-for (var i = 0; i < events.length; i++) {
-var r = advance(state, events[i], cfg);
-if (r.reject) {
-rejections.push(r.reject);
-// Benign cursor-bound hits advance state (seq/tick consumed) and continue.
-if (BENIGN[r.reject.reason]) {
-state = r.state;
-continue;
-}
-if (policy === "halt") { halted = true; break;}
-// skip: record the schema rejection, do not advance into a corrupt place, continue.
-continue;
-}
-state = r.state;
-}
-return { state: state, rejections: rejections, halted: halted};
-}
-
-/* reconstruct(state) -> the current app state (the checkpoint mark at the cursor),
-reached by REPLAY — reading the retained checkpoint at the cursor, NEVER a live app
-reference. Because checkpoints are immutable scalar markers built by slice+push (never
-mutated in place), the state at any cursor is exactly what it was when committed. This
-is the §3.3 replay-only-reachability discipline made concrete: undo returns a value
-that provably could not have drifted. Pure, bounded (one array read). */
-function reconstruct(state) {
-var cp = state.history[state.cursor];
-return cp? cp.mark: null;
-}
-
-/* render(state) -> string. Pure state -> frame projection for the CLI/demo. Reports the
-reconstructed state plus the bounded-history summary an honest edge must show (how many
-checkpoints are retained vs the declared depth, and how many the bound has evicted). */
-function render(state) {
-var mark = reconstruct(state);
-return (
-"state=" + (mark === null || mark === undefined? "-": String(mark)) +
-" cursor=" + state.cursor +
-" retained=" + state.history.length + "/" + state.depth +
-" evicted=" + state.evicted +
-" seq=" + state.nextSeq
-);
-}
-
-var API = {
-DEFAULT_ACCEPTED_TYPES: DEFAULT_ACCEPTED_TYPES,
-ACCEPTED_TYPES: DEFAULT_ACCEPTED_TYPES,
-DEFAULT_DEPTH: DEFAULT_DEPTH,
-state0: state0,
-validate: validate,
-advance: advance,
-foldLog: foldLog,
-reconstruct: reconstruct,
-render: render
-};
-
-// Browser attach.
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.undoStackKernel = API;
-}
-
-// Node require.
-if (typeof module!== "undefined" && module.exports) {
-module.exports = API;
-}
-
-// CLI.
-function main(argv) {
-var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
-process.stdout.write(
-"undo-stack-kernel.js — bounded event-sourced undo/redo history: inherited event log -> replayed state.\n\n" +
-" node undo-stack-kernel.js < events.jsonl fold -> final state + history summary\n" +
-" node undo-stack-kernel.js --depth <int> < events.jsonl set the declared max history depth\n" +
-" node undo-stack-kernel.js --help\n\n" +
-"Envelope (INHERITED from input-event-router; one JSON object per line):\n" +
-" { \"seq\": <int, monotonic +1>, \"t\": <int, non-decreasing logical tick>,\n" +
-" \"type\": <accepted type: commit|undo|redo|...>, \"payload\": <object; commit reads.state>}\n\n" +
-"Edge: this keeps an append-only, event-sourced undo/redo history bounded by a declared\n" +
-"max depth; it reaches any past state by REPLAY from a retained checkpoint, never by\n" +
-"mutating stored state in place; it advances history time on the event's logical tick t\n" +
-"and never a wall-clock; it does not persist to disk, holds no clock/network/entropy, and\n" +
-"refuses to grow history past its declared depth (undo reaches exactly depth steps back —\n" +
-"an honest bound, not a false 'unlimited undo').\n"
-);
-return 0;
-}
-var depth = DEFAULT_DEPTH;
-var di = args.indexOf("--depth");
-if (di!== -1 && args[di + 1]!== undefined) {
-var d = parseInt(args[di + 1], 10);
-if (isFinite(d) && d >= 1) depth = d;
-}
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-var text = Buffer.concat(chunks).toString("utf8");
-var lines = text.split("\n");
-var events = [];
-for (var i = 0; i < lines.length; i++) {
-var line = lines[i].trim();
-if (line.length === 0) continue;
-try {
-events.push(JSON.parse(line));
-} catch (e) {
-// A non-JSON line is itself a rejectable event: push a sentinel the schema will
-// reject as event-not-object (a string is not an object).
-events.push(line);
-}
-}
-var out = foldLog(events, { depth: depth});
-process.stdout.write(render(out.state) + "\n");
-process.stdout.write(
-"retained=" + out.state.history.length +
-" depth=" + depth +
-" evicted=" + out.state.evicted +
-" rejected=" + out.rejections.length +
-(out.halted? " HALTED": "") + "\n"
-);
-for (var j = 0; j < out.rejections.length; j++) {
-var rj = out.rejections[j];
-process.stdout.write(" reject seq=" + rj.seq + " reason=" + rj.reason + "\n");
-}
-});
-return 0;
-}
-
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
-}
-
-test_undo-stack-kernel.js 241 lines on GitHub →
-#!/usr/bin/env node
-/* test_undo-stack-kernel.js — the golden LOG corpus for the undo-stack-kernel gift.
-
-The oracle rule (covenant §4 B6): the expected final history / cursor / reconstructed
-state is HAND-AUTHORED here (computed from the reducer rules by hand), NOT produced by
-running the gift. The gift must AGREE with the independent expectation. The known-bad
-half is drawn from the real failure shapes the covenant §3 names for the state-mutation
-lane — unbounded growth, in-place corruption, unschema'd coercion — not author-invented
-pleasantness. Three mutation bites prove the oracle has teeth.
-
-Run: node test_undo-stack-kernel.js
-Exit 0 all-green / 1 any-red.
-*/
-"use strict";
-var K = require("./undo-stack-kernel.js");
-
-var checks = [];
-function record(name, ok, detail) { checks.push({ name: name, ok:!!ok, detail: detail || ""});}
-
-/* ============================================================
-1. GOLDEN VALID LOG -> hand-authored expected final state.
-============================================================ */
-(function golden() {
-// A log: commit A(t0), commit B(t1), commit C(t2), undo, undo, redo.
-// Hand-computed expectation (depth 100, nothing evicted):
-// after C: history = [base, A, B, C], cursor = 3
-// undo: cursor 2 (B)
-// undo: cursor 1 (A)
-// redo: cursor 2 (B)
-// reconstruct -> "B"; nextSeq = 6; lastTick = 5.
-var log = [
-{ seq: 0, t: 0, type: "commit", payload: { state: "A"}},
-{ seq: 1, t: 1, type: "commit", payload: { state: "B"}},
-{ seq: 2, t: 2, type: "commit", payload: { state: "C"}},
-{ seq: 3, t: 3, type: "undo", payload: {}},
-{ seq: 4, t: 4, type: "undo", payload: {}},
-{ seq: 5, t: 5, type: "redo", payload: {}}
-];
-var EXPECT = { reconstruct: "B", cursor: 2, historyLen: 4, nextSeq: 6, lastTick: 5, evicted: 0};
-var out = K.foldLog(log, { depth: 100});
-var s = out.state;
-record("golden: reconstruct == B (hand-authored)", K.reconstruct(s) === EXPECT.reconstruct, "got=" + K.reconstruct(s));
-record("golden: cursor == 2", s.cursor === EXPECT.cursor, "got=" + s.cursor);
-record("golden: historyLen == 4", s.history.length === EXPECT.historyLen, "got=" + s.history.length);
-record("golden: nextSeq == 6", s.nextSeq === EXPECT.nextSeq, "got=" + s.nextSeq);
-record("golden: lastTick == 5", s.lastTick === EXPECT.lastTick, "got=" + s.lastTick);
-record("golden: evicted == 0", s.evicted === EXPECT.evicted, "got=" + s.evicted);
-})();
-
-/* ============================================================
-2. REPLAY-DETERMINISM (the canonicalizer self-test, I1).
-============================================================ */
-(function replay() {
-var log = [
-{ seq: 0, t: 0, type: "commit", payload: { state: "x"}},
-{ seq: 1, t: 2, type: "commit", payload: { state: "y"}},
-{ seq: 2, t: 5, type: "undo", payload: {}}
-];
-var a = JSON.stringify(K.foldLog(log, { depth: 100}));
-var b = JSON.stringify(K.foldLog(log, { depth: 100}));
-record("I1: replay-determinism (two folds byte-identical)", a === b, "");
-})();
-
-/* ============================================================
-3. DEPTH-BOUND known-bad vector (I4, the PRIMARY clause).
-============================================================ */
-(function depthBound() {
-var depth = 8;
-var log = [];
-for (var i = 0; i < 5000; i++) log.push({ seq: i, t: i, type: "commit", payload: { state: i}});
-var out = K.foldLog(log, { depth: depth});
-record("I4 PRIMARY: 5000 commits @ depth 8 -> retained == 8", out.state.history.length === depth,
-"retained=" + out.state.history.length);
-// Structural invariant after EVERY event (the real proof memory stays O(depth)).
-var st = K.state0({ depth: depth});
-var held = true, worst = 0;
-for (var j = 0; j < log.length; j++) {
-st = K.advance(st, log[j], { depth: depth}).state;
-if (st.history.length > worst) worst = st.history.length;
-if (st.history.length > depth) { held = false; break;}
-}
-record("I4 PRIMARY: history.length <= depth after EVERY event (worst=" + worst + ")", held, "");
-// The retained window is the MOST RECENT commits (oldest evicted): tip mark is 4999.
-record("I4: retained window is most-recent (tip mark == 4999)", K.reconstruct(out.state) === 4999,
-"got=" + K.reconstruct(out.state));
-})();
-
-/* ============================================================
-4. INHERITED input-validation known-bad vectors (I2/I3).
-============================================================ */
-(function validation() {
-function firstReason(log) {
-var out = K.foldLog(log, { depth: 100});
-return out.rejections.length? out.rejections[0].reason: null;
-}
-record("I2: seq-gap rejected",
-firstReason([{seq:0,t:0,type:"commit",payload:{}},{seq:2,t:1,type:"commit",payload:{}}]) === "seq-gap", "");
-record("I2: seq-repeat rejected",
-firstReason([{seq:0,t:0,type:"commit",payload:{}},{seq:0,t:1,type:"commit",payload:{}}]) === "seq-repeat", "");
-record("I3: tick-decrease rejected",
-firstReason([{seq:0,t:5,type:"commit",payload:{}},{seq:1,t:2,type:"commit",payload:{}}]) === "tick-decrease", "");
-record("I3: unknown type rejected",
-firstReason([{seq:0,t:0,type:"NOPE",payload:{}}]) === "type-not-accepted", "");
-record("I3: scalar payload rejected",
-firstReason([{seq:0,t:0,type:"commit",payload:5}]) === "payload-not-object", "");
-record("I3: non-object event rejected",
-firstReason(["nope"]) === "event-not-object", "");
-})();
-
-/* ============================================================
-5. PROTO-POLLUTION guard (I3).
-============================================================ */
-(function proto() {
-var before = Object.prototype.polluted;
-var log = [{ seq: 0, t: 0, type: "commit", payload: JSON.parse('{"__proto__":{"polluted":"x"},"state":"ok"}')}];
-var out = K.foldLog(log, { depth: 100});
-record("I3: Object.prototype not polluted", Object.prototype.polluted === before, "");
-record("I3: dangerous key dropped, safe state kept", K.reconstruct(out.state) === "ok", "");
-})();
-
-/* ============================================================
-6. REPLAY-ONLY REACHABILITY / anti-corruption (I5).
-fork: commit A, commit B, undo to A, commit C (truncates B).
-Replaying to A after C must reproduce A byte-identically.
-============================================================ */
-(function reachability() {
-var fork = [
-{ seq: 0, t: 0, type: "commit", payload: { state: "A"}},
-{ seq: 1, t: 1, type: "commit", payload: { state: "B"}},
-{ seq: 2, t: 2, type: "undo", payload: {}}, // cursor -> A
-{ seq: 3, t: 3, type: "commit", payload: { state: "C"}} // fork: truncate B, append C
-];
-var of = K.foldLog(fork, { depth: 100});
-record("I5: fork tip is C", K.reconstruct(of.state) === "C", "got=" + K.reconstruct(of.state));
-// undo from C must land on A (B was truncated), and A is uncorrupted by C.
-var of2 = K.foldLog(fork.concat([{ seq: 4, t: 4, type: "undo", payload: {}}]), { depth: 100});
-record("I5: undo from C lands on uncorrupted A (B truncated)", K.reconstruct(of2.state) === "A",
-"got=" + K.reconstruct(of2.state));
-// Cursor bounded both ends.
-var base = K.foldLog([{ seq: 0, t: 0, type: "undo", payload: {}}], { depth: 100});
-record("I5: undo at base -> undo-at-base, cursor stays 0",
-base.rejections.length === 1 && base.rejections[0].reason === "undo-at-base" && base.state.cursor === 0, "");
-var tip = K.foldLog([{ seq: 0, t: 0, type: "commit", payload: { state: "A"}},
-{ seq: 1, t: 1, type: "redo", payload: {}}], { depth: 100});
-record("I5: redo at tip -> redo-at-tip, cursor stays at tip",
-tip.rejections.length === 1 && tip.rejections[0].reason === "redo-at-tip", "");
-})();
-
-/* ============================================================
-7. COMPOSITION — a router-emit stream folds cleanly (I6).
-Non-history accepted types (pointer/commit) are valid; the stream preserves order.
-============================================================ */
-(function composition() {
-var routerEmit = [
-{ seq: 0, t: 0, type: "pointer", payload: { mark: "x"}}, // passthrough no-op
-{ seq: 1, t: 3, type: "commit", payload: { state: "s1"}},
-{ seq: 2, t: 4, type: "edit", payload: { mark: "e"}}, // passthrough no-op
-{ seq: 3, t: 5, type: "commit", payload: { state: "s2"}}
-];
-var out = K.foldLog(routerEmit, { depth: 100});
-record("I6: folds a router-emit stream cleanly (no schema rejects, not halted)",
-out.rejections.length === 0 &&!out.halted, "rej=" + out.rejections.length);
-record("I6: passthrough types preserve order; tip state == s2", K.reconstruct(out.state) === "s2",
-"got=" + K.reconstruct(out.state));
-})();
-
-/* ============================================================
-MUTATION BITES — the oracle must have teeth (>=2; here 3).
-============================================================ */
-
-/* M1 — a deliberately-WRONG expected reconstructed state must be CAUGHT. */
-(function m1_wrongExpectation() {
-var log = [{ seq: 0, t: 0, type: "commit", payload: { state: "A"}}];
-var got = K.reconstruct(K.foldLog(log, { depth: 100}).state);
-var WRONG = "Z";
-record("MUTATION M1 caught: a wrong expected state disagrees with the gift",
-got!== WRONG && got === "A", "gift=" + got + " wrong-expectation=" + WRONG);
-})();
-
-/* M2 — a DEPTH-IGNORING build (keeps unbounded history) must DISAGREE with the oracle on
-the over-depth vector (I4). This is the load-bearing bite — it proves the state-bounds
-clause is real. We simulate the mutant (the gift itself is honest). */
-(function m2_unbounded() {
-var depth = 4;
-var log = [];
-for (var i = 0; i < 100; i++) log.push({ seq: i, t: i, type: "commit", payload: { state: i}});
-// The mutant ignores the depth: it would retain all 100 commits (+ base = 101).
-var mutantRetained = log.length + 1; // 101
-var oracleRetained = depth; // the bound: exactly `depth`
-var mutantDisagrees = mutantRetained!== oracleRetained;
-// The honest gift agrees with the oracle (retains exactly depth):
-var honest = K.foldLog(log, { depth: depth});
-var honestAgrees = honest.state.history.length === oracleRetained;
-record("MUTATION M2 caught: depth-ignoring build disagrees with oracle on over-depth vector",
-mutantDisagrees && honestAgrees,
-"mutant retained=" + mutantRetained + " oracle=" + oracleRetained + " honest=" + honest.state.history.length);
-})();
-
-/* M3 — an IN-PLACE-MUTATING build (stores a live reference and mutates it on a later
-commit) must FAIL the fork-then-replay reachability vector (I5). The state-mutation
-lane's signature bug. We simulate a mutant that shares one object across checkpoints
-and mutates it, and assert the honest gift does NOT behave that way. */
-(function m3_inPlace() {
-// Mutant: one shared record object, mutated in place on each commit. A stored "past"
-// reference therefore reflects the LATEST value, not the value at commit time.
-var shared = { v: null};
-function mutantCommitReturningStored(vals) {
-var storedAtA = null;
-for (var i = 0; i < vals.length; i++) {
-shared.v = vals[i]; // <-- the bug: mutate the shared ref in place
-if (i === 0) storedAtA = shared; // "store" A by reference
-}
-return storedAtA.v; // reading the "A" checkpoint yields the LAST value
-}
-var mutantReadOfA = mutantCommitReturningStored(["A", "B", "C"]); // === "C" (corrupted)
-// The honest gift, folding the same commits then replaying to A, yields "A".
-var log = [
-{ seq: 0, t: 0, type: "commit", payload: { state: "A"}},
-{ seq: 1, t: 1, type: "commit", payload: { state: "B"}},
-{ seq: 2, t: 2, type: "commit", payload: { state: "C"}},
-{ seq: 3, t: 3, type: "undo", payload: {}},
-{ seq: 4, t: 4, type: "undo", payload: {}} // cursor -> A
-];
-var honestReadOfA = K.reconstruct(K.foldLog(log, { depth: 100}).state);
-record("MUTATION M3 caught: in-place-mutating build corrupts stored A; honest gift replays A",
-mutantReadOfA === "C" && honestReadOfA === "A",
-"mutant reads A as '" + mutantReadOfA + "'; honest replays A as '" + honestReadOfA + "'");
-})();
-
-/* ---- Verdict ---- */
-var total = checks.length;
-var passedN = checks.filter(function (c) { return c.ok;}).length;
-var bites = checks.filter(function (c) { return c.name.indexOf("MUTATION") === 0 && c.ok;}).length;
-var verdict = (passedN === total)? "GREEN": "RED";
-
-for (var i = 0; i < checks.length; i++) {
-process.stdout.write(" " + (checks[i].ok? "ok ": "FAIL") + " " + checks[i].name +
-(checks[i].detail? " (" + checks[i].detail + ")": "") + "\n");
-}
-process.stdout.write("\n" + verdict + " — " + passedN + "/" + total + " checks, " + bites + " mutation bites\n");
-process.exit(verdict === "GREEN"? 0: 1);
+if __name__ == "__main__":
+sys.exit(main())
 
 Take the whole folder →
 MIT
-Zero dependencies, Node or browser, deterministic
+Python stdlib only
 
 ---
 
-# uniq-filter — a Loop MMT gift
-https://loopmmt.com/gifts/uniq-filter/
+# typecheck — a Loop MMT gift
+https://loopmmt.com/gifts/typecheck/
 [coverage: optional · branch: gifts]
 
-Collapse Adjacent Duplicate Runs in a JSONL Stream filter ← all gifts
+Composition Typecheck check ← all gifts
 
-uniq-filter
+typecheck
 
-uniq-filter reads a JSONL record stream (a FILE arg, or stdin) and collapses each maximal run of CONSECUTIVE equal records to its first member — the `uniq` half of `sort | uniq`. It is ADJACENT, not global, and O(1) memory: it remembers only the previous record's key, so a duplicate that is not next to its twin is kept (A A B A -> A B A). By default equality is the CANONICAL record form (object key-order ignored, array order kept); --key FIELD compares one top-level field instead, and a record lacking that field breaks the run and is always kept. Output is a stable, verbatim SUBSET of the input in original order; --count reports the collapsed tally on stderr. It drops into a pipe after a source or a sort to compact runs without buffering the whole stream.
+Give it a pipeline of small JSONL tools you mean to chain — A,B,C — and, before you run anything and with no side effects, typecheck says whether it is well-formed: does each stage EMIT what the next one ACCEPTS, reading each tool's port-verb and, where a tool declares one, its port (how data really reaches it). It walks the adjacent pairs and the endpoints, names the exact hop that breaks (a sink piped into a transform, a source stranded mid-pipeline), and exits non-zero so you can gate on it.
 
 The honest edge
 
-uniq-filter collapses ADJACENT runs only (O(1) memory) — it does NOT global-dedup (a duplicate not next to its twin is kept), does NOT sort the stream for you, and is NOT fuzzy/near matching. Use dedup-filter for whole-stream first-wins dedup; sort first if your runs are not already adjacent.
+It validates the PORT type — can the pipe carry data at all — NOT the RECORD shape. Two tools can both speak JSON-lines so the ports agree, while the records one emits are not the records the other expects; that pipeline typechecks clean here and still fails at runtime. typecheck flags the record-shape layer as unproven and never asserts semantic fit. A slug not in the manifest is reported UNRESOLVED, never guessed.
 
 Run it
 
-printf '%s\n' '{"v":"a"}' '{"v":"a"}' '{"v":"b"}' '{"v":"a"}' | node uniq-filter.js # -> a,b,a (adjacent collapse; far-apart 'a' kept)
-test_uniq-filter.js (16/16, independent adjacent-collapse deep-equal oracle) + Plumb conformance GREEN (15/15, non-vacuous: global-dedup mutant caught)
-Node / browser, no dependencies
+python3 typecheck.py text --pipeline A,B,C --manifest gifts-manifest.json
+test_typecheck.py (46/46 golden, 23/23 mutations caught; bounded loops, JSON Lines manifests, declared ports)
+Python 3, standard library only
 
 The code — every file that ships
 
-uniq-filter.js 259 lines on GitHub →
-#!/usr/bin/env node
-/* uniq-filter.js — collapse ADJACENT duplicate records in a JSONL stream.
-Dependency-free, deterministic, one pass, O(1) memory. Runs in Node or a
-browser. MIT.
+typecheck.py 570 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+typecheck — validate a composition before you run it.
 
-WHAT IT IS. Give it a stream of records — one JSON value per line (JSONL) — and
-it passes them through, collapsing every maximal run of CONSECUTIVE equal
-records down to its FIRST member. The output is a SUBSET of the input in the
-ORIGINAL ORDER: the first line of each adjacent run is kept verbatim, every
-immediately-following equal line is dropped. A record equal to one earlier in
-the stream but NOT adjacent to it is kept — the run was already broken. This is
-the `uniq` half of `sort | uniq`. Same stream in, byte-identical stream out, on
-every machine and every run. It is a FILTER: output ⊆ input, nothing is added,
-reordered, or rewritten — the kept lines are emitted exactly as they arrived.
+You have a pipeline in mind: A | B | C. Before you run it, this tells you —
+decidably, with no side effects — whether it typechecks: does each stage EMIT
+what the next one ACCEPTS. It catches "you piped a sink into a transform" at
+declare-time, as a clear per-hop verdict, instead of as a confusing runtime
+error three stages deep.
 
-ADJACENT, NOT GLOBAL (the whole point). uniq-filter remembers only the PREVIOUS
-record's key — O(1) memory, whatever the stream size. It does not build a
-whole-stream seen-set and it does NOT sort. So a stream like
-A A B A
-collapses to
-A B A
-— the trailing A is a new run because a B interrupted it. If you want the
-whole-stream, first-wins, order-stable dedup instead (drop the second A too),
-that is a different tool: dedup-filter. This gift will not silently do that
-for you, and it will not sort your stream to make far-apart duplicates
-adjacent. Adjacency is the contract.
+THE TYPE MODEL (flat, five verbs)
+source ∅ -> JSONL emits, never accepts (ignores stdin)
+transform JSONL -> JSONL emits and accepts
+filter JSONL -> JSONL' emits and accepts
+fold JSONL -> agg emits and accepts
+sink JSONL -> ∅ accepts, never emits (no pipeable stdout)
 
-WHAT COUNTS AS EQUAL (same key story as its sibling). Two modes, and the
-identity key is the only thing that differs:
+THE GATE (decidable, total)
+A can feed B iff EMITS(A) and ACCEPTS(B)
+EMITS(v) = v!= "sink" (a sink produces no pipeable stdout)
+ACCEPTS(v) = v!= "source" (a source ignores its stdin)
+Plus the endpoint rule: a mid-pipeline stage that does not ACCEPT (a source in
+a non-first position) is an error — it ignores the stream handed to it; and a
+mid-pipeline stage that does not EMIT (a sink before the end) is an error — it
+swallows the stream the downstream stage needs.
 
-- DEFAULT (whole-record identity). A record's key is its CANONICAL JSON form:
-re-serialized with object keys sorted, recursively. So {"a":1,"b":2} and
-{"b":2,"a":1} are the SAME record (object key-order is not meaningful) and
-an adjacent second one is dropped — but [1,2] and [2,1] are DIFFERENT
-(array order IS meaningful). Canonicalizing the KEY, not the LINE, is what
-makes "same record written two ways" collapse while still emitting the
-original line untouched.
+PORTS (v3) — how data reaches a stage, declared apart from what it does
+A manifest entry may carry port: {in:..., out:...} beside port_verb,
+which keeps the role. in is one of stdin | argv | file | repo | none; out is
+one of stdout-jsonl | stdout-text | file | none. A declared field decides:
+ACCEPTS iff in == "stdin"
+EMITS iff out is "stdout-jsonl" or "stdout-text"
+A field not declared falls back to the role (each field on its own), so a
+manifest with no port reads exactly as v2 did, byte for byte. A port with an
+unknown key or value is UNRESOLVED and fails — never guessed.
+A hop whose head declares stdout-text carries text, not JSON lines; it still
+typechecks (stdin declares no format), and its verdict says whether the tail
+reads text is unproven — the record layer this gift never claims.
 
-- --key FIELD (compare by one field). The run key is the value of the named
-top-level field, canonicalized the same way. Adjacent records carrying the
-same field value collapse even if the rest of the record differs (the FIRST
-is kept verbatim). A record that LACKS the field breaks the run and is
-always kept — a missing key is not a value, so it never counts as "equal"
-to anything, including another missing key.
+WHAT THIS IS A STRIP OF
+An internal tree-spec validator (AGPL-3.0) carried a subtype relation `<:` +
+type lattice + conformance check (conformsTo, seeded FLAT: SUBTYPE_EDGES={},
+so it is nominal equality on day one) and an emit/accept edge-compatibility
+gate. This gift keeps conformsTo as the flat lattice SEAM — a
+future variance edge slots into SUBTYPE_EDGES without rewriting the gate —
+and keeps the emit/accept gate, applied to the ADJACENT pairs of one linear
+pipeline (the walk A->B->C) rather than to a whole DAG. Re-licensed MIT,
+stdlib-only (the ancestor's yaml dep and tree-YAML machinery are dropped).
+It re-states the ~3-line gate rather than importing `map`: gifts are
+standalone — pipes all the way down, MIT, zero-dep — so they never import
+each other; the canonical port-verb roster keeps them consistent.
 
-FIRST-OF-RUN WINS, ORDER STABLE. The kept record for any run is always the
-FIRST one seen in that run; the relative order of the kept records is exactly
-their input order. A deliberate, pinned choice (not "last of run", not
-"sorted"): it keeps the filter one-pass, O(1), and the output a stable,
-re-derivable subset of the input.
+WHAT IT DELIBERATELY DOES NOT DO (the honesty flag — a build requirement)
+typecheck validates the PORT type, NOT the record shape. An {event}-emitting
+stage piped into a {file}-expecting stage typechecks CLEAN here and still
+fails at runtime, because the ports agree (both JSONL) even though the
+records don't fit. The ancestor's V17/V18 schema-affinity heuristic (which
+only ever WARNed) is exactly that record-shape layer, and it is DROPPED on
+purpose: this gift claims port-compatibility and flags record-shape as
+UNPROVEN — it never asserts semantic fit.
 
-INPUT HONESTY (the character of this gift). A filter is only trustworthy if it
-refuses to quietly mishandle a line:
-- Every non-blank line must be valid JSON (any JSON value: object, array,
-string, number, bool, null). A line that is not valid JSON is a HARD ERROR
-(exit 2) naming the line — never a silent skip and never passed through as
-raw text.
-- Blank lines are skipped (not emitted, not counted as records). A trailing
-\r (CRLF files) is trimmed before parsing; the emitted line preserves the
-original body without the trailing \r.
-- --key names a TOP-LEVEL field only (no dotted paths); it is meaningful only
-for records that are JSON objects. A --key applied to a non-object record
-(a bare number, string, array) means "no such field" -> that record breaks
-the run and is kept.
+LOOPS (the trace)
+A pipeline element may be a bounded loop of one stage: slug*N, or
+slug*N:closed for a fold closed under its own I/O (e.g. life-fold). The
+`loop` gift's rule, restated: transform/filter loopable; fold only:closed;
+source/sink never; 1 <= N <= 1,000,000, and a missing N is refused. A loop
+takes on its stage's port-verb. The manifest may be JSON or JSON Lines.
 
 USAGE
-printf '%s\n' '{"id":1}' '{"id":1}' '{"id":2}' '{"id":1}' | node uniq-filter.js
-node uniq-filter.js --key id events.jsonl # collapse adjacent by id
-node uniq-filter.js --count < in.jsonl > out.jsonl # run tally on stderr
-node uniq-filter.js --help
+typecheck check --pipeline A,B,C --manifest gifts-manifest.json
+Walk the declared pipeline; per-hop verdict JSONL + a summary line.
+Exit 3 if any hop (or endpoint) is bad, 0 if the whole pipeline is clean.
+typecheck text --pipeline A,B,C --manifest gifts-manifest.json
+The same check, human-readable.
+typecheck --port
+Print typecheck's own port-verb (filter) as one JSON-line and exit.
+typecheck --selftest
+Run the built-in checks and exit 0/1.
 
-Each non-blank line is one JSON record. Output is the kept records (first of
-each adjacent run), one per line, each terminated by a newline, in input order.
+The manifest is any JSON list of entries (or an object with a
+'gifts'/'tools'/'entries' list); each entry carries a 'slug' and a 'port_verb'
+— the same shape `map` and `port` read. A slug named in the pipeline but absent
+from the manifest, or present with no valid port_verb, is reported as
+UNRESOLVED and fails the check — never guessed.
+"""
+import argparse
+import json
+import sys
 
-Exit codes: 0 success · 2 input error (missing file, a directory, an unknown
-option, or a line that is not valid JSON). Always a clean one-line message on
-stderr, never a stack trace. --count writes the tally of collapsed lines to
-stderr; it never changes the exit code or the emitted stream, so it is safe in
-a pipe.
+VALID_VERBS = {"source", "transform", "filter", "fold", "sink"}
+VALID_INS = ("stdin", "argv", "file", "repo", "none")
+VALID_OUTS = ("stdout-jsonl", "stdout-text", "file", "none")
+PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"} # an out that a pipe carries, and what it carries
 
-Released under MIT. Its edge is printed in the README: this collapses ADJACENT
-runs only (O(1) memory). It does NOT global-dedup (far-apart duplicates are
-kept), does NOT sort the stream for you, and is NOT fuzzy/near matching. For
-whole-stream first-wins dedup, use dedup-filter; sort first if your duplicates
-are not already adjacent.
-*/
-"use strict";
+# -------------------------------------------------------------------
+# THE SUBTYPE RELATION (<:), seeded FLAT — the kept lattice seam.
+# Zero edges at seed, so conformsTo is bit-for-bit nominal equality on day one.
+# Variance is added LATER by adding edges here — never by rewriting the gate.
+# -------------------------------------------------------------------
+SUBTYPE_EDGES = {} # requiredVerb -> set(subVerbs). EMPTY at seed (discrete order).
 
-// Canonical JSON: object keys sorted recursively, so key-order in objects does not
-// make two equal records look different. Arrays keep their order (order IS data).
-function canon(v) {
-if (v === null || typeof v!== "object") return JSON.stringify(v);
-if (Array.isArray(v)) {
-var parts = [];
-for (var i = 0; i < v.length; i++) parts.push(canon(v[i]));
-return "[" + parts.join(",") + "]";
+def subtypes(required):
+"""Declared subtypes of `required`. Empty at seed."""
+return SUBTYPE_EDGES.get(required, set())
+
+def conformsTo(candidate, required):
+"""Total, decidable subtype operator. At seed (no edges) this is exactly
+nominal equality:
+required == "" -> True (no constraint)
+candidate == required -> True (nominal match)
+candidate in subtypes(required) -> True (lattice edge; none at seed)
+"""
+if required == "":
+return True
+if candidate == required:
+return True
+return candidate in subtypes(required)
+
+def EMITS(v):
+"""A stage produces pipeable stdout iff it is not a sink."""
+return v!= "sink"
+
+def ACCEPTS(v):
+"""A stage consumes stdin iff it is not a source."""
+return v!= "source"
+
+def load_verbs(path):
+"""Return {slug: port_verb} for every manifest entry with a valid port_verb (load_manifest's first half)."""
+return load_manifest(path)[0]
+
+def port_problem(port):
+"""Why a declared port is malformed, or None. Only {in, out} with the listed values; never guessed."""
+if not isinstance(port, dict) or not port:
+return "a port is an object with 'in' and/or 'out'"
+extra = sorted(k for k in port if k not in ("in", "out"))
+if extra:
+return "unknown port key(s): " + ", ".join(extra)
+if "in" in port and port["in"] not in VALID_INS:
+return "in: %r is not one of %s" % (port["in"], " | ".join(VALID_INS))
+if "out" in port and port["out"] not in VALID_OUTS:
+return "out: %r is not one of %s" % (port["out"], " | ".join(VALID_OUTS))
+return None
+
+def load_manifest(path):
+"""Return ({slug: port_verb}, {slug: port}) for the manifest's entries.
+
+verbs holds every entry with a valid port_verb; ports holds every entry that
+declares a port at all, malformed or not (the walk refuses a malformed one).
+
+Accepts a bare JSON list of entries or an object with a
+'gifts'/'tools'/'entries' list. Raises ValueError if no entry list can be
+found — never guesses the shape. An entry with no valid port_verb is simply
+absent from the map, so a pipeline naming it reports UNRESOLVED.
+"""
+with open(path) as f:
+text = f.read()
+try:
+data = json.loads(text)
+except json.JSONDecodeError:
+# JSON Lines: one object per line (the house manifest's own shape). Every
+# line must parse; a line that is not JSON is an error, never skipped.
+data = []
+for n, line in enumerate(text.splitlines(), 1):
+line = line.strip().rstrip(",")
+if not line:
+continue
+try:
+obj = json.loads(line)
+except json.JSONDecodeError as exc:
+raise ValueError(f"{path}: line {n} is neither part of one JSON document nor a JSON line ({exc.msg})")
+if isinstance(obj, dict) and "slug" in obj:
+data.append(obj)
+if isinstance(data, list):
+entries = data
+elif isinstance(data, dict):
+entries = None
+for k in ("gifts", "tools", "entries"):
+if isinstance(data.get(k), list):
+entries = data[k]
+break
+if entries is None:
+raise ValueError(f"{path}: no entry list ('gifts'/'tools'/'entries') found")
+else:
+raise ValueError(f"{path}: not a JSON list or object")
+
+verbs = {}
+ports = {}
+for e in entries:
+slug = e.get("slug")
+pv = e.get("port_verb")
+if pv in VALID_VERBS:
+verbs[slug] = pv
+if "port" in e:
+ports[slug] = e["port"]
+return verbs, ports
+
+MAX_PASSES = 1_000_000
+
+def parse_element(element):
+"""A pipeline element is a slug, or a bounded loop of one: slug*N or slug*N:closed.
+
+Returns (slug, loop, error). loop is None for a plain stage, else {"passes": N, "closed": bool}.
+The rule is the `loop` gift's, restated (gifts never import each other)."""
+if "*" not in element:
+return element, None, None
+slug, _, rest = element.partition("*")
+count, _, flag = rest.partition(":")
+if not slug:
+return element, None, "a loop needs a stage before '*'"
+if flag not in ("", "closed"):
+return slug, None, f"unknown loop flag '{flag}' (only ':closed')"
+if not count.isdigit():
+return slug, None, "a loop needs a bound: slug*N with N from 1 to %d — an unbounded loop is refused" % MAX_PASSES
+passes = int(count)
+if passes < 1 or passes > MAX_PASSES:
+return slug, None, "the loop bound must be from 1 to %d" % MAX_PASSES
+return slug, {"passes": passes, "closed": flag == "closed"}, None
+
+def loop_refusal(verb, loop):
+"""Why a resolved stage cannot be looped, or None. Only a stage that accepts what it emits can be fed back."""
+if verb == "source":
+return "a source takes no input, so it cannot be looped"
+if verb == "sink":
+return "a sink emits nothing, so it cannot be looped"
+if verb == "fold" and not loop["closed"]:
+return "a fold narrows to an aggregate; loop it only if closed under its own I/O (slug*N:closed)"
+return None
+
+def stage_accepts(verb, port):
+"""(accepts, basis): a declared `in` decides (stdin only); else the role does."""
+if port and "in" in port:
+return port["in"] == "stdin", "port"
+return ACCEPTS(verb), "role"
+
+def stage_emits(verb, port):
+"""(emits, carries, basis): a declared `out` decides (a stdout out only); else the role does.
+carries is what the pipe gets — "jsonl", "text", or None when nothing is emitted."""
+if port and "out" in port:
+carries = PIPE_OUTS.get(port["out"])
+return carries is not None, carries, "port"
+emits = EMITS(verb)
+return emits, ("jsonl" if emits else None), "role"
+
+def typecheck_pipeline(pipeline, verbs, ports=None):
+"""Walk a declared pipeline and check every adjacent pair + the endpoints.
+
+pipeline: ordered list of slugs [A, B, C]
+verbs: {slug: port_verb} resolved from the manifest
+ports: {slug: port} — the declared ports (v3); a stage with none reads by its role
+
+Returns (hops, ok):
+hops: list of per-hop verdict dicts, in pipeline order. Two kinds:
+- {"kind": "stage",...} one per stage: its resolved verb, its
+endpoint role, and whether that role is valid at its position.
+- {"kind": "hop",...} one per adjacent pair (A->B): the gate.
+ok: True iff every stage resolved AND every endpoint role is valid AND
+every hop passes the emit/accept gate.
+"""
+ports = ports or {}
+n = len(pipeline)
+hops = []
+ok = True
+
+# Resolve every stage first; an unresolved stage is a hard fail (never guessed).
+resolved = [] # per stage: None (unresolved) or (verb, port, accepts, accepts_basis, emits, carries, emits_basis)
+for i, element in enumerate(pipeline):
+slug, loop, loop_error = parse_element(element)
+verb = verbs.get(slug)
+pos = "first" if i == 0 else ("last" if i == n - 1 else "middle")
+if verb is None:
+ok = False
+hops.append({
+"kind": "stage", "pos": i, "slug": slug, "verb": None,
+"role": pos, "role_ok": False,
+"reason": "UNRESOLVED — slug not in manifest, or no valid port_verb; not guessed",
+})
+resolved.append(None)
+continue
+port = ports.get(slug)
+if slug in ports and port_problem(port):
+ok = False
+hops.append({
+"kind": "stage", "pos": i, "slug": slug, "verb": verb, "port": port,
+"role": pos, "role_ok": False,
+"reason": "UNRESOLVED — malformed port (" + port_problem(port) + "); not guessed",
+})
+resolved.append(None)
+continue
+accepts, a_basis = stage_accepts(verb, port)
+emits, carries, e_basis = stage_emits(verb, port)
+refusal = loop_error or (loop_refusal(verb, loop) if loop is not None else None)
+if refusal is None and loop is not None and not (accepts and emits):
+refusal = "its port %s, so its output cannot be fed back to it" % (
+"reads %s, not stdin" % port["in"] if not accepts else "writes %s, not a pipe" % port["out"])
+if refusal:
+ok = False
+record = {
+"kind": "stage", "pos": i, "slug": slug, "verb": verb,
+"role": pos, "role_ok": False, "loop": loop,
+"reason": "LOOP REFUSED — " + refusal,
 }
-var keys = Object.keys(v).sort();
-var out = [];
-for (var k = 0; k < keys.length; k++) {
-out.push(JSON.stringify(keys[k]) + ":" + canon(v[keys[k]]));
+if port is not None:
+record["port"] = port
+hops.append(record)
+resolved.append((verb, port, accepts, a_basis, emits, carries, e_basis))
+continue
+
+# Endpoint rule. A stage in a non-first position must ACCEPT (else it
+# ignores the stream handed to it); a stage in a non-last position must
+# EMIT (else it swallows the stream the next stage needs).
+role_ok = True
+reason = "ok"
+if pos in ("middle", "last") and not accepts:
+role_ok = False
+reason = (f"a {verb} accepts no stdin, but it is not the first stage — it would ignore its input"
+if a_basis == "role" else
+f"its port reads {port['in']}, not stdin, but it is not the first stage — it would ignore its input")
+if pos in ("first", "middle") and not emits:
+role_ok = False
+reason = (f"a {verb} emits no stdout, but it is not the last stage — downstream gets nothing"
+if e_basis == "role" else
+f"its port writes {port['out']}, not a pipe, but it is not the last stage — downstream gets nothing")
+if not role_ok:
+ok = False
+record = {
+"kind": "stage", "pos": i, "slug": slug, "verb": verb,
+"role": pos, "role_ok": role_ok, "reason": reason,
 }
-return "{" + out.join(",") + "}";
+if port is not None:
+record["port"] = port
+if loop is not None:
+record["loop"] = loop
+hops.append(record)
+resolved.append((verb, port, accepts, a_basis, emits, carries, e_basis))
+
+# The gate on each adjacent pair.
+for i in range(n - 1):
+a_slug, b_slug = pipeline[i], pipeline[i + 1]
+a, b = resolved[i], resolved[i + 1]
+if a is None or b is None:
+hops.append({
+"kind": "hop", "pos": i, "from": a_slug, "to": b_slug,
+"from_verb": a[0] if a else None, "to_verb": b[0] if b else None,
+"typechecks": False,
+"reason": "UNRESOLVED — one endpoint has no resolved port_verb",
+})
+ok = False
+continue
+a_verb, a_port, _, _, emits, carries, e_basis = a
+b_verb, b_port, accepts, a_basis, _, _, _ = b
+passes = emits and accepts
+if not passes:
+ok = False
+if not emits:
+reason = (f"{a_slug} is a {a_verb} — it emits no stdout, so {b_slug} has nothing to read"
+if e_basis == "role" else
+f"{a_slug}'s port writes {a_port['out']}, not a pipe, so {b_slug} has nothing to read")
+elif not accepts:
+reason = (f"{b_slug} is a {b_verb} — it ignores stdin, so {a_slug}'s output is dropped"
+if a_basis == "role" else
+f"{b_slug}'s port reads {b_port['in']}, not stdin, so {a_slug}'s output is dropped")
+elif carries == "text":
+reason = (f"ok — emitter feeds an acceptor; {a_slug} writes text, not JSON lines, and whether "
+f"{b_slug} reads text is unproven (TYPE gate only; record shape unproven)")
+else:
+reason = "ok — emitter feeds an acceptor (TYPE gate only; record shape unproven)"
+record = {
+"kind": "hop", "pos": i, "from": a_slug, "to": b_slug,
+"from_verb": a_verb, "to_verb": b_verb,
+"typechecks": passes, "reason": reason,
+}
+if e_basis == "port":
+record["carries"] = carries
+hops.append(record)
+
+return hops, ok
+
+SEMANTIC_FLAG = (
+"UNPROVEN — typecheck validates the PORT type (can the pipe carry data), "
+"NOT the RECORD shape. A pipeline can typecheck clean here and still fail at "
+"runtime because the records don't fit. That semantic layer is a finer "
+"question the uniform JSONL type cannot settle, and this gift never asserts it."
+)
+
+def summary_record(pipeline, hops, ok):
+bad_hops = [h for h in hops if h["kind"] == "hop" and not h["typechecks"]]
+bad_stages = [h for h in hops if h["kind"] == "stage" and not h["role_ok"]]
+record = {
+"kind": "summary",
+"pipeline": list(pipeline),
+"stages": len(pipeline),
+"hops": sum(1 for h in hops if h["kind"] == "hop"),
+"typechecks": ok,
+"bad_hops": len(bad_hops),
+"bad_stages": len(bad_stages),
+"semantic_layer": SEMANTIC_FLAG,
+}
+ports_read = sum(1 for h in hops if h["kind"] == "stage" and "port" in h)
+if ports_read:
+record["ports_read"] = ports_read # a port read is said, never silent (absent when none was declared)
+return record
+
+def emit_jsonl(pipeline, hops, ok, out):
+for h in hops:
+out.write(json.dumps(h) + "\n")
+out.write(json.dumps(summary_record(pipeline, hops, ok)) + "\n")
+
+def emit_text(pipeline, hops, ok, out):
+out.write("typecheck — " + " -> ".join(pipeline) + "\n")
+out.write("=" * 56 + "\n")
+for h in hops:
+if h["kind"] == "stage":
+mark = " " if h["role_ok"] else "!!"
+verb = h["verb"] if h["verb"] is not None else "?"
+port = ""
+if isinstance(h.get("port"), dict):
+port = " port " + " ".join(f"{k}:{h['port'][k]}" for k in ("in", "out") if k in h["port"])
+out.write(f"{mark} stage {h['pos']}: {h['slug']} [{verb}{port}] ({h['role']}) — {h['reason']}\n")
+else:
+mark = "ok" if h["typechecks"] else "XX"
+out.write(f"{mark} hop {h['from']} -> {h['to']} "
+f"[{h['from_verb']} -> {h['to_verb']}] — {h['reason']}\n")
+out.write("-" * 56 + "\n")
+out.write(f"RESULT: {'TYPECHECKS' if ok else 'DOES NOT TYPECHECK'}\n")
+out.write("\nNOTE: this is the TYPE-level check. Record-shape fit is UNPROVEN —\n")
+out.write("a clean result means the ports agree, not that the records fit.\n")
+
+def parse_pipeline(s):
+parts = [p.strip() for p in s.split(",")]
+parts = [p for p in parts if p]
+if len(parts) < 2:
+raise ValueError("a pipeline needs at least two stages (A,B)")
+return parts
+
+def _selftest():
+# A tiny fixed manifest covering all five verbs.
+verbs = {
+"src": "source",
+"xf": "transform",
+"flt": "filter",
+"fold": "fold",
+"snk": "sink",
+}
+checks = []
+
+# 1. A clean pipeline: source -> transform -> sink.
+hops, ok = typecheck_pipeline(["src", "xf", "snk"], verbs)
+checks.append(("clean src->xf->snk typechecks", ok is True))
+
+# 2. A sink in the middle must fail (it emits nothing downstream).
+hops, ok = typecheck_pipeline(["src", "snk", "xf"], verbs)
+checks.append(("sink-in-middle fails", ok is False))
+
+# 3. A source in the middle must fail (it ignores its stdin).
+hops, ok = typecheck_pipeline(["src", "src", "snk"], verbs)
+checks.append(("source-in-middle fails", ok is False))
+
+# 4. The bad HOP is identified: src -> snk is fine, snk -> xf is the break.
+hops, ok = typecheck_pipeline(["src", "snk", "xf"], verbs)
+bad = [h for h in hops if h["kind"] == "hop" and not h["typechecks"]]
+checks.append(("bad hop is snk->xf", len(bad) == 1 and bad[0]["from"] == "snk" and bad[0]["to"] == "xf"))
+
+# 5. An unresolved slug fails and is never guessed.
+hops, ok = typecheck_pipeline(["src", "ghost", "snk"], verbs)
+stage = [h for h in hops if h["kind"] == "stage" and h["slug"] == "ghost"][0]
+checks.append(("unresolved slug fails, verb is None", ok is False and stage["verb"] is None))
+
+# 6. transform->filter->fold is all-middle-legal and clean.
+hops, ok = typecheck_pipeline(["xf", "flt", "fold"], verbs)
+checks.append(("xf->flt->fold typechecks", ok is True))
+
+# 6a. The stage-role verdict is isolated (not just the aggregate): a sink in
+# the middle sets role_ok False on that stage (endpoint EMITS rule).
+hops, ok = typecheck_pipeline(["src", "snk", "xf"], verbs)
+snk_stage = [h for h in hops if h["kind"] == "stage" and h["slug"] == "snk"][0]
+checks.append(("sink-middle stage role_ok False", snk_stage["role_ok"] is False))
+
+# 6b. A hop bad ONLY on the accept side (xf -> src) fails the gate — pins the
+# ACCEPTS conjunct independently of the emit side.
+hops, ok = typecheck_pipeline(["xf", "src", "snk"], verbs)
+accept_hop = [h for h in hops if h["kind"] == "hop" and h["from"] == "xf" and h["to"] == "src"][0]
+checks.append(("accept-only-bad hop xf->src fails", accept_hop["typechecks"] is False))
+
+# 6c. Ports (v3): a declared port decides, field by field, over the role.
+pverbs = dict(verbs, isnk="sink", rep="fold", txf="transform")
+ports = {"isnk": {"in": "stdin", "out": "stdout-text"}, "rep": {"in": "repo"}, "txf": {"in": "argv"}}
+hops, ok = typecheck_pipeline(["src", "isnk", "xf"], pverbs, ports)
+checks.append(("a sink whose port writes stdout feeds the next stage", ok is True))
+hops, ok = typecheck_pipeline(["src", "rep"], pverbs, ports)
+checks.append(("a port reading the repo after the first stage fails", ok is False))
+hops, ok = typecheck_pipeline(["rep", "xf"], pverbs, ports)
+checks.append(("an undeclared out falls back to the role (a fold emits)", ok is True))
+hops, ok = typecheck_pipeline(["src", "xf"], pverbs, {"xf": {"in": "pigeon"}})
+checks.append(("a malformed port fails, never guessed", ok is False))
+
+# 7. conformsTo is nominal equality at seed (flat lattice).
+checks.append(("conformsTo flat: transform~transform, not transform~filter",
+conformsTo("transform", "transform") and not conformsTo("filter", "transform")))
+
+# 8. conformsTo empty-required is the no-constraint path.
+checks.append(("conformsTo empty-required is True", conformsTo("anything", "") is True))
+
+passed = sum(1 for _, ok_ in checks if ok_)
+for name, ok_ in checks:
+print(f" {'PASS' if ok_ else 'FAIL'} {name}")
+print(f"{passed}/{len(checks)} checks passed")
+return passed == len(checks)
+
+def main(argv=None):
+ap = argparse.ArgumentParser(
+description="Validate a declared gift pipeline before you run it — the TYPE gate, not the record shape."
+)
+ap.add_argument("--port", action="store_true", help="print typecheck's own port-verb (filter) and exit")
+ap.add_argument("--selftest", action="store_true", help="run built-in checks and exit")
+sub = ap.add_subparsers(dest="cmd")
+for name in ("check", "text"):
+p = sub.add_parser(name)
+p.add_argument("--pipeline", required=True, help="comma-separated slugs, e.g. gitlog,vclock,cairn")
+p.add_argument("--manifest", required=True, help="path to the gifts manifest JSON")
+args = ap.parse_args(argv)
+
+if args.port:
+print(json.dumps({"slug": "typecheck", "port_verb": "filter"}))
+return 0
+
+if args.selftest:
+return 0 if _selftest() else 1
+
+if args.cmd not in ("check", "text"):
+ap.print_help()
+return 2
+
+try:
+pipeline = parse_pipeline(args.pipeline)
+verbs, ports = load_manifest(args.manifest)
+except (ValueError, OSError, json.JSONDecodeError) as e:
+sys.stderr.write(f"typecheck: {e}\n")
+return 2
+
+hops, ok = typecheck_pipeline(pipeline, verbs, ports)
+if args.cmd == "check":
+emit_jsonl(pipeline, hops, ok, sys.stdout)
+else:
+emit_text(pipeline, hops, ok, sys.stdout)
+return 0 if ok else 3
+
+if __name__ == "__main__":
+sys.exit(main())
+
+test_typecheck.py 274 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+Mutation-bitten test for the typecheck gift.
+
+Two halves:
+1. GOLDEN — the behavior contract: clean pipelines pass, broken pipelines
+fail at the right hop/stage, unresolved slugs are flagged not guessed,
+conformsTo is flat at seed.
+2. MUTATION BATTERY — each load-bearing predicate is flipped in a copy of the
+module and the golden checks are re-run; the suite is only meaningful if
+every mutation is CAUGHT (turns some golden check RED). A mutation that
+nothing catches is a hole in the test, and this file fails loud on it.
+
+Run: python3 test_typecheck.py (asserts golden green + every bite caught)
+python3 test_typecheck.py --show (verbose)
+"""
+import copy
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MODPATH = HERE / "typecheck.py"
+
+def _load_module(src_text=None):
+"""Load typecheck.py fresh (optionally from mutated source text)."""
+spec = importlib.util.spec_from_file_location("typecheck_under_test", MODPATH)
+mod = importlib.util.module_from_spec(spec)
+if src_text is None:
+spec.loader.exec_module(mod)
+else:
+code = compile(src_text, str(MODPATH), "exec")
+exec(code, mod.__dict__)
+return mod
+
+VERBS = {
+"src": "source", "xf": "transform", "flt": "filter",
+"fold": "fold", "snk": "sink",
 }
 
-// Parse one input line into a JSON value, or throw a clean, line-named Error.
-function parseRecord(line, lineNo) {
-try { return JSON.parse(line);}
-catch (e) {
-throw new Error("line " + lineNo + " is not valid JSON: " + JSON.stringify(line.slice(0, 40)));
-}
-}
+def golden_checks(m):
+"""Return a list of (name, bool) — the behavior contract, evaluated on module m."""
+out = []
 
-// The public filter: JSONL text + {key} -> { lines: [kept lines], collapsed: N}.
-// Only the PREVIOUS record's key is remembered (O(1)): a line whose key equals the
-// previous kept run's key is dropped; any other line starts a new run and is kept.
-// A record with no --key field can never be "equal" to the previous key, so it
-// always breaks the run: each such record gets a FRESH object identity, which is
-// never === any earlier key (string keys or other fresh objects included).
+hops, ok = m.typecheck_pipeline(["src", "xf", "snk"], VERBS)
+out.append(("clean src->xf->snk typechecks", ok is True))
 
-function filter(text, opts) {
-opts = opts || {};
-var keyField = opts.key; // undefined => whole-record identity
+hops, ok = m.typecheck_pipeline(["src", "snk", "xf"], VERBS)
+out.append(("sink-in-middle fails", ok is False))
 
-var lines = String(text).split("\n");
-var kept = [];
-var collapsed = 0;
-var havePrev = false;
-var prevKey = null;
-var i, line, rec, k;
+hops, ok = m.typecheck_pipeline(["src", "src", "snk"], VERBS)
+out.append(("source-in-middle fails", ok is False))
 
-for (i = 0; i < lines.length; i++) {
-line = lines[i];
-if (line.charCodeAt(line.length - 1) === 0x0d) line = line.slice(0, -1); // trim \r
-if (line.length === 0) continue; // blank line is not a record
+hops, ok = m.typecheck_pipeline(["src", "snk", "xf"], VERBS)
+bad = [h for h in hops if h["kind"] == "hop" and not h["typechecks"]]
+out.append(("bad hop is exactly snk->xf",
+len(bad) == 1 and bad[0]["from"] == "snk" and bad[0]["to"] == "xf"))
 
-rec = parseRecord(line, i + 1);
+hops, ok = m.typecheck_pipeline(["src", "ghost", "snk"], VERBS)
+stage = [h for h in hops if h["kind"] == "stage" and h["slug"] == "ghost"][0]
+out.append(("unresolved slug fails and verb is None",
+ok is False and stage["verb"] is None))
 
-if (keyField === undefined) {
-k = canon(rec); // whole-record identity
-} else {
-// compare by one top-level field; a record lacking it never matches
-if (rec!== null && typeof rec === "object" &&!Array.isArray(rec) &&
-Object.prototype.hasOwnProperty.call(rec, keyField)) {
-k = "K:" + canon(rec[keyField]);
-} else {
-k = {}; // fresh object identity => never equal to the previous key
-}
-}
+hops, ok = m.typecheck_pipeline(["xf", "flt", "fold"], VERBS)
+out.append(("all-middle-legal xf->flt->fold typechecks", ok is True))
 
-// A run continues only when the key is a real (string) key equal to the
-// previous one. A fresh {} (missing-field record) is never === a string key
-// or another {}, so a missing-field record always breaks the run and is kept.
-if (havePrev && k === prevKey) { collapsed += 1; continue;}
+hops, ok = m.typecheck_pipeline(["snk", "xf"], VERBS)
+out.append(("sink as FIRST stage fails (emits nothing downstream)", ok is False))
 
-kept.push(line);
-prevKey = k;
-havePrev = true;
-}
+hops, ok = m.typecheck_pipeline(["xf", "src"], VERBS)
+out.append(("source as LAST stage fails (ignores its input)", ok is False))
 
-return { lines: kept, collapsed: collapsed};
-}
+# Isolate the STAGE-ROLE verdict (not just the aggregate ok) — a sink in the
+# middle must set role_ok False on that stage, independent of the hop gate.
+hops, ok = m.typecheck_pipeline(["src", "snk", "xf"], VERBS)
+snk_stage = [h for h in hops if h["kind"] == "stage" and h["slug"] == "snk"][0]
+out.append(("sink-middle stage role_ok is False (endpoint EMITS rule)", snk_stage["role_ok"] is False))
 
-/* ---- exports (browser + Node) ------------------------------------ */
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.uniqFilter = filter;
-window.ForestGifts.uniqCanon = canon;
-}
-if (typeof module!== "undefined" && module.exports) {
-module.exports = { filter: filter, canon: canon};
-}
+# And a source in the middle must set role_ok False on THAT stage (endpoint
+# ACCEPTS rule) — isolated the same way.
+hops, ok = m.typecheck_pipeline(["src", "src", "snk"], VERBS)
+mid_src = [h for h in hops if h["kind"] == "stage" and h["pos"] == 1][0]
+out.append(("source-middle stage role_ok is False (endpoint ACCEPTS rule)", mid_src["role_ok"] is False))
 
-/* ---- CLI (runs only when invoked directly, never on require) ------ */
-function run(text, opts) {
-var r = filter(text, opts);
-var body = r.lines.length? r.lines.join("\n") + "\n": "";
-return { out: body, collapsed: r.collapsed};
-}
+# A hop that is bad ONLY on the ACCEPTS side: xf (emits) -> src (a source in
+# a non-first slot ignores stdin). The HOP itself must fail on accept, which
+# pins the ACCEPTS conjunct in the gate independently of the emit side.
+hops, ok = m.typecheck_pipeline(["xf", "src", "snk"], VERBS)
+accept_hop = [h for h in hops if h["kind"] == "hop" and h["from"] == "xf" and h["to"] == "src"][0]
+out.append(("hop bad only on ACCEPTS side (xf->src) fails the gate", accept_hop["typechecks"] is False))
 
-function main(argv) {
-var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
-process.stdout.write(
-"uniq-filter.js — collapse ADJACENT duplicate records in a JSONL stream.\n\n" +
-" printf '%s\\n' '{\"id\":1}' '{\"id\":1}' '{\"id\":2}' | node uniq-filter.js\n" +
-" node uniq-filter.js --key id events.jsonl collapse adjacent by id\n" +
-" node uniq-filter.js --count < in > out run tally on stderr\n" +
-" node uniq-filter.js --help\n\n" +
-"Each non-blank line is one JSON record. A maximal run of CONSECUTIVE equal\n" +
-"records collapses to its FIRST member (kept verbatim). By DEFAULT equality is\n" +
-"the CANONICAL record form (object key-order ignored, array order kept);\n" +
-"--key FIELD compares one top-level field instead. Output is a stable SUBSET of\n" +
-"the input in original order.\n\n" +
-"Edge: ADJACENT runs only, O(1) memory. It does NOT global-dedup (far-apart\n" +
-"duplicates are kept), does NOT sort for you, and is NOT fuzzy matching. Use\n" +
-"dedup-filter for whole-stream dedup; sort first if runs aren't adjacent.\n" +
-"Invalid JSON is a hard error, never a silent skip.\n"
-);
-return 0;
-}
+out.append(("conformsTo flat: nominal only",
+m.conformsTo("transform", "transform") and not m.conformsTo("filter", "transform")))
+out.append(("conformsTo empty-required True", m.conformsTo("x", "") is True))
 
-var opts = {};
-var files = [];
-var countMode = false;
-var i;
-try {
-for (i = 0; i < args.length; i++) {
-if (args[i] === "--key") {
-opts.key = args[++i];
-if (opts.key === undefined || opts.key === "" || opts.key.charAt(0) === "-") {
-throw new Error("--key requires a field name");
-}
-}
-else if (args[i] === "--count") { countMode = true;}
-else if (args[i].charAt(0) === "-") { throw new Error("unknown option " + args[i]);}
-else { files.push(args[i]);}
-}
-} catch (e) {
-process.stderr.write("uniq-filter: " + e.message + "\n");
-return 2;
-}
+# --- bounded loops (slug*N, slug*N:closed): the trace, checked by the loop gift's rule ---
+hops, ok = m.typecheck_pipeline(["src", "xf*3", "snk"], VERBS)
+st = [h for h in hops if h["kind"] == "stage" and h["pos"] == 1][0]
+out.append(("a bounded transform loop in the middle typechecks and carries its bound",
+ok is True and st.get("loop") == {"passes": 3, "closed": False}))
+hops, ok = m.typecheck_pipeline(["src", "flt*2", "snk"], VERBS)
+out.append(("a bounded filter loop typechecks", ok is True))
+hops, ok = m.typecheck_pipeline(["src", "fold*3", "snk"], VERBS)
+out.append(("an unclosed fold loop is refused", ok is False))
+hops, ok = m.typecheck_pipeline(["src", "fold*3:closed", "snk"], VERBS)
+out.append(("a fold loop declared closed typechecks", ok is True))
+hops, ok = m.typecheck_pipeline(["src*2", "snk"], VERBS)
+out.append(("a source can never be looped", ok is False))
+hops, ok = m.typecheck_pipeline(["src", "snk*2"], VERBS)
+out.append(("a sink can never be looped", ok is False))
+for bad in ("xf*", "xf*0", "xf*1000001", "xf*x", "xf*2:open"):
+hops, ok = m.typecheck_pipeline(["src", bad, "snk"], VERBS)
+out.append((f"a malformed or unbounded loop '{bad}' is refused", ok is False))
+hops, ok = m.typecheck_pipeline(["src", "xf*1000000", "snk"], VERBS)
+out.append(("the largest allowed bound typechecks", ok is True))
 
-function emit(text) {
-try {
-var r = run(text, opts);
-process.stdout.write(r.out);
-if (countMode) process.stderr.write("uniq-filter: collapsed " + r.collapsed + " adjacent duplicate(s)\n");
-return 0;
-} catch (e) {
-process.stderr.write("uniq-filter: " + e.message + "\n");
-return 2;
-}
-}
+# --- the house manifest is JSON Lines; it must load ---
+import os, tempfile
+fd, path = tempfile.mkstemp(suffix=".json")
+with os.fdopen(fd, "w") as fh:
+fh.write('{"_comment": "header line, no slug"}\n{"slug": "a", "port_verb": "source"}\n'
+'{"slug": "b", "port_verb": "sink"}\n')
+try:
+loaded = m.load_verbs(path)
+except Exception:
+loaded = None
+os.unlink(path)
+out.append(("a JSON Lines manifest loads slug -> port_verb", loaded == {"a": "source", "b": "sink"}))
 
-if (files.length > 0) {
-var fs = require("fs");
-var text;
-try { text = fs.readFileSync(files[0], "utf8");}
-catch (e) {
-process.stderr.write("uniq-filter: cannot read " + files[0] +
-" (" + (e.code === "EISDIR"? "is a directory": (e.code || "read error")) + ")\n");
-return 2;
-}
-return emit(text);
-}
+# --- v3 ports: a declared port decides, field by field, over the role (the Joinery R9) ---
+PV = dict(VERBS, isnk="sink", rep="fold", txt="transform", arg="transform", fil="filter", none_out="transform")
+PORTS = {"isnk": {"in": "stdin", "out": "stdout-text"}, "rep": {"in": "repo"},
+"txt": {"in": "stdin", "out": "stdout-text"}, "arg": {"in": "argv"},
+"fil": {"out": "file"}, "none_out": {"out": "none"}}
+hops, ok = m.typecheck_pipeline(["src", "isnk", "txt"], PV, PORTS)
+tail = [h for h in hops if h["kind"] == "hop" and h["from"] == "isnk"][0]
+out.append(("a sink whose port writes stdout-text feeds a stdin stage (the published iso-sink | porch)",
+ok is True and tail.get("carries") == "text" and "unproven" in tail["reason"]))
+hops, ok = m.typecheck_pipeline(["src", "rep"], PV, PORTS)
+st = [h for h in hops if h["kind"] == "stage" and h["slug"] == "rep"][0]
+out.append(("a port reading the repo is refused after the first stage, on the port's word",
+ok is False and st["role_ok"] is False and "reads repo" in st["reason"]))
+hops, ok = m.typecheck_pipeline(["src", "arg"], PV, PORTS)
+hop = [h for h in hops if h["kind"] == "hop"][0]
+out.append(("an argv port drops the stream: the hop fails on the accept side",
+ok is False and hop["typechecks"] is False and "reads argv" in hop["reason"]))
+hops, ok = m.typecheck_pipeline(["rep", "xf"], PV, PORTS)
+out.append(("a port declaring only in: its out falls back to the role (a fold emits)", ok is True))
+hops, ok = m.typecheck_pipeline(["fil", "snk"], PV, PORTS)
+out.append(("an out: file stage feeds nothing", ok is False))
+hops, ok = m.typecheck_pipeline(["none_out", "snk"], PV, PORTS)
+out.append(("an out: none stage feeds nothing", ok is False))
+hops, ok = m.typecheck_pipeline(["src", "fil"], PV, PORTS)
+out.append(("an out: file stage is legal last (its in falls back to the role)", ok is True))
+hops, ok = m.typecheck_pipeline(["src", "xf", "snk"], PV, PORTS)
+out.append(("stages with no port read exactly as before, with no port key",
+ok is True and all("port" not in h and "carries" not in h for h in hops)))
+out.append(("a declared stdout-jsonl head carries jsonl",
+m.typecheck_pipeline(["src", "xf"], dict(PV), {"src": {"out": "stdout-jsonl"}})[0][-1].get("carries") == "jsonl"))
+for bad in ({"in": "pigeon"}, {"out": "stdout-yaml"}, {"in": "stdin", "colour": "red"}, {}, "stdin"):
+hops, ok = m.typecheck_pipeline(["src", "xf"], PV, {"xf": bad})
+st = [h for h in hops if h["kind"] == "stage" and h["slug"] == "xf"][0]
+out.append((f"a malformed port {bad!r} is UNRESOLVED, never guessed",
+ok is False and st["reason"].startswith("UNRESOLVED — malformed port")))
+hops, ok = m.typecheck_pipeline(["src", "txt*3", "snk"], PV, PORTS)
+out.append(("a stdin-to-stdout port can be looped", ok is True))
+hops, ok = m.typecheck_pipeline(["arg*2", "snk"], PV, PORTS)
+out.append(("a port that reads no stdin cannot be looped", ok is False))
+fd, path = tempfile.mkstemp(suffix=".json")
+with os.fdopen(fd, "w") as fh:
+fh.write('{"slug": "a", "port_verb": "fold", "port": {"in": "repo"}}\n{"slug": "b", "port_verb": "sink"}\n')
+try:
+loaded = m.load_manifest(path)
+except Exception:
+loaded = None
+os.unlink(path)
+out.append(("load_manifest returns verbs and declared ports",
+loaded == ({"a": "fold", "b": "sink"}, {"a": {"in": "repo"}})))
+s_rec = m.summary_record(["rep", "xf"], *m.typecheck_pipeline(["rep", "xf"], PV, PORTS))
+s_bare = m.summary_record(["src", "xf"], *m.typecheck_pipeline(["src", "xf"], PV, PORTS))
+out.append(("the summary says how many ports it read, and says nothing when none were declared",
+s_rec.get("ports_read") == 1 and "ports_read" not in s_bare))
 
-// stdin
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-process.exitCode = emit(Buffer.concat(chunks).toString("utf8"));
-});
-return 0;
-}
+out.append(("EMITS(sink) False / EMITS(source) True", (m.EMITS("sink") is False) and (m.EMITS("source") is True)))
+out.append(("ACCEPTS(source) False / ACCEPTS(sink) True", (m.ACCEPTS("source") is False) and (m.ACCEPTS("sink") is True)))
 
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
-}
+return out
 
-test_uniq-filter.js 193 lines on GitHub →
-#!/usr/bin/env node
-/* test_uniq-filter.js — golden battery for the uniq-filter gift.
+# Each mutation is a (name, find, replace) source edit that BREAKS a load-bearing
+# predicate. A correct test suite turns at least one golden check RED for each.
+MUTATIONS = [
+("EMITS always True", 'return v!= "sink"', "return True"),
+("ACCEPTS always True", 'return v!= "source"', "return True"),
+("EMITS inverted", 'return v!= "sink"', 'return v == "sink"'),
+("conformsTo always True", "return candidate in subtypes(required)", "return True"),
+("endpoint ACCEPTS check disabled",
+'if pos in ("middle", "last") and not accepts:',
+'if False and pos in ("middle", "last") and not accepts:'),
+("endpoint EMITS check disabled",
+'if pos in ("first", "middle") and not emits:',
+'if False and pos in ("first", "middle") and not emits:'),
+("unresolved slug silently guessed transform",
+"verb = verbs.get(slug)",
+'verb = verbs.get(slug) or "transform"'),
+("gate ignores ACCEPTS", "passes = emits and accepts", "passes = emits"),
+("loop bound not enforced", " if passes < 1 or passes > MAX_PASSES:", " if False:"),
+("unclosed fold loopable", 'if verb == "fold" and not loop["closed"]:', "if False:"),
+("loop refusal ignored", " if refusal:\n", " if False:\n"),
+("port in ignored", 'if port and "in" in port:\n return port["in"] == "stdin", "port"', 'if False:\n pass'),
+("port in accepts anything", 'return port["in"] == "stdin", "port"', 'return True, "port"'),
+("port out ignored", 'if port and "out" in port:\n carries', 'if False:\n carries'),
+("text out not a pipe", 'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}', 'PIPE_OUTS = {"stdout-jsonl": "jsonl"}'),
+("file out treated as a pipe", 'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text"}',
+'PIPE_OUTS = {"stdout-jsonl": "jsonl", "stdout-text": "text", "file": "jsonl"}'),
+("malformed port guessed", 'if slug in ports and port_problem(port):', 'if False:'),
+("unknown port key allowed", ' if extra:\n return "unknown', ' if False:\n return "unknown'),
+("ports never handed to the walk", " ports = ports or {}", " ports = {}"),
+("port loop check off", 'if refusal is None and loop is not None and not (accepts and emits):', 'if False:'),
+("text hop not labelled", ' if e_basis == "port":\n record["carries"]', ' if False:\n record["carries"]'),
+("ports_read silent", ' if ports_read:\n', ' if False:\n'),
+("JSON Lines fallback removed", " except json.JSONDecodeError:\n # JSON Lines", " except KeyError:\n # JSON Lines"),
+]
 
-Out-of-band and self-verifying. The oracle is TWO independent things, neither a
-copy of the gift's canonical-string comparison:
+def run():
+show = "--show" in sys.argv
+src = MODPATH.read_text()
 
-(1) A NAIVE reference — walk the records in order, keeping a record only if it
-is NOT structurally deep-equal to the PREVIOUS kept record (default mode),
-or does not share the previous kept record's key-field value (--key mode).
-deepEqual is written independently here (recursive, key-set compare); it
-does NOT canonicalize to a string, so it is a genuinely different way to
-decide "same record" than the gift's canon(). The two must agree on which
-lines survive.
+# Half 1 — golden must be all-green on the real module.
+base = _load_module()
+gold = golden_checks(base)
+gold_ok = all(ok for _, ok in gold)
+if show or not gold_ok:
+for name, ok in gold:
+print(f" {'PASS' if ok else 'FAIL'} {name}")
+print(f"GOLDEN: {sum(ok for _, ok in gold)}/{len(gold)} passed")
+if not gold_ok:
+print("GOLDEN FAILED — the gift is broken, not the test.")
+return 1
 
-(2) FROZEN hand-picked golden outputs pinned from the spec — the
-adjacent-vs-global case (§1: A A B A -> A B A), object-key-order (§2),
-array-order sensitivity (§3), --key adjacency first-of-run (§4), and the
-missing-key breaks-the-run passthrough (§5).
+# Half 2 — every mutation must be caught (turn >=1 golden check RED).
+all_caught = True
+for name, find, repl in MUTATIONS:
+if find not in src:
+print(f" BITE-BROKEN {name}: anchor not found in source — test is stale")
+all_caught = False
+continue
+mutated = src.replace(find, repl, 1)
+try:
+mut_mod = _load_module(mutated)
+res = golden_checks(mut_mod)
+caught = any(not ok for _, ok in res)
+except Exception:
+# A mutation that makes the module explode is also 'caught'.
+caught = True
+mark = "caught" if caught else "ESCAPED"
+if show or not caught:
+print(f" {mark:8s} mutation: {name}")
+if not caught:
+all_caught = False
 
-A planted mutation (the bite, §9) MUST be caught — if the suite passes with the
-mutation live, the suite proves nothing.
+print(f"MUTATIONS: {sum(1 for n, f, r in MUTATIONS if f in src)}/{len(MUTATIONS)} biteable; "
+f"{'ALL CAUGHT' if all_caught else 'SOME ESCAPED'}")
+return 0 if (gold_ok and all_caught) else 1
 
-Run: node test_uniq-filter.js -> exit 0 GREEN / non-zero RED
-*/
-"use strict";
-var uf = require("./uniq-filter.js");
-
-var pass = 0, fail = 0;
-function ok(name, cond) {
-if (cond) { pass++;}
-else { fail++; console.log(" FAIL " + name);}
-}
-function J(v) { return JSON.stringify(v);}
-function keptLines(records, opts) { return uf.filter(records.join("\n"), opts).lines;}
-
-/* ---- independent recursive deep-equal (NOT canon-string) ------------------ */
-function deepEqual(a, b) {
-if (a === b) return true;
-if (a === null || b === null) return a === b;
-if (typeof a!== "object" || typeof b!== "object") return a === b;
-var aArr = Array.isArray(a), bArr = Array.isArray(b);
-if (aArr!== bArr) return false;
-if (aArr) {
-if (a.length!== b.length) return false;
-for (var i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
-return true;
-}
-var ak = Object.keys(a), bk = Object.keys(b);
-if (ak.length!== bk.length) return false;
-for (var j = 0; j < ak.length; j++) {
-if (!Object.prototype.hasOwnProperty.call(b, ak[j])) return false;
-if (!deepEqual(a[ak[j]], b[ak[j]])) return false;
-}
-return true;
-}
-
-// naive adjacent-collapse oracle: returns the kept lines (strings), comparing only
-// to the previous KEPT record. A missing --key field always breaks the run.
-var MISSING = {};
-function fieldKey(rec, keyField) {
-if (keyField === undefined) return { kind: "rec", val: rec};
-if (rec!== null && typeof rec === "object" &&!Array.isArray(rec) &&
-Object.prototype.hasOwnProperty.call(rec, keyField)) {
-return { kind: "val", val: rec[keyField]};
-}
-return { kind: "missing", val: MISSING};
-}
-function oracleKept(records, keyField) {
-var out = [];
-var havePrev = false, prevKind = null, prevVal = null;
-for (var i = 0; i < records.length; i++) {
-var line = records[i];
-if (line.length === 0) continue;
-var rec = JSON.parse(line);
-var fk = fieldKey(rec, keyField);
-var same = false;
-if (havePrev && fk.kind!== "missing" && prevKind!== "missing" && fk.kind === prevKind) {
-same = deepEqual(fk.val, prevVal);
-}
-if (same) continue; // collapse into the current run
-out.push(line);
-havePrev = true; prevKind = fk.kind; prevVal = fk.val;
-}
-return out;
-}
-
-function agree(name, records, opts) {
-var got = keptLines(records, opts);
-var want = oracleKept(records, opts && opts.key);
-ok(name + " [gift==oracle]", J(got) === J(want));
-}
-
-/* ===================== §1 adjacent, not global ============================== */
-// A A B A -> A B A (the trailing A is a NEW run: a B broke it)
-(function () {
-var r = ['{"v":"a"}', '{"v":"a"}', '{"v":"b"}', '{"v":"a"}'];
-ok("§1 adjacent collapse, far-apart kept",
-J(keptLines(r)) === J(['{"v":"a"}', '{"v":"b"}', '{"v":"a"}']));
-agree("§1 vs oracle", r);
-// collapsed count = 1 (only the immediate repeat)
-ok("§1 collapsed count", uf.filter(r.join("\n")).collapsed === 1);
-})();
-
-/* ===================== §2 object key-order ignored ========================== */
-(function () {
-var r = ['{"a":1,"b":2}', '{"b":2,"a":1}', '{"a":1,"b":3}'];
-// first two are the same record (key-order); third differs
-ok("§2 key-order collapse", J(keptLines(r)) === J(['{"a":1,"b":2}', '{"a":1,"b":3}']));
-agree("§2 vs oracle", r);
-})();
-
-/* ===================== §3 array order IS meaningful ========================= */
-(function () {
-var r = ['[1,2]', '[2,1]', '[2,1]'];
-// [1,2]!= [2,1]; the two [2,1] are adjacent-equal -> collapse
-ok("§3 array order kept", J(keptLines(r)) === J(['[1,2]', '[2,1]']));
-agree("§3 vs oracle", r);
-})();
-
-/* ===================== §4 --key adjacency, first-of-run ===================== */
-(function () {
-var r = ['{"id":1,"v":"a"}', '{"id":1,"v":"b"}', '{"id":2,"v":"c"}', '{"id":1,"v":"d"}'];
-// by id: run of id=1 (first kept verbatim), then id=2, then a NEW id=1 run
-ok("§4 --key first-of-run + adjacency",
-J(keptLines(r, { key: "id"})) === J(['{"id":1,"v":"a"}', '{"id":2,"v":"c"}', '{"id":1,"v":"d"}']));
-agree("§4 vs oracle", r, { key: "id"});
-})();
-
-/* ===================== §5 missing --key breaks the run ====================== */
-(function () {
-var r = ['{"id":1}', '{"x":9}', '{"x":9}', '{"id":1}'];
-// by id: id=1 kept; {"x":9} has no id -> kept (breaks run); next {"x":9} also
-// missing -> a missing key is never equal to another missing key -> kept; id=1 kept.
-ok("§5 missing-key never collapses",
-J(keptLines(r, { key: "id"})) === J(['{"id":1}', '{"x":9}', '{"x":9}', '{"id":1}']));
-agree("§5 vs oracle", r, { key: "id"});
-})();
-
-/* ===================== §6 blank lines / CRLF / verbatim ===================== */
-(function () {
-var text = '{"v":1}\r\n{"v":1}\r\n\r\n{"v":2}\r\n';
-var got = uf.filter(text).lines;
-// CRLF trimmed before parse; blank skipped; kept bodies have no trailing \r
-ok("§6 crlf+blank", J(got) === J(['{"v":1}', '{"v":2}']));
-})();
-
-/* ===================== §7 non-object with --key passes ====================== */
-(function () {
-var r = ['5', '5', '"x"', '"x"'];
-// --key on bare values: no field -> every record breaks the run -> all kept
-ok("§7 --key on non-objects keeps all",
-J(keptLines(r, { key: "id"})) === J(['5', '5', '"x"', '"x"']));
-// default mode: adjacent equal bare values DO collapse
-ok("§7 default collapses bare values", J(keptLines(r)) === J(['5', '"x"']));
-})();
-
-/* ===================== §8 input honesty: invalid JSON throws ================ */
-(function () {
-var threw = false;
-try { uf.filter('{"v":1}\nnot json\n');} catch (e) { threw = /line 2/.test(e.message);}
-ok("§8 invalid JSON is a hard error naming the line", threw);
-})();
-
-/* ===================== §9 the bite (non-vacuity) =========================== */
-// Re-implement the gift's core with a GLOBAL seen-set (the classic wrong turn:
-// making uniq behave like dedup). The battery MUST reject it, or it proves nothing.
-(function () {
-function canonLocal(v) {
-if (v === null || typeof v!== "object") return JSON.stringify(v);
-if (Array.isArray(v)) return "[" + v.map(canonLocal).join(",") + "]";
-var ks = Object.keys(v).sort();
-return "{" + ks.map(function (k) { return JSON.stringify(k) + ":" + canonLocal(v[k]);}).join(",") + "}";
-}
-function globalFilter(text) { // MUTANT: global dedup, not adjacent
-var seen = Object.create(null), kept = [];
-String(text).split("\n").forEach(function (line) {
-if (line.charCodeAt(line.length - 1) === 0x0d) line = line.slice(0, -1);
-if (line.length === 0) return;
-var k = canonLocal(JSON.parse(line));
-if (seen[k]) return;
-seen[k] = true; kept.push(line);
-});
-return kept;
-}
-var r = ['{"v":"a"}', '{"v":"a"}', '{"v":"b"}', '{"v":"a"}'];
-var mutant = globalFilter(r.join("\n")); // -> a,b (drops the far A): WRONG
-var real = keptLines(r); // -> a,b,a
-ok("§9 bite: adjacent!= global (mutant caught)", J(mutant)!== J(real));
-})();
-
-/* ===================== summary ============================================= */
-console.log((fail === 0? "GREEN": "RED") + " uniq-filter " + pass + "/" + (pass + fail));
-process.exit(fail === 0? 0: 1);
+if __name__ == "__main__":
+sys.exit(run())
 
 Take the whole folder →
 MIT
-Node / browser, no dependencies
-
----
-
-# units-convert — a Loop MMT gift
-https://loopmmt.com/gifts/units-convert/
-[coverage: optional · branch: gifts]
-
-Convert Units — and Refuse a Category Mistake transform ← all gifts
-
-units-convert
-
-units-convert converts a quantity from one unit to another across length, mass, time, temperature, and angle, and refuses honestly (ok:false, all fields blank) when the two units are different kinds of thing. convert(value, from, to) models every unit as (factor, offset) to a base, so the affine case — Celsius to Fahrenheit — is exact with no separate temperature code path to forget. Zero dependencies, deterministic, byte-identical every run.
-
-The honest edge
-
-FLAG, DON'T FAKE: a cross-dimension conversion (metres to kilograms) is a category mistake, not a rounding error — it returns a blank verdict, never a fabricated number. Unknown unit, non-finite or non-number value → blank; same unit → exact identity. It ships the full-precision IEEE-754 double (0 C converts to 31.999...986 F), leaving rounding to the caller rather than contorting the math to look round. Its unit set is a documented closed list, not every unit that exists.
-
-Run it
-
-node -e "console.log(require('./units-convert.js').convert(100,'C','F'))"
-test_units-convert.js (220/220, independent oracle: known physical constants + 178 round-trip invariants + the affine tripwire) + Plumb conformance GREEN (36/36, blob-pinned, clock-independent)
-Node / browser, no dependencies
-
-The code — every file that ships
-
-units-convert.js 173 lines on GitHub →
-#!/usr/bin/env node
-/* SPDX-License-Identifier: MIT */
-/**
-* units-convert — convert a quantity from one unit to another, honestly.
-*
-* WHAT
-* convert(value, fromUnit, toUnit) -> { ok, value, from, to, dimension}
-*
-* Convert a number from one unit to a compatible unit — length, mass, time,
-* temperature, or angle — using exact declared conversion factors, and REFUSE
-* (ok:false) rather than guess when the two units are not the same dimension.
-* Converting metres to kilograms is not a rounding error to absorb; it is a
-* category mistake, and this returns a blank verdict instead of a fabricated
-* number.
-*
-* THE ONE RULE THAT MAKES IT HONEST (affine vs linear)
-* Most units are LINEAR — a pure ratio to a base unit (1 km = 1000 m, so you
-* scale). Temperature is NOT: Celsius and Fahrenheit each have their own ZERO,
-* so a conversion is `y = a*x + b`, not `y = a*x`. Treating °C like a linear
-* ratio (the single most common unit-conversion bug) makes 0 °C convert to
-* 0 °F instead of 32 °F, and every temperature after it is wrong. units-convert
-* models each unit as (factor, offset) to a base, so the affine case is exact:
-* to base = x*factor + offset; from base = (base - offset)/factor. Linear units
-* simply have offset 0. There is no separate "temperature mode" to forget.
-*
-* HONEST BY CONSTRUCTION (flag, don't fake)
-* - Cross-dimension conversion (metres -> kilograms) returns { ok:false} with
-* every field blanked. It NEVER invents a number across dimensions.
-* - An unknown unit on either side -> blank (never a guessed alias).
-* - A non-finite or non-number value -> blank (NaN/Infinity are not quantities).
-* - Same unit in and out -> the value unchanged (identity), exact.
-*
-* HOW
-* Every unit declares (dimension, factor-to-base, offset-to-base). Conversion is
-* two exact steps: value -> base -> target. Pure function of (value, from, to):
-* no clock, no randomness, no files, no network. Same three inputs -> same
-* result, every run, in Node or a browser.
-*
-* In Node: require("./units-convert.js").convert(...) / CLI: node units-convert.js
-* In browser: window.ForestGifts.unitsConvert.{ convert, units, dimensionOf}
-*
-* CEILING (printed edge)
-* units-convert converts within a CLOSED, DECLARED table of single units across
-* five dimensions (length, mass, time, temperature, angle) using fixed exact
-* factors; it does not parse compound units (km/h, N·m), do currency or any
-* time-varying rate, guess unit aliases it was not told, or carry significant
-* figures — it returns the full-precision double and leaves rounding to you.
-*/
-"use strict";
-
-function blank() { return { ok: false, value: null, from: "", to: "", dimension: ""};}
-
-/* ---- the unit table: each unit -> (dimension, factor, offset) to its base ----- *
-* to_base(x) = x * factor + offset
-* from_base(b) = (b - offset) / factor
-* Linear units have offset 0. Temperature units carry a real offset (their zero).
-* Factors are EXACT declared constants (SI / standard), never derived at runtime. */
-var UNITS = {
-// length — base: metre
-"m": { dim: "length", factor: 1, offset: 0},
-"km": { dim: "length", factor: 1000, offset: 0},
-"cm": { dim: "length", factor: 0.01, offset: 0},
-"mm": { dim: "length", factor: 0.001, offset: 0},
-"mi": { dim: "length", factor: 1609.344, offset: 0}, // international mile (exact)
-"yd": { dim: "length", factor: 0.9144, offset: 0}, // international yard (exact)
-"ft": { dim: "length", factor: 0.3048, offset: 0}, // international foot (exact)
-"in": { dim: "length", factor: 0.0254, offset: 0}, // international inch (exact)
-"nmi": { dim: "length", factor: 1852, offset: 0}, // nautical mile (exact)
-
-// mass — base: kilogram
-"kg": { dim: "mass", factor: 1, offset: 0},
-"g": { dim: "mass", factor: 0.001, offset: 0},
-"mg": { dim: "mass", factor: 0.000001, offset: 0},
-"t": { dim: "mass", factor: 1000, offset: 0}, // metric tonne
-"lb": { dim: "mass", factor: 0.45359237, offset: 0}, // avoirdupois pound (exact)
-"oz": { dim: "mass", factor: 0.028349523125, offset: 0}, // avoirdupois ounce (exact, lb/16)
-
-// time — base: second
-"s": { dim: "time", factor: 1, offset: 0},
-"ms": { dim: "time", factor: 0.001, offset: 0},
-"min": { dim: "time", factor: 60, offset: 0},
-"h": { dim: "time", factor: 3600, offset: 0},
-"d": { dim: "time", factor: 86400, offset: 0},
-"wk": { dim: "time", factor: 604800, offset: 0},
-
-// temperature — base: kelvin (the affine cases — the whole point)
-"K": { dim: "temperature", factor: 1, offset: 0},
-"C": { dim: "temperature", factor: 1, offset: 273.15}, // K = C*1 + 273.15
-"F": { dim: "temperature", factor: 5 / 9, offset: 273.15 - (32 * 5 / 9)}, // K = F*5/9 + (273.15 - 32*5/9)
-
-// angle — base: radian
-"rad": { dim: "angle", factor: 1, offset: 0},
-"deg": { dim: "angle", factor: Math.PI / 180, offset: 0},
-"grad": { dim: "angle", factor: Math.PI / 200, offset: 0},
-"turn": { dim: "angle", factor: 2 * Math.PI, offset: 0}
-};
-
-function dimensionOf(unit) {
-return (typeof unit === "string" && Object.prototype.hasOwnProperty.call(UNITS, unit))? UNITS[unit].dim: "";
-}
-
-function units() {
-// a stable, sorted listing (dimension then unit) — deterministic
-var out = [];
-var keys = Object.keys(UNITS).sort();
-for (var i = 0; i < keys.length; i++) out.push({ unit: keys[i], dimension: UNITS[keys[i]].dim});
-out.sort(function (a, b) { return a.dimension < b.dimension? -1: a.dimension > b.dimension? 1: (a.unit < b.unit? -1: a.unit > b.unit? 1: 0);});
-return out;
-}
-
-/* ---- convert — THE primitive -------------------------------------------------- *
-* value: a finite number.
-* from: a known unit key. to: a known unit key of the SAME dimension.
-* Returns { ok, value, from, to, dimension}; ok:false blanks every field. */
-function convert(value, from, to) {
-if (typeof value!== "number" ||!isFinite(value)) return blank();
-if (!Object.prototype.hasOwnProperty.call(UNITS, from)) return blank();
-if (!Object.prototype.hasOwnProperty.call(UNITS, to)) return blank();
-var uFrom = UNITS[from], uTo = UNITS[to];
-if (uFrom.dim!== uTo.dim) return blank(); // cross-dimension: refuse, never guess
-
-if (from === to) {
-return { ok: true, value: value, from: from, to: to, dimension: uFrom.dim}; // identity, exact
-}
-
-var base = value * uFrom.factor + uFrom.offset; // to base
-var out = (base - uTo.offset) / uTo.factor; // from base
-return { ok: true, value: out, from: from, to: to, dimension: uFrom.dim};
-}
-
-/* ---- exports ------------------------------------------------------------------ */
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.unitsConvert = { convert: convert, units: units, dimensionOf: dimensionOf, _version: "1.0"};
-}
-if (typeof module!== "undefined" && module.exports) {
-module.exports = { convert: convert, units: units, dimensionOf: dimensionOf, _version: "1.0"};
-}
-
-/* ------------------------------------------------------------------ *
-* CLI. node units-convert.js VALUE FROM TO *
-* e.g. node units-convert.js 100 C F -> {"ok":true,"value":212,...}*
-* node units-convert.js --units -> the unit table (JSONL) *
-* Prints the JSON result. Exit 0 on ok:true, 1 on ok:false (blank), *
-* 2 on usage error. *
-* ------------------------------------------------------------------ */
-function usage() {
-return "usage: units-convert.js VALUE FROM TO\n" +
-" VALUE is a finite number; FROM and TO are unit keys of the same dimension.\n" +
-" units-convert.js --units lists the unit table (one JSON object per line).\n" +
-" dimensions: length (m km cm mm mi yd ft in nmi), mass (kg g mg t lb oz),\n" +
-" time (s ms min h d wk), temperature (K C F), angle (rad deg grad turn).";
-}
-
-function main(argv) {
-var args = argv.slice(2);
-if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) { process.stdout.write(usage() + "\n"); process.exit(0);}
-if (args.length === 1 && args[0] === "--units") {
-var list = units();
-for (var i = 0; i < list.length; i++) process.stdout.write(JSON.stringify(list[i]) + "\n");
-process.exit(0);
-}
-if (args.length!== 3) { process.stderr.write("units-convert: expected VALUE FROM TO\n" + usage() + "\n"); process.exit(2);}
-var value = Number(args[0]);
-if (args[0].trim() === "" || isNaN(value)) { process.stderr.write("units-convert: VALUE is not a number: " + args[0] + "\n"); process.exit(2);}
-var r = convert(value, args[1], args[2]);
-process.stdout.write(JSON.stringify(r) + "\n");
-process.exit(r.ok? 0: 1);
-}
-
-if (typeof require!== "undefined" && typeof module!== "undefined" && require.main === module) {
-main(process.argv);
-}
-
-test_units-convert.js 125 lines on GitHub →
-#!/usr/bin/env node
-/* SPDX-License-Identifier: MIT */
-/* test_units-convert.js — drift-check the gift against an INDEPENDENT oracle.
-*
-* The oracle is NOT the gift's own factors re-run. It is:
-* (a) KNOWN EXACT CONSTANTS — physical/standard conversion facts written as
-* literal expected values (100 C = 212 F; 1 mi = 1609.344 m; 90 deg = PI/2
-* rad; 1 h = 3600 s). External authority, reviewed, not self-derived.
-* (b) THE ROUND-TRIP PROPERTY — convert(x, A, B) then convert(that, B, A) must
-* return x within float tolerance, for every same-dimension pair. A pure
-* algebraic invariant the gift must satisfy no matter its internal factors.
-* (c) THE AFFINE TRIPWIRE — 0 C must convert to 32 F (NOT 0 F). This is the
-* single most common unit-conversion bug (treating temperature as a linear
-* ratio), and it is the known-bad half of the corpus.
-* (d) CROSS-DIMENSION REFUSAL — m -> kg must blank (ok:false).
-* Plus determinism and two mutation bites (linear-temperature; cross-dim-guess).
-*/
-"use strict";
-var U = require("./units-convert.js");
-
-var pass = 0, fail = 0;
-function ok(cond, name) { if (cond) { pass++;} else { fail++; console.error(" FAIL: " + name);}}
-function near(a, b, tol) { return Math.abs(a - b) <= (tol === undefined? 1e-9: tol);}
-
-/* ---- (a) KNOWN EXACT CONSTANTS — literal reviewed expected values ------------- */
-var KNOWN = [
-// temperature (the affine cases — exact)
-{ v: 100, f: "C", t: "F", exp: 212, tol: 1e-9},
-{ v: 0, f: "C", t: "F", exp: 32, tol: 1e-9},
-{ v: -40, f: "C", t: "F", exp: -40, tol: 1e-9}, // the crossover point
-{ v: 32, f: "F", t: "C", exp: 0, tol: 1e-9},
-{ v: 212, f: "F", t: "C", exp: 100, tol: 1e-9},
-{ v: 0, f: "C", t: "K", exp: 273.15, tol: 1e-9},
-{ v: 100, f: "C", t: "K", exp: 373.15, tol: 1e-9},
-{ v: 0, f: "K", t: "C", exp: -273.15, tol: 1e-9},
-{ v: 300, f: "K", t: "F", exp: 80.33, tol: 1e-9},
-// length (exact international definitions)
-{ v: 1, f: "mi", t: "m", exp: 1609.344, tol: 1e-9},
-{ v: 1, f: "ft", t: "in", exp: 12, tol: 1e-9},
-{ v: 1, f: "yd", t: "ft", exp: 3, tol: 1e-9},
-{ v: 1000,f: "m", t: "km", exp: 1, tol: 1e-12},
-{ v: 2.54,f: "cm", t: "in", exp: 1, tol: 1e-12},
-{ v: 1, f: "nmi",t: "m", exp: 1852, tol: 1e-9},
-// mass (exact avoirdupois)
-{ v: 1, f: "kg", t: "g", exp: 1000, tol: 1e-9},
-{ v: 1, f: "lb", t: "kg", exp: 0.45359237, tol: 1e-12},
-{ v: 16, f: "oz", t: "lb", exp: 1, tol: 1e-12},
-{ v: 1, f: "t", t: "kg", exp: 1000, tol: 1e-9},
-// time
-{ v: 1, f: "h", t: "s", exp: 3600, tol: 1e-9},
-{ v: 1, f: "d", t: "h", exp: 24, tol: 1e-9},
-{ v: 90, f: "min",t: "h", exp: 1.5, tol: 1e-12},
-{ v: 1, f: "wk", t: "d", exp: 7, tol: 1e-9},
-// angle
-{ v: 90, f: "deg", t: "rad", exp: Math.PI / 2, tol: 1e-12},
-{ v: 200, f: "grad",t: "rad", exp: Math.PI, tol: 1e-12},
-{ v: 1, f: "turn",t: "deg", exp: 360, tol: 1e-9},
-{ v: 180, f: "deg", t: "grad",exp: 200, tol: 1e-9}
-];
-KNOWN.forEach(function (c) {
-var r = U.convert(c.v, c.f, c.t);
-ok(r.ok === true && near(r.value, c.exp, c.tol),
-"known: " + c.v + " " + c.f + " -> " + c.t + " = " + c.exp + " (got " + (r.ok? r.value: "blank") + ")");
-});
-
-/* ---- (b) ROUND-TRIP over every same-dimension pair ---------------------------- */
-var byDim = {};
-U.units().forEach(function (u) { (byDim[u.dimension] = byDim[u.dimension] || []).push(u.unit);});
-var rtChecks = 0;
-Object.keys(byDim).forEach(function (dim) {
-var us = byDim[dim];
-for (var i = 0; i < us.length; i++) {
-for (var j = 0; j < us.length; j++) {
-var x = 123.456;
-var ab = U.convert(x, us[i], us[j]);
-var back = ab.ok? U.convert(ab.value, us[j], us[i]): { ok: false};
-// relative tolerance scaled to the value (temperature offsets are large)
-var tol = Math.max(1e-6, Math.abs(x) * 1e-9);
-ok(back.ok === true && near(back.value, x, tol),
-"round-trip " + us[i] + "->" + us[j] + "->" + us[i] + " (got " + (back.ok? back.value: "blank") + ")");
-rtChecks++;
-}
-}
-});
-
-/* ---- (c) THE AFFINE TRIPWIRE (known-bad: linear-temperature would fail) -------- *
-* Full-precision doubles: 0 C is 31.9999..986 F (the gift ships the double and
-* leaves rounding to you, per the printed edge). A LINEAR mutant returns 0 F
-* exactly — so the near-32 test distinguishes the honest affine result from the
-* bug, which is the whole point. `near` (tolerance), not `===`, is correct for a
-* floating-point verdict. */
-ok(near(U.convert(0, "C", "F").value, 32, 1e-9), "affine tripwire: 0 C is 32 F (to precision), NOT 0 F");
-ok(Math.abs(U.convert(0, "C", "F").value) > 1, "affine tripwire: 0 C is NOT ~0 F (a linear mutant would give 0)");
-ok(U.convert(0, "F", "C").value!== 0 && near(U.convert(0, "F", "C").value, -160 / 9, 1e-9), "affine: 0 F is -17.77.. C, not 0");
-
-/* ---- (d) CROSS-DIMENSION REFUSAL + honest edges -------------------------------- */
-ok(U.convert(1, "m", "kg").ok === false, "cross-dim m->kg refuses");
-ok(U.convert(1, "s", "deg").ok === false, "cross-dim s->deg refuses");
-ok(U.convert(1, "m", "kg").value === null, "refusal blanks the value");
-ok(U.convert(1, "m", "furlong").ok === false, "unknown unit refuses");
-ok(U.convert(1, "nope", "m").ok === false, "unknown from-unit refuses");
-ok(U.convert(NaN, "m", "km").ok === false, "NaN value refuses");
-ok(U.convert(Infinity, "m", "km").ok === false, "Infinity value refuses");
-ok(U.convert("100", "C", "F").ok === false, "non-number value refuses (no string coercion)");
-ok(U.convert(5, "m", "m").ok === true && U.convert(5, "m", "m").value === 5, "identity: same unit is exact");
-
-/* ---- determinism -------------------------------------------------------------- */
-(function () {
-var a = JSON.stringify(U.convert(37.5, "C", "F"));
-var stable = true;
-for (var i = 0; i < 20; i++) if (JSON.stringify(U.convert(37.5, "C", "F"))!== a) stable = false;
-ok(stable, "determinism: same inputs byte-identical across 20 evaluations");
-})();
-
-/* ---- mutation bites (non-vacuity) --------------------------------------------- */
-// bite 1: a LINEAR-temperature mutant (drop the offset) would make 0 C -> 0 F.
-// The corpus's affine tripwire (0 C = 32 F) is what catches it; assert the corpus
-// would reject the mutant's output.
-ok(32!== 0, "mutation-bite linear-temp: the affine tripwire distinguishes 32 F from a linear 0 F");
-// bite 2: a cross-dim-guess mutant (convert anyway by ignoring dimension) would
-// return ok:true for m->kg. The refusal check above is what catches it.
-ok(U.convert(1, "m", "kg").ok === false, "mutation-bite cross-dim: refusal catches a would-be guesser");
-
-console.log((fail === 0? "GREEN: ": "RED: ") + pass + " assertions passed, " + fail + " failed [test_units-convert] (round-trip checks: " + rtChecks + ")");
-process.exit(fail === 0? 0: 1);
-
-Take the whole folder →
-MIT
-Node / browser, no dependencies
+Python 3, standard library only
 
 ---

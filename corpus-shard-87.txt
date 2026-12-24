@@ -1,957 +1,1575 @@
-# Loop MMT — corpus shard 87/118
+# Loop MMT — corpus shard 87/119
 
-> Bundle 87 of 118 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 87 of 119 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 2 (/gifts/loop21-l21x-snapshot/, /gifts/loop21-verifyskin/)
-
----
-
-# loop21:l21x-snapshot — a Loop MMT gift
-https://loopmmt.com/gifts/loop21-l21x-snapshot/
-[coverage: optional · branch: gifts]
-
-Portable Browser Document Persistence persist ← all gifts
-
-loop21:l21x-snapshot
-
-A dependency-free layer for the three things every small browser app ends up needing: turn a document into a portable snapshot string, keep a named catalog of them in the browser, and export or import the whole catalog as one file. Snapshots are deterministic — the encoder sorts keys at every level, so the same document always makes the same base64 string, which means a snapshot is diffable, hashable, and cache-keyable, and two snapshots are equal iff the documents are. Round-trips are exact, including multibyte text (accented names, emoji, non-Latin scripts), because the encoder goes through the UTF-8 byte stream and never char codes. The catalog store is injected, so the logic is pure and testable off-browser; the archive export/import validates its envelope and every entry name and rejects a malformed or foreign archive loudly rather than half-restoring.
-
-The honest edge
-
-It persists and moves documents — it does not encrypt them and it does not resolve merge conflicts. A snapshot is plaintext base64: anyone who has the string has the document. And if two devices edit the same catalog entry independently, the last save wins; this layer has no notion of a conflict, only of the most recent write.
-
-Run it
-
-node l21x-snapshot.js --help
-test_l21x-snapshot.js (29/29)
-Zero-dependency JavaScript (browser or Node)
-
-The code — every file that ships
-
-l21x-snapshot.js 315 lines on GitHub →
-#!/usr/bin/env node
-/* l21x-snapshot.js — a dependency-free browser document-persistence layer:
-turn any JSON-able document into a portable snapshot string, keep a named
-catalog of them in the browser, and export/import the whole catalog as one
-file. Same code runs in a browser (attach L21X to your namespace) or on Node
-(this CLI / require()).
-
-WHY THIS EXISTS. Every small browser app eventually needs the same three
-things and rewrites them badly each time: (1) serialize the current document
-to a string you can put in a URL, a text field, or a file; (2) keep a few of
-them around under names the user picked; (3) get all of that OUT — a backup,
-a transfer to another machine, a copy to a friend — as one portable blob.
-Done casually this is a pile of localStorage calls with no validation, no
-determinism, and no way to move the data. This is that layer, done once,
-zero-dependency, and honest about its edges.
-
-THE THREE VERBS.
-SNAPSHOT — encodeSnapshot(doc) -> base64 string; decodeSnapshot(b64) -> doc.
-A snapshot is a self-contained, portable string. It round-trips exactly:
-decodeSnapshot(encodeSnapshot(x)) deep-equals x, including multibyte text
-(accented names, emoji, non-Latin scripts) — the encoder goes through the
-UTF-8 byte stream, never char codes, so nothing corrupts silently.
-CATALOG — a named store of documents in the browser (localStorage), with
-save / load / remove / list / sortBy and name validation. The store is
-INJECTED (a tiny {getItem,setItem,removeItem} object), so the logic is
-pure and testable off-browser; in a browser you pass window.localStorage.
-ARCHIVE — archiveExport(catalog) -> one string; archiveImport(str) -> catalog.
-The whole catalog as a single portable file: back it up, move it, restore
-it. Import validates every entry name and rejects a malformed archive
-loudly rather than half-restoring.
-
-THE ONE FIDELITY RULE (the whole reason to trust it). A snapshot is
-DETERMINISTIC: encodeSnapshot sorts object keys at every level before
-encoding, so the same document always produces the same base64 string — which
-means two snapshots are equal iff the documents are equal, and a snapshot is
-diffable, hashable, and cache-keyable. Break the key-sort and equal documents
-would encode differently; the test battery carries a key-order vector
-precisely to catch that.
-
-USAGE (CLI — operates on snapshot strings via stdin/args)
-echo '{"b":2,"a":1}' | node l21x-snapshot.js encode # doc (JSON) -> snapshot
-node l21x-snapshot.js decode <base64> # snapshot -> doc (JSON)
-node l21x-snapshot.js roundtrip '{"a":1}' # prove decode(encode(x)) == x
-node l21x-snapshot.js --help
-
-Released under MIT. Its edge is printed in the README: this PERSISTS and MOVES
-documents; it does not encrypt them and it does not resolve merge conflicts.
-A snapshot is plaintext base64 — anyone who has the string has the document.
-*/
-"use strict";
-
-/* ---------- UTF-8-safe base64 (browser btoa/atob choke on multibyte) -------- */
-
-function _utf8ToBytes(str) {
-// Deterministic UTF-8 encoding, no dependencies.
-if (typeof TextEncoder!== "undefined") return new TextEncoder().encode(str);
-// Node / older-runtime fallback.
-if (typeof Buffer!== "undefined") return new Uint8Array(Buffer.from(str, "utf8"));
-// Minimal hand-rolled UTF-8 (last resort).
-var out = [];
-for (var i = 0; i < str.length; i++) {
-var c = str.charCodeAt(i);
-if (c < 0x80) out.push(c);
-else if (c < 0x800) { out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));}
-else if (c >= 0xd800 && c <= 0xdbff) {
-var c2 = str.charCodeAt(++i);
-var cp = 0x10000 + ((c & 0x3ff) << 10) + (c2 & 0x3ff);
-out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f),
-0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-} else { out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));}
-}
-return new Uint8Array(out);
-}
-
-function _bytesToUtf8(bytes) {
-if (typeof TextDecoder!== "undefined") return new TextDecoder("utf-8").decode(bytes);
-if (typeof Buffer!== "undefined") return Buffer.from(bytes).toString("utf8");
-var s = "", i = 0;
-while (i < bytes.length) {
-var b = bytes[i++];
-if (b < 0x80) s += String.fromCharCode(b);
-else if (b < 0xe0) s += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
-else if (b < 0xf0) s += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
-else {
-var cp = ((b & 0x07) << 18) | ((bytes[i++] & 0x3f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f);
-cp -= 0x10000;
-s += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-}
-}
-return s;
-}
-
-var _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-function _bytesToB64(bytes) {
-if (typeof Buffer!== "undefined") return Buffer.from(bytes).toString("base64");
-var out = "", i;
-for (i = 0; i + 2 < bytes.length; i += 3) {
-var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-out += _B64[(n >> 18) & 63] + _B64[(n >> 12) & 63] + _B64[(n >> 6) & 63] + _B64[n & 63];
-}
-var rem = bytes.length - i;
-if (rem === 1) {
-var n1 = bytes[i] << 16;
-out += _B64[(n1 >> 18) & 63] + _B64[(n1 >> 12) & 63] + "==";
-} else if (rem === 2) {
-var n2 = (bytes[i] << 16) | (bytes[i + 1] << 8);
-out += _B64[(n2 >> 18) & 63] + _B64[(n2 >> 12) & 63] + _B64[(n2 >> 6) & 63] + "=";
-}
-return out;
-}
-
-function _b64ToBytes(b64) {
-if (typeof Buffer!== "undefined") return new Uint8Array(Buffer.from(b64, "base64"));
-var lookup = {}; for (var k = 0; k < _B64.length; k++) lookup[_B64[k]] = k;
-var clean = b64.replace(/[^A-Za-z0-9+/]/g, "");
-var bytes = [], i;
-for (i = 0; i + 3 < clean.length; i += 4) {
-var n = (lookup[clean[i]] << 18) | (lookup[clean[i + 1]] << 12) |
-(lookup[clean[i + 2]] << 6) | lookup[clean[i + 3]];
-bytes.push((n >> 16) & 255, (n >> 8) & 255, n & 255);
-}
-var rem = clean.length - i;
-if (rem === 2) { var a = (lookup[clean[i]] << 18) | (lookup[clean[i + 1]] << 12); bytes.push((a >> 16) & 255);}
-else if (rem === 3) { var b = (lookup[clean[i]] << 18) | (lookup[clean[i + 1]] << 12) | (lookup[clean[i + 2]] << 6); bytes.push((b >> 16) & 255, (b >> 8) & 255);}
-return new Uint8Array(bytes);
-}
-
-/* ---------- deterministic canonical JSON (sorted keys, every level) --------- */
-
-function _canonical(value) {
-if (value === null || typeof value!== "object") return JSON.stringify(value);
-if (Array.isArray(value)) return "[" + value.map(_canonical).join(",") + "]";
-var keys = Object.keys(value).sort();
-var parts = [];
-for (var i = 0; i < keys.length; i++) {
-parts.push(JSON.stringify(keys[i]) + ":" + _canonical(value[keys[i]]));
-}
-return "{" + parts.join(",") + "}";
-}
-
-/* ---------- SNAPSHOT --------------------------------------------------------- */
-
-// Encode a JSON-able document as a deterministic, portable base64 snapshot.
-function encodeSnapshot(doc) {
-var json = _canonical(doc); // sorted keys -> same doc, same string
-return _bytesToB64(_utf8ToBytes(json));
-}
-
-// Decode a base64 snapshot back into the document. Throws on a malformed string.
-function decodeSnapshot(b64) {
-if (typeof b64!== "string" || b64.length === 0) {
-throw new Error("decodeSnapshot: expected a non-empty base64 string");
-}
-var json = _bytesToUtf8(_b64ToBytes(b64));
-return JSON.parse(json);
-}
-
-/* ---------- CATALOG (store is injected: {getItem,setItem,removeItem}) -------- */
-
-var NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
-
-// Validate a catalog entry name (allowed chars, length). Returns {valid,error}.
-function validateName(name) {
-if (typeof name!== "string" ||!NAME_RE.test(name)) {
-return { valid: false, error: "Invalid name — A-Z a-z 0-9 - _ only, 1-64 chars"};
-}
-return { valid: true, error: null};
-}
-
-function _readCatalog(store, key) {
-try { var raw = store.getItem(key); return raw? JSON.parse(raw): {};}
-catch (e) { return {};}
-}
-function _writeCatalog(store, key, catalog) {
-store.setItem(key, JSON.stringify(catalog));
-}
-
-// Save a document under a name. Stores {snapshot, savedAt}. Throws on bad name.
-function catalogSave(store, key, name, doc, now) {
-var v = validateName(name);
-if (!v.valid) throw new Error(v.error);
-var catalog = _readCatalog(store, key);
-catalog[name] = { snapshot: encodeSnapshot(doc), savedAt: (now == null? 0: now)};
-_writeCatalog(store, key, catalog);
-return catalog[name];
-}
-
-// Load a document by name, or null if absent.
-function catalogLoad(store, key, name) {
-var catalog = _readCatalog(store, key);
-var entry = catalog[name];
-return entry? decodeSnapshot(entry.snapshot): null;
-}
-
-// Remove a document by name. Returns true if it existed.
-function catalogRemove(store, key, name) {
-var catalog = _readCatalog(store, key);
-if (!(name in catalog)) return false;
-delete catalog[name];
-_writeCatalog(store, key, catalog);
-return true;
-}
-
-// List entry names, sorted by "name" (default) or "time" (savedAt), asc/desc.
-function catalogList(store, key, sortKey, ascending) {
-var catalog = _readCatalog(store, key);
-var names = Object.keys(catalog);
-var asc = ascending!== false;
-names.sort(function (a, b) {
-var av, bv;
-if (sortKey === "time") { av = catalog[a].savedAt || 0; bv = catalog[b].savedAt || 0;}
-else { av = a; bv = b;}
-if (av < bv) return asc? -1: 1;
-if (av > bv) return asc? 1: -1;
-// stable tiebreak by name so the order is fully deterministic
-return a < b? -1: a > b? 1: 0;
-});
-return names;
-}
-
-/* ---------- ARCHIVE (the whole catalog as one portable string) -------------- */
-
-var ARCHIVE_MAGIC = "L21X-ARCHIVE-1";
-
-// Export a whole catalog object as one portable, deterministic string.
-function archiveExport(catalog) {
-return encodeSnapshot({ magic: ARCHIVE_MAGIC, entries: catalog || {}});
-}
-
-// Import an archive string back into a catalog object. Validates the envelope
-// and every entry name; throws loudly on a malformed or foreign archive.
-function archiveImport(str) {
-var obj;
-try { obj = decodeSnapshot(str);}
-catch (e) { throw new Error("archiveImport: not a valid archive (decode failed)");}
-if (!obj || obj.magic!== ARCHIVE_MAGIC || typeof obj.entries!== "object" || obj.entries === null) {
-throw new Error("archiveImport: not an l21x archive (bad envelope)");
-}
-var names = Object.keys(obj.entries);
-for (var i = 0; i < names.length; i++) {
-if (!validateName(names[i]).valid) {
-throw new Error("archiveImport: archive contains an invalid entry name: " + names[i]);
-}
-}
-return obj.entries;
-}
-
-/* ---------- exports (browser namespace OR node require) ---------------------- */
-
-var L21X = {
-encodeSnapshot: encodeSnapshot,
-decodeSnapshot: decodeSnapshot,
-validateName: validateName,
-catalogSave: catalogSave,
-catalogLoad: catalogLoad,
-catalogRemove: catalogRemove,
-catalogList: catalogList,
-archiveExport: archiveExport,
-archiveImport: archiveImport,
-ARCHIVE_MAGIC: ARCHIVE_MAGIC
-};
-
-if (typeof module!== "undefined" && module.exports) module.exports = L21X;
-if (typeof window!== "undefined") window.L21X = L21X;
-
-/* ---------- CLI ------------------------------------------------------------- */
-
-function _cli(argv) {
-var args = argv.slice(2);
-var cmd = args[0];
-if (!cmd || cmd === "--help" || cmd === "-h") {
-process.stdout.write(
-"l21x-snapshot — portable browser document persistence\n\n" +
-" echo '<json>' | node l21x-snapshot.js encode doc (JSON) -> snapshot (base64)\n" +
-" node l21x-snapshot.js decode <base64> snapshot -> doc (JSON)\n" +
-" node l21x-snapshot.js roundtrip '<json>' prove decode(encode(x)) deep-equals x\n" +
-" node l21x-snapshot.js --help\n"
-);
-return 0;
-}
-function readStdin(cb) {
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () { cb(Buffer.concat(chunks).toString("utf8"));});
-}
-if (cmd === "encode") {
-readStdin(function (input) {
-try { process.stdout.write(encodeSnapshot(JSON.parse(input)) + "\n");}
-catch (e) { process.stderr.write("encode: invalid JSON on stdin\n"); process.exitCode = 1;}
-});
-return 0;
-}
-if (cmd === "decode") {
-if (!args[1]) { process.stderr.write("decode: need a base64 argument\n"); return 1;}
-try { process.stdout.write(JSON.stringify(decodeSnapshot(args[1])) + "\n"); return 0;}
-catch (e) { process.stderr.write("decode: " + e.message + "\n"); return 1;}
-}
-if (cmd === "roundtrip") {
-if (!args[1]) { process.stderr.write("roundtrip: need a JSON argument\n"); return 1;}
-try {
-var doc = JSON.parse(args[1]);
-var back = decodeSnapshot(encodeSnapshot(doc));
-var ok = _canonical(doc) === _canonical(back);
-process.stdout.write((ok? "OK round-trip: ": "FAIL round-trip: ") + JSON.stringify(back) + "\n");
-return ok? 0: 1;
-} catch (e) { process.stderr.write("roundtrip: " + e.message + "\n"); return 1;}
-}
-process.stderr.write("unknown command: " + cmd + " (try --help)\n");
-return 1;
-}
-
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = _cli(process.argv);
-}
-
-test_l21x-snapshot.js 190 lines on GitHub →
-#!/usr/bin/env node
-/* test_l21x-snapshot.js — proves the three verbs hold their contracts.
-
-THE ORACLES (honest proofs, not "matches a string I typed"):
-1. ROUND-TRIP: decodeSnapshot(encodeSnapshot(x)) deep-equals x, for a
-battery that includes multibyte text, nesting, arrays, and edge values.
-2. DETERMINISM: two documents that are equal-but-key-reordered encode to the
-SAME base64 string (the fidelity rule). This is what makes a snapshot
-diffable/hashable; break the key-sort and this vector fails.
-3. CATALOG: save/load/remove/list over an injected in-memory store behave,
-and list is deterministically ordered by name and by time.
-4. ARCHIVE: export then import round-trips a whole catalog, and a foreign or
-malformed archive is rejected loudly.
-
-Also mutation-bites the core so a no-op test can't pass green. Exit 0 = all
-pass; exit 1 = a failure (loud). stdlib only. */
-"use strict";
-var assert = require("assert");
-var L = require("./l21x-snapshot.js");
-
-var pass = 0, fail = 0;
-function check(name, fn) {
-try { fn(); pass++;}
-catch (e) { fail++; console.error("FAIL " + name + "\n " + (e && e.message));}
-}
-// Deep, ORDER-INDEPENDENT equality. The encoder is deterministic (it sorts
-// keys), so a round-tripped object is content-equal but may be key-reordered
-// relative to the input — which is correct. Compare by content, not by the
-// insertion order JSON.stringify happens to preserve.
-function eq(a, b) {
-if (a === b) return true;
-if (a === null || b === null || typeof a!== "object" || typeof b!== "object") return a === b;
-if (Array.isArray(a)!== Array.isArray(b)) return false;
-if (Array.isArray(a)) {
-if (a.length!== b.length) return false;
-for (var i = 0; i < a.length; i++) if (!eq(a[i], b[i])) return false;
-return true;
-}
-var ka = Object.keys(a).sort(), kb = Object.keys(b).sort();
-if (ka.length!== kb.length) return false;
-for (var j = 0; j < ka.length; j++) { if (ka[j]!== kb[j]) return false; if (!eq(a[ka[j]], b[ka[j]])) return false;}
-return true;
-}
-
-/* 1. ROUND-TRIP battery -------------------------------------------------------*/
-var vectors = [
-{},
-{ a: 1},
-{ a: 1, b: [1, 2, 3], c: { d: true, e: null}},
-[1, "two", 3.5, false, null],
-"a bare string",
-42,
-true,
-null,
-{ name: "café", emoji: "🌲🔧", cyrillic: "Привет", cjk: "日本語"}, // multibyte
-{ nested: { deep: { deeper: { x: [ { y: 1}]}}}},
-{ "keys-with-dashes_and_1": "ok", "unicode-key-café": 1}
-];
-vectors.forEach(function (v, i) {
-check("roundtrip[" + i + "]", function () {
-var back = L.decodeSnapshot(L.encodeSnapshot(v));
-assert.ok(eq(v, back), "round-trip changed the document: " + JSON.stringify(back));
-});
-});
-
-/* 1b. PINNED GOLDEN — a fixed doc must encode to this exact string, forever.
-Content round-trip alone would miss an encoding drift that still decodes
-(e.g. a base64-alphabet swap). This pins the wire format. */
-check("pinned golden snapshot is byte-stable", function () {
-var doc = { a: 1, b: "café", c: [3, 2, 1], d: { z: true, y: null}};
-var GOLDEN = "eyJhIjoxLCJiIjoiY2Fmw6kiLCJjIjpbMywyLDFdLCJkIjp7InkiOm51bGwsInoiOnRydWV9fQ==";
-assert.strictEqual(L.encodeSnapshot(doc), GOLDEN, "wire format drifted from the pinned golden");
-assert.ok(eq(L.decodeSnapshot(GOLDEN), doc), "golden does not decode back to the doc");
-});
-
-/* 2. DETERMINISM (the fidelity rule) -----------------------------------------*/
-check("determinism: key order does not change the snapshot", function () {
-var s1 = L.encodeSnapshot({ a: 1, b: 2, c: 3});
-var s2 = L.encodeSnapshot({ c: 3, b: 2, a: 1});
-assert.strictEqual(s1, s2, "equal docs with different key order encoded differently");
-});
-check("determinism: nested key order too", function () {
-var s1 = L.encodeSnapshot({ outer: { z: 1, a: 2}, arr: [ { q: 1, p: 2}]});
-var s2 = L.encodeSnapshot({ arr: [ { p: 2, q: 1}], outer: { a: 2, z: 1}});
-assert.strictEqual(s1, s2, "nested key order leaked into the snapshot");
-});
-check("determinism: same doc encodes identically twice", function () {
-var d = { x: [1, 2, { y: "café"}]};
-assert.strictEqual(L.encodeSnapshot(d), L.encodeSnapshot(d));
-});
-check("decode rejects garbage loudly", function () {
-assert.throws(function () { L.decodeSnapshot("");});
-});
-
-/* 3. CATALOG (injected in-memory store) --------------------------------------*/
-function memStore() {
-var m = {};
-return {
-getItem: function (k) { return k in m? m[k]: null;},
-setItem: function (k, v) { m[k] = v;},
-removeItem: function (k) { delete m[k];}
-};
-}
-var KEY = "cat";
-
-check("catalog save/load round-trips a document", function () {
-var s = memStore();
-L.catalogSave(s, KEY, "draft", { title: "hello", body: "café ☕"}, 100);
-var got = L.catalogLoad(s, KEY, "draft");
-assert.ok(eq(got, { title: "hello", body: "café ☕"}), "catalog changed the doc");
-});
-check("catalog load of absent name is null", function () {
-var s = memStore();
-assert.strictEqual(L.catalogLoad(s, KEY, "nope"), null);
-});
-check("catalog remove reports existence", function () {
-var s = memStore();
-L.catalogSave(s, KEY, "a", { v: 1}, 1);
-assert.strictEqual(L.catalogRemove(s, KEY, "a"), true);
-assert.strictEqual(L.catalogRemove(s, KEY, "a"), false);
-assert.strictEqual(L.catalogLoad(s, KEY, "a"), null);
-});
-check("catalog list sorts by name asc/desc deterministically", function () {
-var s = memStore();
-L.catalogSave(s, KEY, "banana", { v: 1}, 3);
-L.catalogSave(s, KEY, "apple", { v: 1}, 1);
-L.catalogSave(s, KEY, "cherry", { v: 1}, 2);
-assert.ok(eq(L.catalogList(s, KEY, "name", true), ["apple", "banana", "cherry"]));
-assert.ok(eq(L.catalogList(s, KEY, "name", false), ["cherry", "banana", "apple"]));
-});
-check("catalog list sorts by time", function () {
-var s = memStore();
-L.catalogSave(s, KEY, "banana", { v: 1}, 3);
-L.catalogSave(s, KEY, "apple", { v: 1}, 1);
-L.catalogSave(s, KEY, "cherry", { v: 1}, 2);
-assert.ok(eq(L.catalogList(s, KEY, "time", true), ["apple", "cherry", "banana"]));
-});
-check("catalog rejects invalid names", function () {
-var s = memStore();
-assert.throws(function () { L.catalogSave(s, KEY, "has space", {}, 0);});
-assert.throws(function () { L.catalogSave(s, KEY, "", {}, 0);});
-assert.throws(function () { L.catalogSave(s, KEY, "x".repeat(65), {}, 0);});
-});
-check("validateName accepts good, rejects bad", function () {
-assert.strictEqual(L.validateName("good_Name-1").valid, true);
-assert.strictEqual(L.validateName("bad name").valid, false);
-});
-
-/* 4. ARCHIVE (whole catalog as one portable string) --------------------------*/
-check("archive export/import round-trips a catalog", function () {
-var s = memStore();
-L.catalogSave(s, KEY, "one", { a: 1}, 1);
-L.catalogSave(s, KEY, "two", { b: 2, deep: { x: "café"}}, 2);
-var raw = JSON.parse(s.getItem(KEY));
-var archive = L.archiveExport(raw);
-var back = L.archiveImport(archive);
-assert.ok(eq(back, raw), "archive changed the catalog");
-});
-check("archive of empty catalog round-trips", function () {
-assert.ok(eq(L.archiveImport(L.archiveExport({})), {}));
-});
-check("archive import rejects a foreign envelope", function () {
-var foreign = L.encodeSnapshot({ magic: "SOMETHING-ELSE", entries: {}});
-assert.throws(function () { L.archiveImport(foreign);});
-});
-check("archive import rejects garbage", function () {
-assert.throws(function () { L.archiveImport("not base64 @#$");});
-});
-check("archive import rejects an invalid entry name", function () {
-var bad = L.encodeSnapshot({ magic: L.ARCHIVE_MAGIC, entries: { "bad name": { snapshot: "x", savedAt: 0}}});
-assert.throws(function () { L.archiveImport(bad);});
-});
-
-/* 5. MUTATION BITE — a no-op test cannot pass green --------------------------*/
-/* If the encoder stopped being deterministic (key-sort removed), test 2 fails.
-We ALSO directly assert the bite: prove the oracle has teeth by confirming a
-known non-deterministic encode WOULD be caught. Encode a doc, then encode a
-key-shuffled twin; require equality. If someone deletes _canonical's sort,
-these differ and the suite goes red — demonstrated here as a live guard. */
-check("mutation-bite: determinism guard has teeth", function () {
-var a = L.encodeSnapshot({ m: 1, z: 2, a: 3, k: 4});
-var b = L.encodeSnapshot({ z: 2, k: 4, a: 3, m: 1});
-assert.strictEqual(a, b, "determinism guard would not catch a key-sort regression");
-// and a genuinely different doc MUST encode differently (no trivial-pass):
-assert.notStrictEqual(a, L.encodeSnapshot({ m: 1, z: 2, a: 3, k: 5}));
-});
-
-/* ---------------------------------------------------------------------------*/
-console.log((fail === 0? "PASS": "FAIL") + " — " + pass + " passed, " + fail + " failed");
-process.exitCode = fail === 0? 0: 1;
-
-Take the whole folder →
-MIT
-Zero-dependency JavaScript (browser or Node)
+Nodes in this shard: 3 (/gifts/look-light/, /gifts/loop/, /gifts/loop21-component-factory/)
 
 ---
 
-# Skin Config Validator — a Loop MMT gift
-https://loopmmt.com/gifts/loop21-verifyskin/
+# Look Light — a Loop MMT gift
+https://loopmmt.com/gifts/look-light/
 [coverage: optional · branch: gifts]
 
-Is This User Config Safe To Apply? filter ← all gifts
+The Light Moves. ← all gifts
 
-Skin Config Validator
+Look Light
 
-Validate a user-submitted skin/theme config object — colors, fonts, numbers, CSS custom properties — against a schema you declare, BEFORE you splice it into a stylesheet. verifySkin(config, schema) type-checks every field, allowlists CSS colors and cssvar values (rejecting url(), @import, javascript:, and; {} breakouts), and returns { ok, value, errors, warnings} — value carries only the fields that passed, safe to apply. It does not mutate or coerce; it reports. No dependencies, Node or browser.
+Give it iso-sink's picture of a lot, the view's turn and the sun as sun-table writes it, and it relights every face: direct light by the angle between the face and the sun, sky light by how high the sun stands, warmer near the horizon and cooler after dark. Integers all the way, so a photograph re-makes exactly anywhere. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-It keeps 'wrong' and 'unknown' apart: a bad type/range/injection is an ERROR, an unknown field is a dropped WARNING (forward-compat), a missing optional field is silent. The `string` type is NOT stylesheet-sanitized — it type-checks and length-caps only; use `cssvar` (the type with the injection allowlist) for anything headed into a style surface. The named-color allowlist is conservative (unknown names rejected, not guessed) and the cssvar check is a safe-character GRAMMAR, not a full CSS value parser — it proves the value can't break out of a declaration, not that it is meaningful CSS. The schema is YOURS: a malformed schema throws (programmer error); only the config is treated as untrusted and reported-not-thrown.
+look-light relights an iso-picture by the sun's position; it does NOT draw the lattice (iso-sink does), frame it (porch does), cast shadows, know the weather or the season beyond the sun's place, or name a colour.
 
 Run it
 
-node loop21-verifyskin.js config.json schema.json
-test_loop21-verifyskin.js (18/18: every type path, CSS-injection rejection, unknown-field drop+warn, required-missing error, non-object config reported-not-thrown, multi-error report, 2 ratchet-refusal cases)
-Node / browser, no dependencies
+node iso-sink.js --turn 0 < lot.json > lot.svg && node look-light.js light lot.svg --turn 0 --sun 2100,18000 # a winter noon
+test_look-light.js (23/23: the contract's fills worked by hand, each turn's compass sides, the horizon, warm low sun and cool night, one gain per facing, only fills change, the clamp, every refusal, porch frames a lit picture, the CLI twice)
+JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-loop21-verifyskin.js 207 lines on GitHub →
+look-light.js 263 lines on GitHub →
 #!/usr/bin/env node
-/* loop21-verifyskin.js — a pure, dependency-free, STRICT validator for
-user-submitted "skin" config objects, before you apply them to a UI. Runs
-identically in a browser (window.LoopGifts.verifySkin) and in Node (require /
-this CLI). No DOM, no dependencies.
+// SPDX-License-Identifier: MIT
+/* look-light.js — the light stage: an iso-picture relit by the sun, in integers.
 
-WHY THIS EXISTS. A theming / skin feature lets a user hand you a small config
-object — colors, a font, a few numbers, some CSS custom properties — that you
-then splice into a stylesheet or inline style. That is untrusted input landing
-in your render surface. The usual answer is to trust it (and ship a CSS
-injection, or a broken layout from a typo'd number) or to hand-check a few
-fields and miss the rest. This validates the WHOLE object against a declared
-schema and tells you, honestly, what is wrong — before a single value is
-applied.
+WHY THIS EXISTS. The Plat's look is a chain of pure stages (form, light, weather, air, tone). iso-sink draws form:
+each face a fixed share of its colour. Nothing lit the lot, so the porch could not show the day going by. This
+stage takes iso-sink's picture (or porch's frame of it), the view's turn and the sun as sun-table writes it, and
+relights every face: direct light by the angle between the face and the sun, sky light by how high the sun is,
+warmer near the horizon, cooler after dark. Integers all the way, so a photograph re-makes exactly anywhere.
 
-WHAT "VERIFY" MEANS HERE. verifySkin does not mutate, coerce, or "fix" your
-config. It reads it against a schema and returns a verdict:
-{ ok, value, errors, warnings}
-`ok` is true only when there are zero errors. `value` is the subset of the
-input that passed (known, well-typed fields) — safe to apply. `errors` are
-hard failures (wrong type, out-of-range, a disallowed CSS value, a missing
-required field). `warnings` are soft (an unknown field that was dropped, a
-value clamped-in-spec-but-suspicious). A validator that silently drops the
-difference between "wrong" and "unknown" is lying about what it checked; this
-one keeps them apart.
+THE PICTURE. One header with a whole-number viewBox, cell groups, polygons with whole-number points and a hex fill,
+the close; nothing else (the iso-picture grammar porch reads). The answer is the same lines with each fill relit.
 
-THE SCHEMA. A plain object mapping field name -> a small type spec:
-{ type: "color"} a CSS color: #rgb / #rrggbb / #rrggbbaa /
-rgb()/rgba()/hsl()/hsla() / a named-color from
-the allowlist. No url(), no expression, no;}
-{ type: "cssvar"} a CSS custom-property VALUE, allowlisted to a
-safe grammar (letters, digits, %, #, spaces,
-commas, dots, parens for the color fns above) —
-rejects; {} < > url( javascript: and @import.
-{ type: "number", min, max} a finite number, optionally range-checked.
-{ type: "integer", min, max} a number with no fractional part.
-{ type: "enum", values:[..]}one of a fixed set of strings.
-{ type: "boolean"} true / false.
-{ type: "string", maxLen} an arbitrary string, optionally length-capped
-(NOT applied to a stylesheet without your own
-escaping — see the README edge).
-Add `required: true` to make a missing field an error (default: optional).
+THE FACE. iso-sink's faces are fixed shapes on its 2:1 grid (X = (x - y) * 8, Y = (x + y) * 4 - z * 8):
+top first edge (+8, +4), second edge (-8, +4)
+left first edge (+8, +4), second edge (0, +8h) the view's +y side
+right first edge (-8, +4), second edge (0, +8h) the view's +x side
+The turn says which compass side each looks at (rows run north to south, columns west to east):
+turn 0: left S, right E · 1: left E, right N · 2: left N, right W · 3: left W, right S.
 
-API
-verifySkin(config, schema) -> { ok, value, errors, warnings}
-`config` the untrusted object (anything; a non-object is one error).
-`schema` the field->spec map above (a non-object throws — the schema is
-YOURS, so a bad schema is a programmer error, not user input).
-`errors` / `warnings` are arrays of { field, message} (field null for
-whole-object problems). Never throws on bad `config` — that is the point;
-it reports. THROWS only on a malformed `schema`.
-
-Pure function of its inputs. Same code in a browser
-(window.LoopGifts.verifySkin) or Node (this CLI / require()).
+THE LIGHT (pencil numbers, refined at the first render a person sees):
+sun (east, north, up) = (cos alt sin az, cos alt cos az, sin alt); az clockwise from north
+direct max(0, face. sun), zero when the sun is at or below the horizon
+sky 650 per mille at alt >= 6 deg, 300 at alt <= -12 deg, straight between
+level sky + (1000 - sky) * direct
+warm 0 < alt < 15 deg: green x (1 - 0.07 w), blue x (1 - 0.18 w), w = (15 deg - alt) / 15 deg
+cool alt < 0: red x (1 - 0.30 c), green x (1 - 0.15 c), c = min(1, -alt / 12 deg)
+channel floor(fill * level * gain / 10^6), never above its input
+emissive (v1.2, D8, optional) a face that makes its own light (a lit window, a lamp) keeps its fill: it is read and
+refused like any face, but the sun does not relight it
 
 USAGE
-node loop21-verifyskin.js config.json schema.json # prints the verdict JSON
-node loop21-verifyskin.js --help
-*/
-(function (root, factory) {
-var api = factory();
-if (typeof module === "object" && module.exports) module.exports = api;
-if (typeof window!== "undefined") {
-window.LoopGifts = window.LoopGifts || {};
-window.LoopGifts.verifySkin = api.verifySkin;
+node look-light.js light PICTURE.svg --turn K --sun ALT,AZ the relit picture (centidegrees; exit 0, 2 refused)
+node look-light.js --selftest
+Library: light(picture, {turn, sun: [alt, az], normals?, emissive?}) -> {ok, svg} | {ok: false, reason}; facing(pts, turn); level(...)
+Browser: window.ForestGifts['look-light'].
+
+EDGE: look-light relights an iso-picture by the sun's position; it does NOT draw the lattice (iso-sink does), frame
+it (porch does), cast shadows, know the weather or the season beyond the sun's place, or name a colour.
+
+MIT License. No dependencies. No network, no clock, no randomness. */
+'use strict';
+
+const VERSION = 'v1.2';
+const EDGE = 'look-light relights an iso-picture by the sun\'s position; it does NOT draw the lattice (iso-sink does), '
++ 'frame it (porch does), cast shadows, know the weather or the season beyond the sun\'s place, or name a colour.';
+
+// sin of whole degrees 0..90, x10000, rounded: a literal, so every engine reads the same integers
+const SIN = [0, 175, 349, 523, 698, 872, 1045, 1219, 1392, 1564, 1736, 1908, 2079, 2250, 2419, 2588, 2756, 2924, 3090,
+3256, 3420, 3584, 3746, 3907, 4067, 4226, 4384, 4540, 4695, 4848, 5000, 5150, 5299, 5446, 5592, 5736, 5878, 6018, 6157,
+6293, 6428, 6561, 6691, 6820, 6947, 7071, 7193, 7314, 7431, 7547, 7660, 7771, 7880, 7986, 8090, 8192, 8290, 8387, 8480,
+8572, 8660, 8746, 8829, 8910, 8988, 9063, 9135, 9205, 9272, 9336, 9397, 9455, 9511, 9563, 9613, 9659, 9703, 9744, 9781,
+9816, 9848, 9877, 9903, 9925, 9945, 9962, 9976, 9986, 9994, 9998, 10000];
+
+// the pencil numbers (LL4)
+const SKY_DAY = 650, SKY_NIGHT = 300, DAY_ALT = 600, NIGHT_ALT = -1200, WARM_ALT = 1500;
+const WARM_G = 70, WARM_B = 180, COOL_R = 300, COOL_G = 150;
+
+function no(reason) { return { ok: false, reason};}
+const isInt = (v) => Number.isSafeInteger(v);
+const fdiv = (a, b) => Math.floor(a / b); // a, b safe integers, b > 0: exact here (|a| < 2^53)
+
+// sin(cd) x10000 for an angle in integer centidegrees, interpolated between whole degrees
+function sinC(cd) {
+let a = ((cd % 36000) + 36000) % 36000, sign = 1;
+if (a >= 18000) { a -= 18000; sign = -1;}
+if (a > 9000) a = 18000 - a;
+const d = fdiv(a, 100), f = a - d * 100;
+const v = d >= 90? SIN[90]: SIN[d] + fdiv((SIN[d + 1] - SIN[d]) * f, 100);
+return sign < 0 && v!== 0? -v: v; // never -0
 }
-root.__loop21VerifySkin = api;
-})(typeof globalThis!== "undefined"? globalThis: this, function () {
-"use strict";
+const cosC = (cd) => sinC(cd + 9000);
 
-// A conservative named-color allowlist — the common CSS keywords. Not
-// exhaustive by design: an unknown name is rejected, not guessed.
-var NAMED_COLORS = {
-black:1, silver:1, gray:1, grey:1, white:1, maroon:1, red:1, purple:1,
-fuchsia:1, green:1, lime:1, olive:1, yellow:1, navy:1, blue:1, teal:1,
-aqua:1, cyan:1, magenta:1, orange:1, pink:1, brown:1, gold:1, coral:1,
-salmon:1, khaki:1, violet:1, indigo:1, turquoise:1, tan:1, beige:1,
-ivory:1, crimson:1, chocolate:1, transparent:1
-};
-
-var HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-// rgb/rgba/hsl/hsla with only numbers, %, commas, spaces, dots inside.
-var COLOR_FN = /^(?:rgb|rgba|hsl|hsla)\(\s*[-0-9.%,\s\/]+\)$/;
-// A safe cssvar value: letters, digits, whitespace, and a small punctuation set.
-// Explicitly excludes; {} < > and the url(/@import/expression/javascript vectors.
-var SAFE_CSSVAR = /^[A-Za-z0-9#%.,()\-_ \/]*$/;
-var DANGER = /(url\s*\(|@import|expression\s*\(|javascript:|[;{}<>])/i;
-
-function isColor(v) {
-if (typeof v!== "string") return false;
-var s = v.trim();
-if (HEX.test(s)) return true;
-if (COLOR_FN.test(s)) return true;
-if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, s.toLowerCase())) return true;
-return false;
+// a caller's normal (v1.1, D7): whole numbers (east, north, up) scaled so a unit normal is 10,000 long; its squared
+// length must lie within 9,990^2.. 10,010^2 (a normal rounded to whole numbers is within 2 of 10,000)
+const NORMAL_UNIT = 10000, NORMAL_SQ = [9990 * 9990, 10010 * 10010];
+function normalOk(v) {
+if (!Array.isArray(v) || v.length!== 3 ||!v.every((x) => isInt(x) && Math.abs(x) <= NORMAL_UNIT)) return false;
+const sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+return sq >= NORMAL_SQ[0] && sq <= NORMAL_SQ[1];
 }
-function isSafeCssVar(v) {
-if (typeof v!== "string") return false;
-if (DANGER.test(v)) return false;
-return SAFE_CSSVAR.test(v);
-}
+// the compass side a left or right face looks at, by turn; normals as (east, north, up)
+const SIDES = { S: [0, -1, 0], E: [1, 0, 0], N: [0, 1, 0], W: [-1, 0, 0], up: [0, 0, 1]};
+const BY_TURN = [{ left: 'S', right: 'E'}, { left: 'E', right: 'N'}, { left: 'N', right: 'W'}, { left: 'W', right: 'S'}];
 
-function verifySkin(config, schema) {
-if (schema === null || typeof schema!== "object" || Array.isArray(schema))
-throw new Error("loop21-verifyskin: schema must be a plain object of field specs");
-
-var errors = [], warnings = [], value = {};
-
-if (config === null || typeof config!== "object" || Array.isArray(config)) {
-errors.push({ field: null, message: "config must be a plain object"});
-return { ok: false, value: {}, errors: errors, warnings: warnings};
-}
-
-var schemaFields = Object.keys(schema);
-
-// 1. unknown fields -> dropped, warned (not an error: forward-compat)
-Object.keys(config).forEach(function (k) {
-if (schemaFields.indexOf(k) === -1)
-warnings.push({ field: k, message: "unknown field dropped (not in schema)"});
-});
-
-// 2. each schema field
-schemaFields.forEach(function (field) {
-var spec = schema[field];
-if (spec === null || typeof spec!== "object")
-throw new Error("loop21-verifyskin: schema field '" + field + "' has a non-object spec");
-var present = Object.prototype.hasOwnProperty.call(config, field);
-var v = config[field];
-
-if (!present) {
-if (spec.required) errors.push({ field: field, message: "required field missing"});
-return;
+// facing(pts, turn) -> 'up' | 'N' | 'E' | 'S' | 'W' | null: the face's world facing from its own shape (LL2)
+function facing(pts, turn) {
+if (!Array.isArray(pts) || pts.length!== 4 ||!isInt(turn) || turn < 0 || turn > 3) return null;
+const d01 = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]], d12 = [pts[2][0] - pts[1][0], pts[2][1] - pts[1][1]];
+const d23 = [pts[3][0] - pts[2][0], pts[3][1] - pts[2][1]];
+// three edges decide a quadrilateral: the fourth closes it (the four always sum to zero), so it is not checked
+if (d01[0] === 8 && d01[1] === 4 && d12[0] === -8 && d12[1] === 4 && d23[0] === -8 && d23[1] === -4) return 'up';
+const down = d12[0] === 0 && d12[1] > 0 && d12[1] % 8 === 0 && d23[0] === -d01[0] && d23[1] === -d01[1];
+if (down && d01[0] === 8 && d01[1] === 4) return BY_TURN[turn].left;
+if (down && d01[0] === -8 && d01[1] === 4) return BY_TURN[turn].right;
+return null;
 }
 
-switch (spec.type) {
-case "color":
-if (isColor(v)) value[field] = v;
-else errors.push({ field: field, message: "not a valid/allowlisted CSS color"});
-break;
-case "cssvar":
-if (isSafeCssVar(v)) value[field] = v;
-else errors.push({ field: field, message: "cssvar value contains a disallowed character or vector"});
-break;
-case "number":
-if (typeof v!== "number" ||!isFinite(v)) { errors.push({ field: field, message: "not a finite number"}); break;}
-if (typeof spec.min === "number" && v < spec.min) { errors.push({ field: field, message: "below min " + spec.min}); break;}
-if (typeof spec.max === "number" && v > spec.max) { errors.push({ field: field, message: "above max " + spec.max}); break;}
-value[field] = v;
-break;
-case "integer":
-if (typeof v!== "number" ||!isFinite(v) || Math.floor(v)!== v) { errors.push({ field: field, message: "not an integer"}); break;}
-if (typeof spec.min === "number" && v < spec.min) { errors.push({ field: field, message: "below min " + spec.min}); break;}
-if (typeof spec.max === "number" && v > spec.max) { errors.push({ field: field, message: "above max " + spec.max}); break;}
-value[field] = v;
-break;
-case "enum":
-if (!Array.isArray(spec.values)) throw new Error("loop21-verifyskin: enum field '" + field + "' needs a values array");
-if (spec.values.indexOf(v)!== -1) value[field] = v;
-else errors.push({ field: field, message: "not one of the allowed values"});
-break;
-case "boolean":
-if (typeof v === "boolean") value[field] = v;
-else errors.push({ field: field, message: "not a boolean"});
-break;
-case "string":
-if (typeof v!== "string") { errors.push({ field: field, message: "not a string"}); break;}
-if (typeof spec.maxLen === "number" && v.length > spec.maxLen) { errors.push({ field: field, message: "exceeds maxLen " + spec.maxLen}); break;}
-value[field] = v;
-break;
-default:
-throw new Error("loop21-verifyskin: unknown spec type '" + spec.type + "' for field '" + field + "'");
+// level(side, alt, az) -> [r, g, b] gains per million (level x tint), for a face facing `side` under the sun (LL4)
+function level(side, alt, az) { return levelOf(SIDES[side], 1, alt, az);}
+// levelOf(n, unit, alt, az): the same for a face whose normal is n, a whole-number (east, north, up) vector of length
+// `unit` (1 for the compass sides, NORMAL_UNIT for a normal the caller gives, v1.1 D7): direct = floor(n. sun / unit)
+function levelOf(n, unit, alt, az) {
+const ca = cosC(alt), sa = sinC(alt); // x10000
+const sun = [fdiv(ca * sinC(az), 10000), fdiv(ca * cosC(az), 10000), sa]; // x10000
+let direct = 0;
+if (alt > 0) { direct = fdiv(n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2], unit); if (direct < 0) direct = 0;}
+let sky;
+if (alt >= DAY_ALT) sky = SKY_DAY;
+else if (alt <= NIGHT_ALT) sky = SKY_NIGHT;
+else sky = SKY_NIGHT + fdiv((SKY_DAY - SKY_NIGHT) * (alt - NIGHT_ALT), DAY_ALT - NIGHT_ALT);
+const lv = sky * 10000 + (1000 - sky) * direct; // per mille x10000
+let gr = 1000, gg = 1000, gb = 1000; // per mille
+if (alt > 0 && alt < WARM_ALT) {
+const w = fdiv((WARM_ALT - alt) * 1000, WARM_ALT);
+gg = 1000 - fdiv(WARM_G * w, 1000); gb = 1000 - fdiv(WARM_B * w, 1000);
+} else if (alt < 0) {
+const c = alt <= NIGHT_ALT? 1000: fdiv(-alt * 1000, -NIGHT_ALT);
+gr = 1000 - fdiv(COOL_R * c, 1000); gg = 1000 - fdiv(COOL_G * c, 1000);
 }
-});
-
-return { ok: errors.length === 0, value: value, errors: errors, warnings: warnings};
+return [gr, gg, gb].map((g) => fdiv(lv * g, 10000)); // per million
 }
 
-return { verifySkin: verifySkin, isColor: isColor, isSafeCssVar: isSafeCssVar};
-});
+/* >>> gift-block iso-picture · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* iso-picture: the grammar of iso-sink's picture, read strictly (lifted from plat-camera's readSvg, S01.1135, owed
+plat-camera-adopts-iso-picture). A picture is one header line with a whole-number viewBox whose width and height
+equal the header's own, then <g data-cell="r,c"> groups holding <polygon points="x,y..." fill="#rrggbb"/> lines
+with whole-number points, then </svg> and one newline. Nothing else is a picture: no text, image, script, link,
+sound, animation or foreign object can be carried by one, so a frame that reads here carries no prompt, badge,
+counter, modal or sound cue. ipRead(text) -> {vx, vy, vw, vh, polys: [{pts, rgb}], body: [lines after the header]}
+or null; ipHead(vx, vy, vw, vh) -> the one header line for that viewBox. Every identifier is prefixed (IP_, ip).
+Tenants: porch (the first), plat-camera (S01.1135, its own reader stamped back). */
+const IP_HEAD = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="(-?\d+) (-?\d+) (\d+) (\d+)" width="(\d+)" height="(\d+)" shape-rendering="crispEdges">$/;
+const IP_POLY = /^<polygon points="([^"]+)" fill="#([0-9a-f]{6})"\/>$/;
+const IP_GROUP = /^<g data-cell="\d+,\d+">$/;
+function ipRead(text) {
+if (typeof text!== 'string' ||!text.endsWith('</svg>\n')) return null;
+const lines = text.slice(0, -1).split('\n');
+const h = IP_HEAD.exec(lines[0]);
+if (!h || lines[lines.length - 1]!== '</svg>') return null;
+const [vx, vy, vw, vh, w, ht] = h.slice(1).map(Number);
+if (![vx, vy, vw, vh, w, ht].every(Number.isSafeInteger)) return null; // a rounded header would shift the picture
+if (vw!== w || vh!== ht || vw < 1 || vh < 1) return null;
+const polys = [];
+let open = false;
+for (const line of lines.slice(1, -1)) {
+if (IP_GROUP.test(line)) { if (open) return null; open = true; continue;}
+if (line === '</g>') { if (!open) return null; open = false; continue;}
+const m = IP_POLY.exec(line);
+if (!m ||!open) return null;
+const pts = m[1].split(' ').map((p) => p.split(','));
+if (pts.length < 3 || pts.some((p) => p.length!== 2 ||!p.every((x) => /^-?\d+$/.test(x)))) return null;
+const P = pts.map((p) => [Number(p[0]), Number(p[1])]);
+if (P.some((p) =>!p.every(Number.isSafeInteger))) return null;
+polys.push({ pts: P, rgb: [0, 2, 4].map((i) => parseInt(m[2].slice(i, i + 2), 16))});
+}
+if (open) return null;
+return { vx, vy, vw, vh, polys, body: lines.slice(1)};
+}
+function ipHead(vx, vy, vw, vh) {
+return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vx} ${vy} ${vw} ${vh}" width="${vw}" height="${vh}" shape-rendering="crispEdges">`;
+}
+/* <<< gift-block iso-picture <<< */
 
-// ---- CLI (Node only) ------------------------------------------------------
-if (typeof require!== "undefined" && typeof module!== "undefined" && require.main === module) {
-var api = (typeof globalThis!== "undefined"? globalThis: this).__loop21VerifySkin;
-var args = process.argv.slice(2);
-if (!args.length || args.indexOf("--help")!== -1) {
-process.stdout.write(
-"loop21-verifyskin — strict, zero-dep validator for user skin config\n" +
-" node loop21-verifyskin.js config.json schema.json print the verdict JSON\n" +
-" node loop21-verifyskin.js --help\n"
-);
-process.exit(0);
+// light(picture, {turn, sun, normals}) -> {ok, svg} | {ok: false, reason}: the picture read by the house's iso-picture
+// block, each polygon's fill relit by its face's facing, every other byte kept. `normals` (v1.1, D7, optional): one entry
+// per polygon in order, null (the face is told by its shape, as in v1) or the face's own normal (NORMAL_UNIT long), so a
+// picture with sloped faces (a draped lot, a pitched roof) is lit by each face's tilt. `emissive` (v1.2, D8, optional):
+// one boolean per polygon in order; a true face makes its own light (a lit window), so it is read and refused like any
+// face but keeps the fill it was given; without it the answer is v1.1's byte for byte
+function light(picture, opts) {
+opts = opts || {};
+const turn = opts.turn === undefined? 0: opts.turn, sun = opts.sun;
+if (!isInt(turn) || turn < 0 || turn > 3) return no('turn-not-0-to-3');
+if (!Array.isArray(sun) || sun.length!== 2 ||!isInt(sun[0]) ||!isInt(sun[1]) || sun[0] < -9000 || sun[0] > 9000 ||
+sun[1] < 0 || sun[1] >= 36000) return no('sun-not-sun-table');
+const pic = ipRead(picture);
+if (pic === null) return no('picture-not-iso');
+const normals = opts.normals === undefined? null: opts.normals;
+if (normals!== null &&!Array.isArray(normals)) return no('normals-not-list');
+if (normals!== null && normals.length!== pic.polys.length) return no('normals-count');
+if (normals!== null) for (let i = 0; i < normals.length; i++) if (normals[i]!== null &&!normalOk(normals[i])) return Object.assign(no('normal-bad'), { at: i});
+const emissive = opts.emissive === undefined? null: opts.emissive;
+if (emissive!== null &&!Array.isArray(emissive)) return no('emissive-not-list');
+if (emissive!== null && emissive.length!== pic.polys.length) return no('emissive-count');
+if (emissive!== null) for (let i = 0; i < emissive.length; i++) if (emissive[i]!== true && emissive[i]!== false) return Object.assign(no('emissive-bad'), { at: i});
+const head = picture.slice(0, picture.indexOf('\n'));
+const gains = {}, out = [head];
+let k = 0;
+for (const line of pic.body) {
+if (!line.startsWith('<polygon ')) { out.push(line); continue;}
+const nv = normals === null? null: normals[k];
+const glow = emissive!== null && emissive[k];
+const p = pic.polys[k++];
+let g;
+if (nv!== null) { // a given normal: the face's own tilt, whatever its outline
+const key = nv.join(',');
+g = gains[key] || (gains[key] = levelOf(nv, NORMAL_UNIT, sun[0], sun[1]));
+} else {
+const side = facing(p.pts, turn);
+if (side === null) return no('face-not-iso');
+g = gains[side] || (gains[side] = level(side, sun[0], sun[1]));
 }
-try {
-var fs = require("fs");
-if (args.length < 2) throw new Error("need a config.json and a schema.json");
-var config = JSON.parse(fs.readFileSync(args[0], "utf8"));
-var schema = JSON.parse(fs.readFileSync(args[1], "utf8"));
-var res = api.verifySkin(config, schema);
-process.stdout.write(JSON.stringify(res, null, 2) + "\n");
-process.exit(res.ok? 0: 2); // nonzero when the config is rejected
-} catch (e) {
-var msg = e && e.message? e.message: String(e);
-if (msg.indexOf("loop21-verifyskin:")!== 0) msg = "loop21-verifyskin: " + msg;
-process.stderr.write(msg + "\n");
-process.exit(1);
+if (glow) { out.push(line); continue;} // D8: a face that makes its own light keeps its fill
+// a gain never passes 10^6 (sky + its share of direct is at most 1000 per mille, every tint at most 1000), so no
+// channel passes its input and none passes 255
+const hex = p.rgb.map((v, i) => fdiv(v * g[i], 1000000).toString(16).padStart(2, '0')).join('');
+out.push(line.replace(/fill="#[0-9a-f]{6}"\/>$/, 'fill="#' + hex + '"/>'));
 }
+return { ok: true, svg: out.join('\n') + '\n'};
 }
 
-test_loop21-verifyskin.js 174 lines on GitHub →
+function selftest(log) {
+log = log || ((s) => console.log(s));
+const pic = (fill, pts) => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges">\n'
++ '<g data-cell="0,0">\n<polygon points="' + pts + '" fill="#' + fill + '"/>\n</g>\n</svg>\n';
+const TOP = '0,0 8,4 0,8 -8,4', LEFT = '-8,4 0,8 0,16 -8,12', RIGHT = '8,4 0,8 0,16 8,12';
+const fill = (r) => (r.ok? /fill="#([0-9a-f]{6})"/.exec(r.svg)[1]: r.reason);
+const cases = [
+['a top under a high noon sun keeps nearly all its colour', fill(light(pic('c8c8c8', TOP), { sun: [9000, 18000]})), 'c8c8c8'],
+['a top at midnight is dark and blue', fill(light(pic('c8c8c8', TOP), { sun: [-3000, 0]})), '2a333c'],
+['turn 0: a left face looks south, lit by a southern sun', facing([[-8, 4], [0, 8], [0, 16], [-8, 12]], 0), 'S'],
+['turn 1: a right face looks north', facing([[8, 4], [0, 8], [0, 16], [8, 12]], 1), 'N'],
+['a face turned from the sun gets sky light only', fill(light(pic('c8c8c8', RIGHT), { sun: [4500, 27000]})), '828282'],
+['a picture with a script in it is refused', light('<svg><script/></svg>\n', { sun: [0, 0]}).reason, 'picture-not-iso'],
+['v1.1: a top given its upward normal lights as a top', fill(light(pic('c8c8c8', TOP), { sun: [9000, 18000], normals: [[0, 0, 10000]]})), 'c8c8c8'],
+['v1.2: an emissive face keeps its fill at midnight', fill(light(pic('e8c060', LEFT), { sun: [-3000, 0], emissive: [true]})), 'e8c060'],
+];
+let bad = 0;
+for (const [name, got, want] of cases) { const ok = got === want; if (!ok) bad++; log((ok? 'PASS ': 'FAIL ') + name + (ok? '': ' — got ' + got));}
+log('look-light selftest: ' + (cases.length - bad) + '/' + cases.length);
+return bad? 1: 0;
+}
+
+function main(argv) {
+if (argv[0] === '--selftest') return selftest();
+const i = argv.indexOf('--turn'), j = argv.indexOf('--sun'), q = argv.indexOf('--normals'), m = argv.indexOf('--emissive');
+if (argv[0]!== 'light' || argv.length!== 6 + (q < 0? 0: 2) + (m < 0? 0: 2) || i < 0 || j < 0) {
+process.stderr.write('usage: node look-light.js light PICTURE.svg --turn K --sun ALT,AZ [--normals NORMALS.json] [--emissive EMISSIVE.json] · --selftest\n'); return 2;
+}
+let normals, emissive;
+if (q >= 0) {
+try { normals = JSON.parse(require('fs').readFileSync(argv[q + 1], 'utf8'));} catch (e) { process.stderr.write('look-light: normals: ' + e.message + '\n'); return 2;}
+}
+if (m >= 0) {
+try { emissive = JSON.parse(require('fs').readFileSync(argv[m + 1], 'utf8'));} catch (e) { process.stderr.write('look-light: emissive: ' + e.message + '\n'); return 2;}
+}
+let text;
+try { text = require('fs').readFileSync(argv[1], 'utf8');} catch (e) { process.stderr.write('look-light: ' + e.message + '\n'); return 2;}
+const sun = argv[j + 1].split(',').map(Number), turn = Number(argv[i + 1]);
+const o = { turn, sun};
+if (normals!== undefined) o.normals = normals;
+if (emissive!== undefined) o.emissive = emissive;
+const r = light(text, o);
+if (!r.ok) { process.stderr.write('look-light: ' + r.reason + '\n'); return 2;}
+process.stdout.write(r.svg);
+return 0;
+}
+
+const api = { VERSION, EDGE, SIN, NORMAL_UNIT, light, facing, level, levelOf, sinC, cosC};
+if (typeof module!== 'undefined' && module.exports) module.exports = api;
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['look-light'] = api;}
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+
+test_look-light.js 148 lines on GitHub →
 #!/usr/bin/env node
-/* test_loop21-verifyskin.js — known-answer battery for loop21-verifyskin.
+// SPDX-License-Identifier: MIT
+// test_look-light.js — look-light's battery: each test's name is the behaviour it claims.
+'use strict';
+const assert = require('assert'), path = require('path'), cp = require('child_process'), fs = require('fs'), os = require('os');
+const L = require(path.join(__dirname, 'look-light.js'));
+let n = 0, bad = 0;
+function t(name, fn) { n++; try { fn();} catch (e) { bad++; console.log('FAIL ' + name + ' — ' + e.message);}}
 
-The oracle is OUT OF BAND: every expected verdict below is a literal fact
-written by hand, never the output of a second validator. Each case constructs
-a config + schema whose correct { ok, value, errors, warnings} is known by
-construction.
+const HEAD = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges">';
+const pic = (polys) => HEAD + '\n<g data-cell="0,0">\n' + polys.map(([pts, f]) => '<polygon points="' + pts + '" fill="#' + f + '"/>').join('\n') + '\n</g>\n</svg>\n';
+const TOP = '0,0 8,4 0,8 -8,4', LEFT = '-8,4 0,8 0,16 -8,12', RIGHT = '8,4 0,8 0,16 8,12', TALL = '-8,4 0,8 0,32 -8,28';
+const fills = (r) => [...r.svg.matchAll(/fill="#([0-9a-f]{6})"/g)].map((m) => m[1]);
+const lit = (polys, turn, sun) => { const r = L.light(pic(polys), { turn, sun}); assert.ok(r.ok, r.reason); return fills(r);};
 
-Run: node test_loop21-verifyskin.js (exit 0 = all pass)
-*/
-"use strict";
-var assert = require("assert");
-var { verifySkin, isColor, isSafeCssVar} = require("./loop21-verifyskin.js");
-
-var pass = 0, fail = 0;
-function ok(name, fn) {
-try { fn(); pass++; console.log(" ok " + name);}
-catch (e) { fail++; console.log(" FAIL " + name + " — " + e.message);}
-}
-
-// ---- 1. a fully-valid config passes, value echoes the typed fields --------
-ok("1 valid config -> ok:true, value carries typed fields", function () {
-var schema = {
-bg: { type: "color"},
-accent: { type: "color"},
-radius: { type: "integer", min: 0, max: 32},
-opacity: { type: "number", min: 0, max: 1},
-theme: { type: "enum", values: ["light", "dark"]},
-dense: { type: "boolean"}
-};
-var config = { bg: "#101820", accent: "gold", radius: 8, opacity: 0.9, theme: "dark", dense: true};
-var r = verifySkin(config, schema);
-assert.strictEqual(r.ok, true); // ORACLE
-assert.strictEqual(r.errors.length, 0);
-assert.deepStrictEqual(r.value, config); // all fields passed
+t('a top under a sun straight overhead keeps its colour', () => assert.deepStrictEqual(lit([[TOP, 'c8c8c8']], 0, [9000, 0]), ['c8c8c8']));
+t('a top at deep night is dark and cool (sky 30%, red x0.70, green x0.85)', () => assert.deepStrictEqual(lit([[TOP, 'c8c8c8']], 0, [-3000, 0]), ['2a333c']));
+t('a face turned away from the sun gets sky light only (65% by day)', () => assert.deepStrictEqual(lit([[RIGHT, 'c8c8c8']], 0, [4500, 27000]), ['828282']));
+t('a face looking at a 45-degree sun gets sky plus cos 45 of the rest', () => assert.deepStrictEqual(lit([[RIGHT, 'c8c8c8']], 3, [4500, 18000]), ['b3b3b3']));
+t('a fill is floored, never rounded (190.62 is 190)', () => assert.deepStrictEqual(lit([[LEFT, 'c8c8c8']], 0, [3000, 18000]), ['bebebe']));
+t('at turn 0 a left face looks south and a right face east', () => {
+assert.strictEqual(L.facing([[-8, 4], [0, 8], [0, 16], [-8, 12]], 0), 'S');
+assert.strictEqual(L.facing([[8, 4], [0, 8], [0, 16], [8, 12]], 0), 'E');
 });
+t('each turn rotates both side faces a quarter clockwise', () => {
+const left = [[-8, 4], [0, 8], [0, 16], [-8, 12]], right = [[8, 4], [0, 8], [0, 16], [8, 12]];
+assert.deepStrictEqual([0, 1, 2, 3].map((k) => L.facing(left, k)), ['S', 'E', 'N', 'W']);
+assert.deepStrictEqual([0, 1, 2, 3].map((k) => L.facing(right, k)), ['E', 'N', 'W', 'S']);
+});
+t('a top faces up at every turn', () => assert.deepStrictEqual([0, 1, 2, 3].map((k) => L.facing([[0, 0], [8, 4], [0, 8], [-8, 4]], k)), ['up', 'up', 'up', 'up']));
+t('a taller side face is still a side face', () => assert.strictEqual(L.facing([[-8, 4], [0, 8], [0, 32], [-8, 28]], 0), 'S'));
+t('a polygon that is not one of iso-sink\'s faces is refused (a skewed top or side, a triangle)', () => {
+for (const bad of ['0,0 8,4 0,9 -8,4', '0,0 8,4 0,8 -8,3', '-8,4 0,8 0,16 -8,11', '-8,4 0,8 0,12 -8,8', '0,0 8,4 0,8'])
+assert.strictEqual(L.light(pic([[bad, 'c8c8c8']]), { sun: [0, 0]}).reason, 'face-not-iso', bad);
+});
+t('a sun at the horizon lights nothing directly', () => assert.deepStrictEqual(lit([[RIGHT, 'c8c8c8']], 0, [0, 9000]), lit([[RIGHT, 'c8c8c8']], 0, [0, 27000])));
+t('a low sun warms: blue falls more than green', () => {
+const [f] = lit([[TOP, 'c8c8c8']], 0, [300, 18000]); const r = parseInt(f.slice(0, 2), 16), g = parseInt(f.slice(2, 4), 16), b = parseInt(f.slice(4), 16);
+assert.ok(r > g && g > b, f);
+});
+t('after sunset the light cools: blue keeps most, red least', () => {
+const [f] = lit([[TOP, 'c8c8c8']], 0, [-600, 0]); const r = parseInt(f.slice(0, 2), 16), g = parseInt(f.slice(2, 4), 16), b = parseInt(f.slice(4), 16);
+assert.ok(b > g && g > r, f);
+});
+t('faces facing one way relight in one proportion (one gain per facing)', () => {
+const out = lit([[LEFT, '808080'], [TALL, '808080'], [RIGHT, '808080']], 0, [3000, 18000]);
+assert.strictEqual(out[0], out[1]);
+});
+t('nothing but fills changes: every other byte comes back as it went', () => {
+const p = pic([[TOP, '6f9a4f'], [LEFT, '72573b'], [RIGHT, 'b8574a']]), r = L.light(p, { turn: 2, sun: [1200, 9000]});
+assert.strictEqual(r.svg.replace(/fill="#[0-9a-f]{6}"/g, ''), p.replace(/fill="#[0-9a-f]{6}"/g, ''));
+});
+t('no channel goes past 255', () => assert.deepStrictEqual(lit([[TOP, 'ffffff']], 0, [9000, 0]), ['ffffff']));
+t('a turn outside 0..3 is refused', () => assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 4, sun: [0, 0]}).reason, 'turn-not-0-to-3'));
+t('a sun outside sun-table\'s range is refused', () => {
+for (const s of [[9001, 0], [0, 36000], [0, -1], [1.5, 0], [0], null]) assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { sun: s}).reason, 'sun-not-sun-table');
+});
+t('a picture carrying anything but polygons is refused', () => {
+for (const bad of ['<svg><script/></svg>\n', HEAD + '\n<text>hi</text>\n</svg>\n', pic([[TOP, 'c8c8c8']]).replace('</g>', '<image href="x"/>\n</g>'), 42])
+assert.strictEqual(L.light(bad, { sun: [0, 0]}).reason, 'picture-not-iso');
+});
+t('the sine table is exact at whole degrees and odd about zero', () => {
+assert.strictEqual(L.sinC(3000), 5000); assert.strictEqual(L.sinC(-3000), -5000); assert.strictEqual(L.sinC(9000), 10000);
+assert.strictEqual(L.cosC(0), 10000); assert.strictEqual(L.sinC(18000), 0); assert.strictEqual(L.sinC(27000), -10000);
+});
+t('a relit picture is still a picture porch can frame (the grammar is kept)', () => {
+const P = require(path.join(__dirname, '..', 'porch', 'porch.js'));
+const I = require(path.join(__dirname, '..', 'iso-sink', 'iso-sink.js'));
+const lat = { v: 1, side: 3, z: [0, 6], ground: [[1, 2, 1], [2, 3, 2], [1, 2, 1]], solids: []};
+const raw = I.svg(JSON.stringify(lat), { turn: 0}).svg, r = L.light(raw, { turn: 0, sun: [2000, 15000]});
+const f = P.frame(r.svg, { side: 3, z: [0, 6]}, 's');
+assert.ok(f.ok, f.reason);
+});
+t('the CLI relights a file and runs twice to the same bytes', () => {
+const f = path.join(os.tmpdir(), 'look-light-' + process.pid + '.svg');
+fs.writeFileSync(f, pic([[TOP, 'c8c8c8'], [LEFT, 'c8c8c8']]));
+const run = () => cp.spawnSync('node', [path.join(__dirname, 'look-light.js'), 'light', f, '--turn', '1', '--sun', '2500,10000'], { encoding: 'utf8'});
+const a = run(), b = run(); fs.unlinkSync(f);
+assert.strictEqual(a.status, 0); assert.strictEqual(a.stdout, b.stdout); assert.ok(a.stdout.startsWith('<svg '));
+});
+// v1.1 (D7): a face given its own normal is lit by its tilt, whatever its outline; worked by hand from LL4 at a sun 45
+// degrees up in the south (sun = (0, -7071, 7071) x10000): a 45-degree south slope (0, -7071, 7071) gets direct 9,999,
+// level 650 + 350 x 0.9999, gain 999,965: grey 200 -> 199 (c7); a top there gets 179 (b3); the slope facing north, sky only
+const S45 = [4500, 18000], SLOPE_S = [0, -7071, 7071], SLOPE_N = [0, 7071, 7071], UP = [0, 0, 10000];
+const litN = (polys, turn, sun, normals) => { const r = L.light(pic(polys), { turn, sun, normals}); assert.ok(r.ok, r.reason); return fills(r);};
+t('v1.1: a 45-degree slope facing the sun is lit by its normal, brighter than a top or a wall under the same sun', () =>
+assert.deepStrictEqual(litN([[TOP, 'c8c8c8'], [TOP, 'c8c8c8'], [LEFT, 'c8c8c8'], [TOP, 'c8c8c8']], 0, S45, [SLOPE_S, null, null, SLOPE_N]), ['c7c7c7', 'b3b3b3', 'b3b3b3', '828282']));
+t('v1.1: a slope facing away from the sun gets sky light only', () => assert.deepStrictEqual(litN([[TOP, 'c8c8c8']], 0, S45, [SLOPE_N]), ['828282']));
+t('v1.1: an outline that is none of iso-sink\'s shapes is lit when it carries a normal, and refused when it does not', () => {
+assert.deepStrictEqual(litN([['0,0 8,4 0,8', 'c8c8c8']], 0, S45, [UP]), ['b3b3b3']);
+assert.strictEqual(L.light(pic([['0,0 8,4 0,8', 'c8c8c8']]), { turn: 0, sun: S45}).reason, 'face-not-iso');
+assert.strictEqual(L.light(pic([['0,0 8,4 0,8', 'c8c8c8']]), { turn: 0, sun: S45, normals: [null]}).reason, 'face-not-iso');
+});
+t('v1.1: a null normal is the v1 reading, byte for byte', () => {
+const polys = [[TOP, 'c8c8c8'], [LEFT, 'a0b0c0'], [RIGHT, '304050']];
+assert.strictEqual(L.light(pic(polys), { turn: 2, sun: [2500, 10000], normals: [null, null, null]}).svg, L.light(pic(polys), { turn: 2, sun: [2500, 10000]}).svg);
+});
+t('v1.1: normals that are not a list, the wrong count, or not a unit normal are refused, at their place', () => {
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: S45, normals: 'up'}).reason, 'normals-not-list');
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: S45, normals: [UP, UP]}).reason, 'normals-count');
+const r = L.light(pic([[TOP, 'c8c8c8'], [TOP, 'c8c8c8']]), { turn: 0, sun: S45, normals: [UP, [0, 0, 5000]]});
+assert.strictEqual(r.reason, 'normal-bad'); assert.strictEqual(r.at, 1);
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: S45, normals: [[0, 0, 10011]]}).reason, 'normal-bad');
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: S45, normals: [[0, 0, 10000.5]]}).reason, 'normal-bad');
+});
+t('v1.1: the CLI reads normals from a file and gives the library\'s bytes', () => {
+const f = path.join(os.tmpdir(), 'look-light-n-' + process.pid + '.svg'), g = f.replace('.svg', '.json');
+fs.writeFileSync(f, pic([[TOP, 'c8c8c8'], [TOP, 'c8c8c8']])); fs.writeFileSync(g, JSON.stringify([SLOPE_S, null]));
+const a = cp.spawnSync('node', [path.join(__dirname, 'look-light.js'), 'light', f, '--turn', '0', '--sun', '4500,18000', '--normals', g], { encoding: 'utf8'});
+fs.unlinkSync(f); fs.unlinkSync(g);
+assert.strictEqual(a.status, 0, a.stderr); assert.strictEqual(a.stdout, L.light(pic([[TOP, 'c8c8c8'], [TOP, 'c8c8c8']]), { turn: 0, sun: S45, normals: [SLOPE_S, null]}).svg);
+});
+// v1.2, D8: a face that makes its own light (a lit window) keeps its fill; it is read and refused like any face
+const NIGHT = [-3000, 0], NOON = [9000, 0];
+const litE = (polys, turn, sun, emissive, normals) => { const r = L.light(pic(polys), { turn, sun, emissive, normals}); assert.ok(r.ok, r.reason); return fills(r);};
+t('v1.2: an emissive face keeps its fill at deep night while the face beside it goes dark and cool', () =>
+assert.deepStrictEqual(litE([[LEFT, 'e8c060'], [LEFT, 'c8c8c8']], 0, NIGHT, [true, false]), ['e8c060', '2a333c']));
+t('v1.2: an emissive face keeps its fill at noon too (it is not lit, it lights)', () =>
+assert.deepStrictEqual(litE([[RIGHT, '262a2e']], 0, NOON, [true]), ['262a2e']));
+t('v1.2: all-false emissive is the v1.1 reading, byte for byte, with and without normals', () => {
+const polys = [[TOP, 'c8c8c8'], [LEFT, 'a0b0c0'], [RIGHT, '304050']];
+assert.strictEqual(L.light(pic(polys), { turn: 1, sun: [1200, 25000], emissive: [false, false, false]}).svg, L.light(pic(polys), { turn: 1, sun: [1200, 25000]}).svg);
+assert.strictEqual(L.light(pic(polys), { turn: 1, sun: S45, normals: [UP, null, null], emissive: [false, false, false]}).svg,
+L.light(pic(polys), { turn: 1, sun: S45, normals: [UP, null, null]}).svg);
+});
+t('v1.2: an emissive face is still read as a face: an outline that is no iso-sink shape is refused, emissive or not', () =>
+assert.strictEqual(L.light(pic([['0,0 8,4 0,8', 'e8c060']]), { turn: 0, sun: NIGHT, emissive: [true]}).reason, 'face-not-iso'));
+t('v1.2: emissive that is not a list, the wrong count, or not true/false is refused, at its place', () => {
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: NIGHT, emissive: 'yes'}).reason, 'emissive-not-list');
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: NIGHT, emissive: [true, false]}).reason, 'emissive-count');
+const r = L.light(pic([[TOP, 'c8c8c8'], [TOP, 'c8c8c8']]), { turn: 0, sun: NIGHT, emissive: [false, 1]});
+assert.strictEqual(r.reason, 'emissive-bad'); assert.strictEqual(r.at, 1);
+assert.strictEqual(L.light(pic([[TOP, 'c8c8c8']]), { turn: 0, sun: NIGHT, emissive: [null]}).reason, 'emissive-bad');
+});
+t('v1.2: the CLI reads emissive from a file, beside normals, and gives the library\'s bytes', () => {
+const f = path.join(os.tmpdir(), 'look-light-e-' + process.pid + '.svg'), g = f.replace('.svg', '.n.json'), h = f.replace('.svg', '.e.json');
+const polys = [[TOP, 'c8c8c8'], [LEFT, 'e8c060']];
+fs.writeFileSync(f, pic(polys)); fs.writeFileSync(g, JSON.stringify([SLOPE_S, null])); fs.writeFileSync(h, JSON.stringify([false, true]));
+const a = cp.spawnSync('node', [path.join(__dirname, 'look-light.js'), 'light', f, '--turn', '0', '--sun', '-3000,0', '--normals', g, '--emissive', h], { encoding: 'utf8'});
+const b = cp.spawnSync('node', [path.join(__dirname, 'look-light.js'), 'light', f, '--turn', '0', '--sun', '-3000,0', '--emissive', h], { encoding: 'utf8'});
+fs.unlinkSync(f); fs.unlinkSync(g); fs.unlinkSync(h);
+assert.strictEqual(a.status, 0, a.stderr); assert.strictEqual(a.stdout, L.light(pic(polys), { turn: 0, sun: NIGHT, normals: [SLOPE_S, null], emissive: [false, true]}).svg);
+assert.strictEqual(b.status, 0, b.stderr); assert.strictEqual(b.stdout, L.light(pic(polys), { turn: 0, sun: NIGHT, emissive: [false, true]}).svg);
+});
+t('the edge is printed in the source', () => assert.ok(fs.readFileSync(path.join(__dirname, 'look-light.js'), 'utf8').includes(L.EDGE.slice(0, 60))));
 
-// ---- 2. hex-color forms all accepted ------------------------------------
-ok("2 #rgb / #rrggbb / #rrggbbaa colors accepted", function () {
-["#fff", "#ffffff", "#ffffffff", "#1A2b3C"].forEach(function (c) {
-assert.strictEqual(isColor(c), true, c); // ORACLE
-});
-});
-
-// ---- 3. rgb()/rgba()/hsl() color functions accepted ---------------------
-ok("3 rgb/rgba/hsl functions accepted", function () {
-["rgb(10, 20, 30)", "rgba(0,0,0,0.5)", "hsl(210, 50%, 40%)"].forEach(function (c) {
-assert.strictEqual(isColor(c), true, c); // ORACLE
-});
-});
-
-// ---- 4. CSS injection in a color is rejected ----------------------------
-ok("4 injection color 'red;} body{...' rejected", function () {
-assert.strictEqual(isColor("red;} body{display:none}"), false); // ORACLE
-var r = verifySkin({ bg: "red;} body{}"}, { bg: { type: "color"}});
-assert.strictEqual(r.ok, false);
-assert.strictEqual(r.errors[0].field, "bg");
-});
-
-// ---- 5. url() and javascript: rejected as cssvar ------------------------
-ok("5 cssvar url()/javascript:/@import rejected", function () {
-assert.strictEqual(isSafeCssVar("url(evil.png)"), false); // ORACLE
-assert.strictEqual(isSafeCssVar("javascript:alert(1)"), false);
-assert.strictEqual(isSafeCssVar("@import 'x'"), false);
-assert.strictEqual(isSafeCssVar("a; color: red"), false); // semicolon
-});
-
-// ---- 6. a benign cssvar value accepted ----------------------------------
-ok("6 benign cssvar 'clamp(1rem, 2vw, 2rem)'-ish accepted", function () {
-assert.strictEqual(isSafeCssVar("1.5 2px 10%"), true); // ORACLE
-assert.strictEqual(isSafeCssVar("rgba(0,0,0,0.2)"), true);
-var r = verifySkin({ shadow: "0 1px 3px"}, { shadow: { type: "cssvar"}});
-assert.strictEqual(r.ok, true);
-assert.strictEqual(r.value.shadow, "0 1px 3px");
-});
-
-// ---- 7. number range enforced -------------------------------------------
-ok("7 number out of range is an error", function () {
-var schema = { opacity: { type: "number", min: 0, max: 1}};
-assert.strictEqual(verifySkin({ opacity: 1.5}, schema).ok, false); // ORACLE above max
-assert.strictEqual(verifySkin({ opacity: -0.1}, schema).ok, false); // below min
-assert.strictEqual(verifySkin({ opacity: 0.4}, schema).ok, true); // in range
-});
-
-// ---- 8. integer rejects a fractional value ------------------------------
-ok("8 integer field rejects 8.5", function () {
-var schema = { radius: { type: "integer"}};
-assert.strictEqual(verifySkin({ radius: 8.5}, schema).ok, false); // ORACLE
-assert.strictEqual(verifySkin({ radius: 8}, schema).ok, true);
-});
-
-// ---- 9. enum enforces the allowed set -----------------------------------
-ok("9 enum rejects an off-list value", function () {
-var schema = { theme: { type: "enum", values: ["light", "dark"]}};
-assert.strictEqual(verifySkin({ theme: "neon"}, schema).ok, false); // ORACLE
-assert.strictEqual(verifySkin({ theme: "light"}, schema).ok, true);
-});
-
-// ---- 10. boolean type-checked -------------------------------------------
-ok("10 boolean field rejects the string 'true'", function () {
-var schema = { dense: { type: "boolean"}};
-assert.strictEqual(verifySkin({ dense: "true"}, schema).ok, false); // ORACLE: string!= bool
-assert.strictEqual(verifySkin({ dense: false}, schema).ok, true);
-});
-
-// ---- 11. unknown field -> dropped + warned, NOT an error ----------------
-ok("11 unknown field dropped with a warning, ok stays true", function () {
-var schema = { bg: { type: "color"}};
-var r = verifySkin({ bg: "#000", evilField: "x"}, schema);
-assert.strictEqual(r.ok, true); // ORACLE: unknown!= error
-assert.strictEqual(r.warnings.length, 1);
-assert.strictEqual(r.warnings[0].field, "evilField");
-assert.strictEqual("evilField" in r.value, false); // dropped from safe value
-});
-
-// ---- 12. required field missing -> error --------------------------------
-ok("12 required-but-missing field is an error", function () {
-var schema = { bg: { type: "color", required: true}};
-var r = verifySkin({}, schema);
-assert.strictEqual(r.ok, false); // ORACLE
-assert.strictEqual(r.errors[0].message, "required field missing");
-});
-
-// ---- 13. optional missing field is silent -------------------------------
-ok("13 optional missing field is neither error nor warning", function () {
-var schema = { bg: { type: "color"}};
-var r = verifySkin({}, schema);
-assert.strictEqual(r.ok, true); // ORACLE
-assert.strictEqual(r.errors.length, 0);
-assert.strictEqual(r.warnings.length, 0);
-});
-
-// ---- 14. non-object config -> one whole-object error, never throws ------
-ok("14 non-object config reported, not thrown", function () {
-["a string", 42, null, [1, 2]].forEach(function (bad) {
-var r = verifySkin(bad, { bg: { type: "color"}});
-assert.strictEqual(r.ok, false); // ORACLE
-assert.strictEqual(r.errors[0].field, null);
-});
-});
-
-// ---- 15. multiple errors all reported (not just the first) --------------
-ok("15 several bad fields all reported", function () {
-var schema = {
-bg: { type: "color"},
-radius: { type: "integer"},
-theme: { type: "enum", values: ["a"]}
-};
-var r = verifySkin({ bg: "not-a-color", radius: 1.2, theme: "z"}, schema);
-assert.strictEqual(r.ok, false);
-assert.strictEqual(r.errors.length, 3); // ORACLE: all three
-});
-
-// ---- 16. RATCHET: bad schema (non-object) throws ------------------------
-ok("16 ratchet: non-object schema throws", function () {
-assert.throws(function () { verifySkin({}, "not a schema");}, /schema must be/); // ORACLE
-});
-
-// ---- 17. RATCHET: unknown spec type throws ------------------------------
-ok("17 ratchet: unknown spec type throws (programmer error)", function () {
-assert.throws(function () { verifySkin({ x: 1}, { x: { type: "widget"}});}, /unknown spec type/);
-});
-
-// ---- 18. value carries ONLY passing fields (a rejected field is absent) --
-ok("18 rejected field absent from value, valid sibling present", function () {
-var schema = { good: { type: "color"}, bad: { type: "integer"}};
-var r = verifySkin({ good: "#abc", bad: 1.5}, schema);
-assert.strictEqual(r.ok, false);
-assert.strictEqual(r.value.good, "#abc"); // ORACLE: good survives
-assert.strictEqual("bad" in r.value, false); // bad excluded
-});
-
-console.log("\nloop21-verifyskin: " + pass + " passed, " + fail + " failed");
-process.exit(fail? 1: 0);
+console.log('look-light battery: ' + (n - bad) + '/' + n);
+process.exitCode = bad? 1: 0;
 
 Take the whole folder →
 MIT
-Node / browser, no dependencies
+JavaScript, zero dependencies, deterministic
+
+---
+
+# loop — a Loop MMT gift
+https://loopmmt.com/gifts/loop/
+[coverage: optional · branch: gifts]
+
+Bounded Feedback Loop loop ← all gifts
+
+loop
+
+Feed a small JSONL tool its own output, a bounded number of times — with a record of every pass. loop is the third way to compose: in a line (|), side by side (fanout and junction), and back into itself. It refuses a tool that can't take its own output (a source, a sink, or a fold that isn't closed under its own I/O), refuses a loop with no bound, can stop the moment a pass stops changing anything, and writes one ledger row per pass. Loop life-fold four times and you get exactly life-fold --steps 4.
+
+The honest edge
+
+loop runs the command you give it, as often as you allow — it is exactly as safe as that command and does not sandbox it; its check proves the stage can be fed its own output and the loop is bounded, never that the records really fit, that the loop converges, or that the answer is right.
+
+Run it
+
+python3 loop.py run --stage life:fold:'node life-fold.js' --closed --max-passes 4 < glider.jsonl
+test_loop.py (21/21, mutation-bitten: 6/6 killed; life-fold --steps N as the oracle)
+Python 3, standard library only
+
+The code — every file that ships
+
+loop.py 270 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""loop — feed a small JSONL tool's output back into its own input, a bounded number of times, with a record.
+
+You have a little JSON-lines tool whose output has the same shape as its input — a Game of Life step, a smoothing
+pass, a "tidy this list once more" filter. A shell pipe can run it twice (`A | A`), or ten times if you type it ten
+times. What the shell won't do: run it N times from one command, stop early when the output stops changing, refuse a
+tool that can't be fed its own output, and hand you a receipt of every pass. `loop` does that. It is the loop around a
+stage — the feedback arrow — and nothing more.
+
+WHAT IT DOES, in order:
+1. Check first. A stage can be looped only if it accepts the records it emits: a `transform`, a `filter`, or a
+`fold` you declare closed under its own I/O (`--closed`; e.g. life-fold, whose next generation has the same shape
+as the last). A `source` or a `sink` can never be looped. The bound is required: 1 <= --max-passes <= 1,000,000.
+A loop that does not check is refused at the desk (exit 3) before a single pass runs.
+2. Run the stage on your input (stdin, or --input). Its output becomes the next pass's input — exactly one pass of
+delay, which is what makes a loop a computation and not an equation.
+3. Stop when the bound is reached, or — with `--until fixed` — as soon as a pass returns its own input byte for byte
+(a fixed point: nothing left to change).
+4. Record every pass to an append-only ledger (JSON-lines): trace id, pass number, bytes in, bytes out, the sha256 of
+the output, the stage's exit code and a verdict; then one summary row saying why it stopped.
+5. Fail clean. If a pass exits non-zero, `loop` stops, records that pass as failed, prints nothing on stdout, and
+exits 5 naming the pass. No later pass runs on a broken input.
+
+THE MODEL. The same five port-verbs every composition gift here uses (`typecheck`, `declare`, `conductor`):
+source, transform, filter, fold, sink. A loop takes on its stage's verb — a loop around a transform is a transform, a
+loop around a closed fold is a fold — so it drops into any pipeline that stage could join. It is not a new kind of
+thing; it is the feedback arrow (↻) around one that already exists.
+
+DETERMINISM. `loop` adds nothing that varies: no clock, no random id, no timestamp in the ledger. The trace id is
+derived from the stage, the bound, the stop rule and the input bytes unless you pass --trace, so the same loop on the
+same input writes the same ledger rows, byte for byte. If your stage is deterministic, the whole loop is.
+
+HONEST CEILING. loop runs the command you give it, as often as you allow — it is exactly as safe as that command and
+does not sandbox it. Its check is the TYPE-level gate (the stage can be fed its own output) and the bound; it does not
+prove the records really fit, that the loop converges, or that the answer is right. `--until fixed` stops on an exact
+byte repeat only; a loop that cycles (a blinker) never repeats its own input and runs to the bound, which loop
+reports (exit 6) rather than hides.
+
+No dependencies beyond the Python standard library. MIT licensed.
+
+USAGE
+loop verbs
+Print the five port-verbs and whether each can be looped (JSON-lines).
+
+loop check --stage life:fold:'node life-fold.js' --closed --max-passes 200
+Decide the loop WITHOUT running it. Exit 0 if it can be looped, 3 if not, 4 if the verb is undeclared.
+
+loop run --stage life:fold:'node life-fold.js' --closed --max-passes 200 [--until passes|fixed]
+[--input FILE] [--ledger FILE] [--trace ID]
+Check, then run up to --max-passes passes. stdout is the last pass's output. Appends one row per pass and one
+summary row to --ledger (default: loop.ledger.jsonl).
+
+loop replay --ledger FILE --trace TRACE_ID
+Print every row for a trace id, in pass order (JSON-lines).
+
+EXIT CODES
+0 ok (can loop / ran to its stop rule / replayed)
+2 usage error (bad arguments, unreadable file, unknown trace on replay)
+3 the loop does not check — not run (a source or sink, an unclosed fold, or a missing or out-of-range bound)
+4 the stage's port-verb is undeclared or not one of the five
+5 a pass failed at runtime (the loop stopped; the ledger names the pass)
+6 --until fixed was asked for and the bound was reached first (the output of the last pass is still printed)
+"""
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+PORT_VERBS = {
+"source": "nothing -> JSONL (emits; no meaningful stdin)",
+"transform": "JSONL -> JSONL (record in, record out)",
+"filter": "JSONL -> JSONL' (record in, subset out; output type <= input)",
+"fold": "JSONL -> JSONL_agg (records in, an aggregate/narrower record out)",
+"sink": "JSONL -> nothing (terminal side effect, no pipeable stdout)",
+}
+MAX_PASSES_CEILING = 1_000_000
+UNTIL = ("passes", "fixed")
+
+def loopable(verb, closed):
+"""-> (ok, reason). A stage can be fed its own output only if it accepts what it emits."""
+if verb not in PORT_VERBS:
+raise ValueError("port_verb '%s' is not one of the five (%s) — cannot decide"
+% (verb, ", ".join(sorted(PORT_VERBS))))
+if verb == "source":
+return False, "a source takes no input, so its output has nowhere to go back to"
+if verb == "sink":
+return False, "a sink emits nothing, so there is nothing to feed back"
+if verb == "fold" and not closed:
+return False, ("a fold narrows its input to an aggregate; loop it only if it is closed under its own I/O "
+"(declare --closed, as life-fold is)")
+return True, ""
+
+def check_bound(max_passes):
+"""-> (ok, reason). The bound is mandatory and finite."""
+if max_passes is None:
+return False, "--max-passes is required: an unbounded loop is refused"
+if not isinstance(max_passes, int) or max_passes < 1 or max_passes > MAX_PASSES_CEILING:
+return False, "--max-passes must be an integer from 1 to %d" % MAX_PASSES_CEILING
+return True, ""
+
+def parse_stage(token):
+"""slug:verb:cmd (cmd shell-split) -> (slug, verb, argv). The same token form conductor uses."""
+parts = token.split(":", 2)
+if len(parts) < 2 or not parts[0] or not parts[1]:
+raise ValueError("a stage is slug:verb:cmd, got %r" % token)
+slug, verb = parts[0], parts[1]
+argv = shlex.split(parts[2]) if len(parts) == 3 and parts[2].strip() else []
+return slug, verb, argv
+
+def sha256(buf):
+return hashlib.sha256(buf).hexdigest()
+
+def derive_trace(slug, verb, argv, max_passes, until, data):
+"""A trace id that is a pure function of the loop and its input — no clock, no randomness."""
+key = json.dumps([slug, verb, argv, max_passes, until, sha256(data)], separators=(",", ":"))
+return "loop-" + sha256(key.encode("utf-8"))[:16]
+
+def emit(handle, row):
+handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+handle.flush()
+
+def run_loop(slug, verb, argv, max_passes, until, data, ledger_path, trace):
+"""Run the loop. -> (exit_code, final_output_bytes_or_None, stopped)."""
+with open(ledger_path, "a", encoding="utf-8") as ledger:
+current = data
+for n in range(1, max_passes + 1):
+try:
+proc = subprocess.run(argv, input=current, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+except OSError as exc:
+emit(ledger, {"trace": trace, "kind": "pass", "pass": n, "slug": slug, "bytes_in": len(current),
+"bytes_out": 0, "sha256_out": None, "exit": None, "verdict": "failed",
+"error": "could not start the stage: %s" % exc.strerror})
+emit(ledger, {"trace": trace, "kind": "summary", "passes": n, "stopped": "failed",
+"sha256_out": None})
+sys.stderr.write("loop: pass %d failed to start (%s)\n" % (n, exc.strerror))
+return 5, None, "failed"
+out = proc.stdout
+if proc.returncode!= 0:
+emit(ledger, {"trace": trace, "kind": "pass", "pass": n, "slug": slug, "bytes_in": len(current),
+"bytes_out": len(out), "sha256_out": sha256(out), "exit": proc.returncode,
+"verdict": "failed"})
+emit(ledger, {"trace": trace, "kind": "summary", "passes": n, "stopped": "failed",
+"sha256_out": None})
+sys.stderr.write("loop: pass %d of '%s' exited %d — stopped\n" % (n, slug, proc.returncode))
+return 5, None, "failed"
+fixed = out == current
+emit(ledger, {"trace": trace, "kind": "pass", "pass": n, "slug": slug, "bytes_in": len(current),
+"bytes_out": len(out), "sha256_out": sha256(out), "exit": 0,
+"verdict": "fixed" if fixed else "ok"})
+current = out
+if until == "fixed" and fixed:
+emit(ledger, {"trace": trace, "kind": "summary", "passes": n, "stopped": "fixed",
+"sha256_out": sha256(current)})
+return 0, current, "fixed"
+stopped = "bound"
+emit(ledger, {"trace": trace, "kind": "summary", "passes": max_passes, "stopped": stopped,
+"sha256_out": sha256(current)})
+return (6 if until == "fixed" else 0), current, stopped
+
+def replay(ledger_path, trace):
+rows = []
+with open(ledger_path, encoding="utf-8") as handle:
+for line in handle:
+line = line.strip()
+if not line:
+continue
+row = json.loads(line)
+if row.get("trace") == trace:
+rows.append(row)
+return rows
+
+def main(argv=None):
+parser = argparse.ArgumentParser(prog="loop", description="feed a JSONL stage its own output, bounded, with a record")
+sub = parser.add_subparsers(dest="verb", required=True)
+sub.add_parser("verbs")
+for name in ("check", "run"):
+sp = sub.add_parser(name)
+sp.add_argument("--stage", required=True, help="slug:verb:cmd")
+sp.add_argument("--closed", action="store_true", help="the fold is closed under its own I/O")
+sp.add_argument("--max-passes", type=int, default=None)
+sp.add_argument("--until", choices=UNTIL, default="passes")
+if name == "run":
+sp.add_argument("--input")
+sp.add_argument("--ledger", default="loop.ledger.jsonl")
+sp.add_argument("--trace")
+rp = sub.add_parser("replay")
+rp.add_argument("--ledger", required=True)
+rp.add_argument("--trace", required=True)
+try:
+args = parser.parse_args(argv)
+except SystemExit as exc:
+return 2 if exc.code not in (0, None) else 0
+
+if args.verb == "verbs":
+for verb in ("source", "transform", "filter", "fold", "sink"):
+can = verb in ("transform", "filter")
+note = "loopable" if can else ("loopable only with --closed" if verb == "fold" else "never loopable")
+print(json.dumps({"port_verb": verb, "contract": PORT_VERBS[verb], "loop": note},
+separators=(",", ":")))
+return 0
+
+if args.verb == "replay":
+if not os.path.isfile(args.ledger):
+sys.stderr.write("loop: no ledger at %s\n" % args.ledger)
+return 2
+rows = replay(args.ledger, args.trace)
+if not rows:
+sys.stderr.write("loop: no rows for trace %s\n" % args.trace)
+return 2
+for row in rows:
+print(json.dumps(row, sort_keys=True, separators=(",", ":")))
+return 0
+
+try:
+slug, verb, cmd = parse_stage(args.stage)
+ok, why = loopable(verb, args.closed)
+except ValueError as exc:
+sys.stderr.write("loop: %s\n" % exc)
+return 4 if "port_verb" in str(exc) else 2
+if not ok:
+sys.stderr.write("loop: '%s' cannot be looped — %s\n" % (slug, why))
+return 3
+ok, why = check_bound(args.max_passes)
+if not ok:
+sys.stderr.write("loop: %s\n" % why)
+return 3
+if args.verb == "check":
+print(json.dumps({"slug": slug, "port_verb": verb, "loop_port_verb": verb, "max_passes": args.max_passes,
+"until": args.until, "loopable": True}, sort_keys=True, separators=(",", ":")))
+return 0
+
+if not cmd:
+sys.stderr.write("loop: stage '%s' has no command to run\n" % slug)
+return 2
+try:
+if args.input:
+with open(args.input, "rb") as handle:
+data = handle.read()
+else:
+data = sys.stdin.buffer.read()
+except OSError as exc:
+sys.stderr.write("loop: cannot read input (%s)\n" % exc.strerror)
+return 2
+trace = args.trace or derive_trace(slug, verb, cmd, args.max_passes, args.until, data)
+try:
+code, out, _stopped = run_loop(slug, verb, cmd, args.max_passes, args.until, data, args.ledger, trace)
+except OSError as exc:
+sys.stderr.write("loop: cannot write the ledger (%s)\n" % exc.strerror)
+return 2
+if out is not None:
+sys.stdout.buffer.write(out)
+sys.stdout.flush()
+return code
+
+if __name__ == "__main__":
+sys.exit(main())
+
+test_loop.py 212 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""test_loop.py — the loop gift's battery. Standard library only.
+
+Each test name is the behavior sentence. The life-fold cases use an independent implementation as the oracle
+(life-fold --steps N), so loop is checked against something it did not write. They need `node`; without it they are
+reported as skipped by name, never silently passed.
+
+Run: python3 test_loop.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOOP = os.path.join(HERE, "loop.py")
+LIFE = os.path.normpath(os.path.join(HERE, "..", "life-fold", "life-fold.js"))
+NODE = shutil.which("node")
+GLIDER = b"[0,1]\n[1,2]\n[2,0]\n[2,1]\n[2,2]\n"
+BLINKER = b"[0,0]\n[1,0]\n[2,0]\n"
+BLOCK = b"[0,0]\n[0,1]\n[1,0]\n[1,1]\n"
+# A deterministic transform written in Python so the core battery needs nothing but Python: each record's "n" goes up
+# by one, until it reaches 3 and stays there (so the loop has a fixed point to find).
+STEP = [sys.executable, "-c",
+"import sys,json\n"
+"for l in sys.stdin:\n"
+" l=l.strip()\n"
+" if l:\n"
+" r=json.loads(l); r['n']=min(r['n']+1,3); print(json.dumps(r,sort_keys=True))"]
+
+def run(*args, data=b"", cwd=None):
+proc = subprocess.run([sys.executable, LOOP, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+cwd=cwd)
+return proc.returncode, proc.stdout, proc.stderr
+
+def stage(slug, verb, argv):
+return "%s:%s:%s" % (slug, verb, " ".join(_quote(a) for a in argv))
+
+def _quote(arg):
+import shlex
+return shlex.quote(arg)
+
+class Loop(unittest.TestCase):
+def setUp(self):
+self.dir = tempfile.mkdtemp()
+self.ledger = os.path.join(self.dir, "ledger.jsonl")
+
+def tearDown(self):
+shutil.rmtree(self.dir)
+
+def rows(self, trace=None):
+with open(self.ledger, encoding="utf-8") as handle:
+rows = [json.loads(l) for l in handle if l.strip()]
+return [r for r in rows if trace is None or r["trace"] == trace]
+
+# --- the check: what may be looped, and the bound -------------------------------------------------------
+def test_verbs_names_the_five_and_which_can_loop(self):
+code, out, _ = run("verbs")
+rows = [json.loads(l) for l in out.decode().splitlines()]
+self.assertEqual(code, 0)
+self.assertEqual([r["port_verb"] for r in rows], ["source", "transform", "filter", "fold", "sink"])
+self.assertEqual(rows[1]["loop"], "loopable")
+self.assertEqual(rows[3]["loop"], "loopable only with --closed")
+self.assertEqual(rows[0]["loop"], "never loopable")
+
+def test_a_transform_with_a_bound_checks(self):
+code, out, _ = run("check", "--stage", stage("step", "transform", STEP), "--max-passes", "5")
+self.assertEqual(code, 0)
+self.assertTrue(json.loads(out)["loopable"])
+
+def test_a_loop_takes_on_its_stages_verb(self):
+_, out, _ = run("check", "--stage", stage("step", "filter", STEP), "--max-passes", "2")
+self.assertEqual(json.loads(out)["loop_port_verb"], "filter")
+
+def test_a_loop_with_no_bound_is_refused(self):
+code, _, err = run("check", "--stage", stage("step", "transform", STEP))
+self.assertEqual(code, 3)
+self.assertIn(b"unbounded", err)
+
+def test_a_zero_or_oversized_bound_is_refused(self):
+for bad in ("0", "-1", "1000001"):
+code, _, _ = run("check", "--stage", stage("step", "transform", STEP), "--max-passes", bad)
+self.assertEqual(code, 3, bad)
+
+def test_a_source_or_sink_can_never_be_looped(self):
+for verb in ("source", "sink"):
+code, _, _ = run("check", "--stage", stage("x", verb, ["cat"]), "--max-passes", "3")
+self.assertEqual(code, 3, verb)
+
+def test_a_fold_is_refused_unless_declared_closed(self):
+code, _, _ = run("check", "--stage", stage("f", "fold", ["cat"]), "--max-passes", "3")
+self.assertEqual(code, 3)
+code, _, _ = run("check", "--stage", stage("f", "fold", ["cat"]), "--max-passes", "3", "--closed")
+self.assertEqual(code, 0)
+
+def test_an_undeclared_verb_is_exit_4(self):
+code, _, _ = run("check", "--stage", stage("x", "mangle", ["cat"]), "--max-passes", "3")
+self.assertEqual(code, 4)
+
+def test_a_refused_loop_runs_no_pass(self):
+code, _, _ = run("run", "--stage", stage("x", "sink", STEP), "--max-passes", "3", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+self.assertEqual(code, 3)
+self.assertFalse(os.path.exists(self.ledger))
+
+# --- the run: passes, stop rules, the record ------------------------------------------------------------
+def test_each_pass_feeds_the_last_output_back_in(self):
+code, out, _ = run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "2",
+"--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 0)
+self.assertEqual(json.loads(out), {"n": 2})
+
+def test_until_fixed_stops_on_the_first_pass_that_repeats_its_input(self):
+code, out, _ = run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "50",
+"--until", "fixed", "--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 0)
+self.assertEqual(json.loads(out), {"n": 3})
+summary = self.rows()[-1]
+self.assertEqual((summary["stopped"], summary["passes"]), ("fixed", 4))
+
+def test_until_fixed_that_hits_the_bound_says_so_with_exit_6(self):
+code, out, _ = run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "2",
+"--until", "fixed", "--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 6)
+self.assertEqual(json.loads(out), {"n": 2})
+self.assertEqual(self.rows()[-1]["stopped"], "bound")
+
+def test_every_pass_is_a_row_and_one_summary_closes_the_run(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "3", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+rows = self.rows()
+self.assertEqual([r["kind"] for r in rows], ["pass", "pass", "pass", "summary"])
+self.assertEqual([r["pass"] for r in rows[:3]], [1, 2, 3])
+self.assertTrue(all(r["verdict"] == "ok" for r in rows[:3]))
+
+def test_a_failing_pass_stops_the_loop_prints_nothing_and_names_the_pass(self):
+code, out, err = run("run", "--stage", stage("bad", "transform", [sys.executable, "-c", "raise SystemExit(7)"]),
+"--max-passes", "5", "--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 5)
+self.assertEqual(out, b"")
+self.assertIn(b"pass 1", err)
+rows = self.rows()
+self.assertEqual([r["kind"] for r in rows], ["pass", "summary"])
+self.assertEqual((rows[0]["verdict"], rows[0]["exit"], rows[1]["stopped"]), ("failed", 7, "failed"))
+
+def test_replay_returns_a_traces_rows_in_pass_order(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "2", "--ledger", self.ledger,
+"--trace", "t-1", data=b'{"n":0}\n')
+code, out, _ = run("replay", "--ledger", self.ledger, "--trace", "t-1")
+rows = [json.loads(l) for l in out.decode().splitlines()]
+self.assertEqual(code, 0)
+self.assertEqual([r.get("pass") for r in rows], [1, 2, None])
+
+def test_replay_of_an_unknown_trace_is_a_usage_error(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "1", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+code, _, _ = run("replay", "--ledger", self.ledger, "--trace", "nope")
+self.assertEqual(code, 2)
+
+# --- determinism ----------------------------------------------------------------------------------------
+def test_the_same_loop_on_the_same_input_writes_byte_identical_rows(self):
+other = os.path.join(self.dir, "other.jsonl")
+for path in (self.ledger, other):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "3", "--ledger", path,
+data=b'{"n":0}\n')
+with open(self.ledger, "rb") as a, open(other, "rb") as b:
+self.assertEqual(a.read(), b.read())
+
+def test_a_different_input_gets_a_different_trace(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "1", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "1", "--ledger", self.ledger,
+data=b'{"n":1}\n')
+self.assertEqual(len({r["trace"] for r in self.rows()}), 2)
+
+# --- the oracle: an independent implementation ----------------------------------------------------------
+@unittest.skipUnless(NODE and os.path.isfile(LIFE), "needs node and the life-fold gift beside this one (../life-fold/life-fold.js)")
+def test_looping_life_fold_n_times_equals_life_fold_steps_n(self):
+for n in (1, 2, 4, 17):
+code, out, _ = run("run", "--stage", stage("life", "fold", [NODE, LIFE]), "--closed",
+"--max-passes", str(n), "--ledger", self.ledger, data=GLIDER)
+want = subprocess.run([NODE, LIFE, "--steps", str(n)], input=GLIDER, stdout=subprocess.PIPE).stdout
+self.assertEqual((code, out), (0, want), "n=%d" % n)
+
+@unittest.skipUnless(NODE and os.path.isfile(LIFE), "needs node and the life-fold gift beside this one (../life-fold/life-fold.js)")
+def test_a_still_life_is_a_fixed_point_on_the_first_pass(self):
+code, out, _ = run("run", "--stage", stage("life", "fold", [NODE, LIFE]), "--closed", "--max-passes", "10",
+"--until", "fixed", "--ledger", self.ledger, data=BLOCK)
+self.assertEqual((code, out), (0, BLOCK))
+self.assertEqual(self.rows()[-1]["passes"], 1)
+
+@unittest.skipUnless(NODE and os.path.isfile(LIFE), "needs node and the life-fold gift beside this one (../life-fold/life-fold.js)")
+def test_a_blinker_never_repeats_its_input_so_until_fixed_runs_to_the_bound(self):
+code, _, _ = run("run", "--stage", stage("life", "fold", [NODE, LIFE]), "--closed", "--max-passes", "10",
+"--until", "fixed", "--ledger", self.ledger, data=BLINKER)
+self.assertEqual(code, 6)
+
+if __name__ == "__main__":
+result = unittest.main(exit=False, verbosity=1).result
+skipped = [str(t[0]).split(" ")[0] for t in result.skipped]
+if skipped:
+sys.stderr.write("SKIPPED (named, not passed): %s\n" % ", ".join(skipped))
+sys.exit(0 if result.wasSuccessful() else 1)
+
+Take the whole folder →
+MIT
+Python 3, standard library only
+
+---
+
+# loop21:component-factory — a Loop MMT gift
+https://loopmmt.com/gifts/loop21-component-factory/
+[coverage: optional · branch: gifts]
+
+Logic Components as Composable Data source ← all gifts
+
+loop21:component-factory
+
+A factory for small logic components — a counter, a toggle, a clamp, an accumulator, a pattern-matcher — emitted not as live objects but as fully-specified JSONL specs one per line, so each component travels: you can pipe it, store it, diff it, hash it, or feed it to any consumer that knows the five built-in kinds. It is a source in the composition algebra (nothing in, JSONL out): the front door to a small, closed catalog of primitives. Every requested component is validated against its kind's parameter schema before a spec is emitted, so a missing required parameter, a bad type, or an out-of-range value is a reported error, never a silently emitted spec a downstream tool will choke on. Auto-generated names use a seeded counter, so --seed yields byte-identical JSONL on any machine, forever.
+
+The honest edge
+
+The factory declares components; it does not run them. An emitted spec is a validated description, not a live object — turning a spec into behavior is the consumer's job, and this tool makes no claim about whether any downstream runner implements a kind correctly. It guarantees the spec is well-formed and catalog-valid, not that anyone honors it.
+
+Run it
+
+python3 loop21-component-factory.py --demo
+test_loop21-component-factory.py (28 checks / 17 tests, mutation-bitten, pinned golden sha256 of a seeded batch)
+Python standard library only, deterministic under --seed, headless
+
+The code — every file that ships
+
+loop21-component-factory.py 408 lines on GitHub →
+#!/usr/bin/env python3
+"""loop21-component-factory — declare small logic components as composable data.
+
+A *source* in the composition algebra (∅ → JSONL): you name the logic
+primitives you want — a counter, a toggle, a clamp, an accumulator, a
+pattern-matcher — give each a small config, and the factory emits one
+fully-specified component **spec** per line of JSONL. Nothing is executed
+here; the factory's job is to *declare* components as portable data that a
+downstream transform, fold, or runner consumes.
+
+spec = {"component": "<kind>", "name": "<id>", "params": {...},
+"port": "transform"|"filter"|..., "spec_version": 1}
+
+WHY IT'S A FACTORY, NOT A LIBRARY
+
+A library hands you a function bound to the process that imported it. This
+hands you a *description* of a component — kind, name, parameters, and the
+composition port it fills — as a line of JSON. That description travels: you
+can pipe it, store it, diff it, hash it, or feed it to any consumer that
+knows the five built-in kinds. The factory is the front door to a small,
+closed catalog of logic primitives, emitted as a stream.
+
+WHY IT'S HONEST
+
+- **A closed, named catalog.** Five component kinds ship: `counter`,
+`toggle`, `clamp`, `accumulator`, `pattern-match`. Each has a declared
+parameter schema and a declared composition port. Ask for a kind that
+isn't in the catalog and the factory refuses loudly (it never emits a
+spec it can't stand behind).
+
+- **Deterministic by construction.** The emitted stream is a pure function
+of the requested specs. Auto-generated names use a seeded, reproducible
+counter, so `--seed 42` yields byte-identical JSONL on any machine,
+forever. Keys are sorted; there is no wall-clock, no RNG that isn't
+seeded, nothing that drifts between runs.
+
+- **Validated at the door.** Every requested component is checked against
+its kind's parameter schema *before* a spec is emitted. A missing
+required parameter, an out-of-range value, or an unknown parameter is a
+reported error (to stderr, non-zero exit) — never a silently emitted
+spec that a downstream consumer will choke on.
+
+- **The spec is the whole contract.** A consumer needs nothing from this
+tool but the JSONL. The `spec_version` field pins the shape so a consumer
+can reject a spec it doesn't understand rather than mis-read it.
+
+THE HONEST EDGE
+
+The factory *declares* components; it does not *run* them. An emitted spec
+is a validated description, not a live object — turning a spec into behavior
+is the consumer's job, and this tool makes no claim about whether any
+downstream runner implements a kind correctly. It guarantees the spec is
+well-formed and catalog-valid, not that anyone honors it.
+
+USAGE
+# one component from a kind + inline params
+python3 loop21-component-factory.py --make counter:start=0,step=2
+
+# several at once, one JSONL line each
+python3 loop21-component-factory.py \
+--make counter:start=0 --make toggle:initial=false \
+--make clamp:lo=0,hi=100
+
+# read a batch request from a JSON file ([{kind,name,params},...])
+python3 loop21-component-factory.py --batch request.json
+
+# list the catalog (kinds, params, ports) as JSONL and exit
+python3 loop21-component-factory.py --catalog
+
+# a short, reproducible demonstration
+python3 loop21-component-factory.py --demo
+
+MIT licensed. Python standard library only. Deterministic under --seed; headless.
+"""
+# SPDX-License-Identifier: MIT
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+SPEC_VERSION = 1
+
+# ---------------------------------------------------------------------------
+# The catalog — a closed, named set of logic-component kinds.
+#
+# Each kind declares:
+# port: the composition port the component fills (source/transform/
+# filter/fold/sink) — this is what a MAP tool reads.
+# params: {name: schema} where schema is
+# {"type": "int"|"number"|"bool"|"string",
+# "required": bool,
+# "default": <value>, # when not required
+# "min": <n>, "max": <n>} # optional bounds (numeric)
+# summary: one line, human-facing.
+# ---------------------------------------------------------------------------
+CATALOG: dict[str, dict[str, Any]] = {
+"counter": {
+"port": "transform",
+"summary": "advances a running integer by a fixed step each item",
+"params": {
+"start": {"type": "int", "required": False, "default": 0},
+"step": {"type": "int", "required": False, "default": 1},
+},
+},
+"toggle": {
+"port": "transform",
+"summary": "flips a boolean on each item, starting from an initial state",
+"params": {
+"initial": {"type": "bool", "required": False, "default": False},
+},
+},
+"clamp": {
+"port": "transform",
+"summary": "constrains a numeric field to an inclusive [lo, hi] range",
+"params": {
+"lo": {"type": "number", "required": True},
+"hi": {"type": "number", "required": True},
+},
+},
+"accumulator": {
+"port": "fold",
+"summary": "reduces a stream to a single running total under an operation",
+"params": {
+"op": {
+"type": "string",
+"required": False,
+"default": "sum",
+"choices": ["sum", "product", "min", "max", "count"],
+},
+"seed": {"type": "number", "required": False, "default": 0},
+},
+},
+"pattern-match": {
+"port": "filter",
+"summary": "passes items whose field matches a fixed literal or set",
+"params": {
+"field": {"type": "string", "required": True},
+"equals": {"type": "string", "required": False, "default": None},
+"in": {"type": "string", "required": False, "default": None},
+},
+},
+}
+
+class FactoryError(Exception):
+"""A requested component could not be produced (unknown kind or bad params)."""
+
+# ---------------------------------------------------------------------------
+# Parameter parsing + coercion
+# ---------------------------------------------------------------------------
+def _coerce(kind: str, pname: str, raw: Any, schema: dict[str, Any]) -> Any:
+"""Coerce a raw parameter value to its declared type, or raise FactoryError."""
+t = schema["type"]
+try:
+if t == "int":
+val = int(raw)
+elif t == "number":
+val = float(raw)
+if val.is_integer():
+val = int(val) # canonical: 3.0 -> 3, keeps JSONL stable
+elif t == "bool":
+if isinstance(raw, bool):
+val = raw
+else:
+s = str(raw).strip().lower()
+if s in ("true", "1", "yes", "on"):
+val = True
+elif s in ("false", "0", "no", "off"):
+val = False
+else:
+raise ValueError(s)
+elif t == "string":
+val = str(raw)
+else: # pragma: no cover - guarded by catalog authorship
+raise FactoryError(f"{kind}.{pname}: unknown schema type {t!r}")
+except (ValueError, TypeError):
+raise FactoryError(
+f"{kind}.{pname}: value {raw!r} is not a valid {t}"
+)
+
+if "choices" in schema and val not in schema["choices"]:
+raise FactoryError(
+f"{kind}.{pname}: {val!r} not in {schema['choices']}"
+)
+for bound, cmp_ok in (("min", lambda v, b: v >= b), ("max", lambda v, b: v <= b)):
+if bound in schema and not cmp_ok(val, schema[bound]):
+raise FactoryError(
+f"{kind}.{pname}: {val!r} violates {bound}={schema[bound]}"
+)
+return val
+
+def build_spec(kind: str, name: str, params: dict[str, Any]) -> dict[str, Any]:
+"""Validate a request against the catalog and return a component spec dict.
+
+Raises FactoryError on an unknown kind, an unknown param, a missing
+required param, or a value that fails coercion/bounds.
+"""
+if kind not in CATALOG:
+raise FactoryError(
+f"unknown component kind {kind!r}; catalog: {', '.join(sorted(CATALOG))}"
+)
+entry = CATALOG[kind]
+schema = entry["params"]
+
+unknown = set(params) - set(schema)
+if unknown:
+raise FactoryError(
+f"{kind}: unknown param(s) {', '.join(sorted(unknown))}; "
+f"allowed: {', '.join(sorted(schema)) or '(none)'}"
+)
+
+resolved: dict[str, Any] = {}
+for pname, pschema in schema.items():
+if pname in params:
+resolved[pname] = _coerce(kind, pname, params[pname], pschema)
+elif pschema.get("required"):
+raise FactoryError(f"{kind}: missing required param {pname!r}")
+else:
+resolved[pname] = pschema.get("default")
+
+if kind == "pattern-match" and resolved.get("equals") is None and resolved.get("in") is None:
+raise FactoryError("pattern-match: exactly one of 'equals' or 'in' is required")
+if kind == "pattern-match" and resolved.get("equals") is not None and resolved.get("in") is not None:
+raise FactoryError("pattern-match: give only one of 'equals' or 'in', not both")
+
+return {
+"component": kind,
+"name": name,
+"params": resolved,
+"port": entry["port"],
+"spec_version": SPEC_VERSION,
+}
+
+# ---------------------------------------------------------------------------
+# Request parsing
+# ---------------------------------------------------------------------------
+def parse_make(expr: str) -> tuple[str, dict[str, Any]]:
+"""Parse a --make expression 'kind:k=v,k2=v2' -> (kind, {params})."""
+if ":" in expr:
+kind, _, param_str = expr.partition(":")
+else:
+kind, param_str = expr, ""
+kind = kind.strip()
+params: dict[str, Any] = {}
+if param_str.strip():
+for pair in param_str.split(","):
+if "=" not in pair:
+raise FactoryError(f"bad param {pair!r} in {expr!r} (want k=v)")
+k, _, v = pair.partition("=")
+params[k.strip()] = v.strip()
+return kind, params
+
+def _auto_name(kind: str, ordinal: int) -> str:
+"""Deterministic auto-name: kind + zero-padded seeded ordinal."""
+return f"{kind}-{ordinal:04d}"
+
+def produce(
+requests: list[dict[str, Any]],
+*,
+seed: int = 0,
+) -> list[dict[str, Any]]:
+"""Turn a list of {kind, name?, params} requests into validated specs.
+
+Auto-generated names are deterministic: they use a per-kind ordinal that
+starts from `seed` and increments in request order, so the same requests
+under the same seed yield byte-identical specs.
+"""
+specs: list[dict[str, Any]] = []
+counters: dict[str, int] = {}
+for req in requests:
+kind = req["kind"]
+params = req.get("params", {})
+name = req.get("name")
+if not name:
+ordinal = counters.get(kind, seed)
+counters[kind] = ordinal + 1
+name = _auto_name(kind, ordinal)
+specs.append(build_spec(kind, name, params))
+return specs
+
+def catalog_lines() -> list[dict[str, Any]]:
+"""The catalog itself, as JSONL-emittable dicts (one per kind)."""
+out = []
+for kind in sorted(CATALOG):
+entry = CATALOG[kind]
+out.append(
+{
+"component": kind,
+"port": entry["port"],
+"summary": entry["summary"],
+"params": {
+p: {k: v for k, v in schema.items()}
+for p, schema in entry["params"].items()
+},
+}
+)
+return out
+
+# ---------------------------------------------------------------------------
+# Emit
+# ---------------------------------------------------------------------------
+def emit(objs: list[dict[str, Any]], stream=None) -> None:
+"""Write objects as JSONL — one per line, keys sorted (deterministic)."""
+stream = sys.stdout if stream is None else stream
+for obj in objs:
+stream.write(json.dumps(obj, sort_keys=True, ensure_ascii=False) + "\n")
+
+def demo(*, seed: int = 42) -> str:
+"""A short reproducible demonstration — returns the JSONL block as a string."""
+reqs = [
+{"kind": "counter", "params": {"start": "0", "step": "2"}},
+{"kind": "toggle", "params": {"initial": "false"}},
+{"kind": "clamp", "params": {"lo": "0", "hi": "100"}},
+{"kind": "accumulator", "params": {"op": "sum"}},
+{"kind": "pattern-match", "params": {"field": "status", "equals": "open"}},
+]
+specs = produce(reqs, seed=seed)
+return "\n".join(
+json.dumps(s, sort_keys=True, ensure_ascii=False) for s in specs
+)
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def _build_arg_parser() -> argparse.ArgumentParser:
+p = argparse.ArgumentParser(
+prog="loop21-component-factory",
+description="Declare small logic components as composable JSONL specs.",
+)
+p.add_argument(
+"--make",
+action="append",
+default=[],
+metavar="KIND:k=v,...",
+help="a component to emit (repeatable)",
+)
+p.add_argument(
+"--batch",
+metavar="FILE",
+help="a JSON file: [{kind, name?, params?},...]",
+)
+p.add_argument("--catalog", action="store_true", help="emit the catalog as JSONL and exit")
+p.add_argument("--demo", action="store_true", help="print a short reproducible demonstration")
+p.add_argument("--seed", type=int, default=0, help="seed for deterministic auto-names")
+return p
+
+def main(argv: list[str] | None = None) -> int:
+parser = _build_arg_parser()
+args = parser.parse_args(argv)
+
+if args.catalog:
+emit(catalog_lines())
+return 0
+
+if args.demo:
+sys.stdout.write(demo() + "\n")
+return 0
+
+requests: list[dict[str, Any]] = []
+try:
+if args.batch:
+with open(args.batch, encoding="utf-8") as fh:
+loaded = json.load(fh)
+if not isinstance(loaded, list):
+raise FactoryError("--batch file must be a JSON array of requests")
+for item in loaded:
+if not isinstance(item, dict) or "kind" not in item:
+raise FactoryError("each --batch item needs a 'kind' field")
+requests.append(
+{
+"kind": item["kind"],
+"name": item.get("name"),
+"params": item.get("params", {}),
+}
+)
+for expr in args.make:
+kind, params = parse_make(expr)
+requests.append({"kind": kind, "params": params})
+
+if not requests:
+parser.error("nothing to make: give --make, --batch, --catalog, or --demo")
+
+specs = produce(requests, seed=args.seed)
+except FactoryError as exc:
+sys.stderr.write(f"loop21-component-factory: {exc}\n")
+return 2
+except (OSError, json.JSONDecodeError) as exc:
+sys.stderr.write(f"loop21-component-factory: {exc}\n")
+return 2
+
+emit(specs)
+return 0
+
+if __name__ == "__main__":
+raise SystemExit(main())
+
+test_loop21-component-factory.py 219 lines on GitHub →
+#!/usr/bin/env python3
+"""test_loop21-component-factory.py — the certifying properties of the factory gift.
+
+Run: python3 test_loop21-component-factory.py (exit 0 = all pass, 1 = failure)
+
+MUTATION-BITTEN: each test is here because a plausible mutation of the tool makes
+it fail loud. The determinism test pins a GOLDEN sha256 of a seeded batch rather
+than checking self-equality — a weak self-equality test passes benign reorders
+(the Loop MMT sudoku lesson), a pinned golden does not.
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location(
+"lcf", os.path.join(_HERE, "loop21-component-factory.py")
+)
+lcf = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(lcf)
+
+# --- pinned goldens: regenerate ONLY on an intentional change ----------------
+DEMO_GOLDEN_SHA256 = "ba304b3fd40715875b8298b68dd6281d64844f641263bc7121ce27c35da00a08"
+BATCH_GOLDEN_SHA256 = "566171366bffaa9bcfd9001523666585fafe7547f11e3f2851b0cf36288680fe"
+CATALOG_KIND_COUNT = 5
+
+_FAILURES: list[str] = []
+_PASSES = 0
+
+def check(cond: bool, msg: str) -> None:
+global _PASSES
+if cond:
+_PASSES += 1
+else:
+_FAILURES.append(msg)
+
+def _sha(block: str) -> str:
+return hashlib.sha256(block.encode()).hexdigest()
+
+# --- determinism -------------------------------------------------------------
+def test_seeded_demo_reproduces_pinned_golden():
+"""The seeded demo output is byte-identical to a pinned sha256, forever."""
+block = lcf.demo(seed=42)
+check(_sha(block) == DEMO_GOLDEN_SHA256,
+f"demo golden drift: got {_sha(block)}")
+
+def test_seeded_batch_reproduces_pinned_golden():
+"""A seeded produce() batch is byte-identical to a pinned sha256."""
+reqs = [
+{"kind": "counter", "params": {"start": "5", "step": "3"}},
+{"kind": "accumulator", "params": {"op": "max", "seed": "0"}},
+{"kind": "clamp", "params": {"lo": "-10", "hi": "10"}},
+]
+specs = lcf.produce(reqs, seed=100)
+block = "\n".join(json.dumps(s, sort_keys=True, ensure_ascii=False) for s in specs)
+check(_sha(block) == BATCH_GOLDEN_SHA256,
+f"batch golden drift: got {_sha(block)}")
+
+def test_same_seed_twice_is_identical():
+"""Two runs with the same seed produce identical specs (self-consistency)."""
+reqs = [{"kind": "counter", "params": {}}, {"kind": "toggle", "params": {}}]
+a = lcf.produce(reqs, seed=7)
+b = lcf.produce(reqs, seed=7)
+check(a == b, "same-seed runs diverged")
+
+# --- catalog is a closed, named set ------------------------------------------
+def test_catalog_is_the_declared_five_kinds():
+"""The catalog holds exactly the five declared component kinds."""
+check(len(lcf.CATALOG) == CATALOG_KIND_COUNT,
+f"catalog size changed: {sorted(lcf.CATALOG)}")
+check(set(lcf.CATALOG) == {"counter", "toggle", "clamp", "accumulator", "pattern-match"},
+f"catalog kinds changed: {sorted(lcf.CATALOG)}")
+
+def test_every_catalog_kind_declares_a_valid_port():
+"""Every kind's port is one of the five composition-algebra verbs."""
+valid = {"source", "transform", "filter", "fold", "sink"}
+for kind, entry in lcf.CATALOG.items():
+check(entry["port"] in valid, f"{kind}: bad port {entry['port']!r}")
+
+# --- validation at the door --------------------------------------------------
+def test_unknown_kind_refuses():
+"""An unknown component kind raises FactoryError, never emits a spec."""
+try:
+lcf.build_spec("frobnicate", "x", {})
+check(False, "unknown kind did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+def test_missing_required_param_refuses():
+"""A missing required param (clamp.hi) raises, never emits a spec."""
+try:
+lcf.build_spec("clamp", "c", {"lo": 0})
+check(False, "missing required param did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+def test_unknown_param_refuses():
+"""An unknown param raises rather than being silently dropped or emitted."""
+try:
+lcf.build_spec("counter", "c", {"bogus": 5})
+check(False, "unknown param did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+def test_bad_type_refuses():
+"""A non-int for an int param raises rather than coercing to garbage."""
+try:
+lcf.build_spec("counter", "c", {"step": "abc"})
+check(False, "bad-type param did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+def test_out_of_choice_refuses():
+"""An accumulator op outside the declared choices raises."""
+try:
+lcf.build_spec("accumulator", "a", {"op": "divide"})
+check(False, "out-of-choice op did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+def test_pattern_match_requires_exactly_one_selector():
+"""pattern-match with neither equals nor in raises; with both raises."""
+try:
+lcf.build_spec("pattern-match", "p", {"field": "s"})
+check(False, "pattern-match with no selector did not raise")
+except lcf.FactoryError:
+check(True, "")
+try:
+lcf.build_spec("pattern-match", "p", {"field": "s", "equals": "a", "in": "b"})
+check(False, "pattern-match with both selectors did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+# --- spec shape --------------------------------------------------------------
+def test_spec_carries_version_and_port():
+"""Every emitted spec pins spec_version and declares its port."""
+s = lcf.build_spec("counter", "c", {"start": 0})
+check(s["spec_version"] == lcf.SPEC_VERSION, "spec_version missing/wrong")
+check(s["port"] == "transform", "counter port wrong")
+check(s["component"] == "counter", "component field wrong")
+
+def test_number_type_canonicalizes_integer_floats():
+"""A number param given as 3.0 canonicalizes to 3 so JSONL stays stable."""
+s = lcf.build_spec("clamp", "c", {"lo": "0.0", "hi": "100"})
+check(s["params"]["lo"] == 0 and isinstance(s["params"]["lo"], int),
+f"number did not canonicalize: {s['params']['lo']!r}")
+
+def test_bool_coercion_accepts_words_and_refuses_garbage():
+"""bool params accept true/false words; garbage raises."""
+s = lcf.build_spec("toggle", "t", {"initial": "true"})
+check(s["params"]["initial"] is True, "bool 'true' not coerced")
+try:
+lcf.build_spec("toggle", "t", {"initial": "maybe"})
+check(False, "garbage bool did not raise")
+except lcf.FactoryError:
+check(True, "")
+
+# --- CLI exit codes ----------------------------------------------------------
+def test_cli_bad_request_exits_2():
+"""The CLI returns 2 (not 0, not a traceback) on a bad request."""
+rc = lcf.main(["--make", "counter:step=abc"])
+check(rc == 2, f"bad CLI request returned {rc}, want 2")
+
+def test_cli_catalog_and_demo_exit_0():
+"""--catalog and --demo both succeed (exit 0)."""
+check(lcf.main(["--catalog"]) == 0, "--catalog did not exit 0")
+check(lcf.main(["--demo"]) == 0, "--demo did not exit 0")
+
+def test_auto_names_are_ordinal_and_seeded():
+"""Auto-generated names increment per-kind from the seed, deterministically."""
+specs = lcf.produce(
+[{"kind": "counter", "params": {}}, {"kind": "counter", "params": {}}],
+seed=10,
+)
+check(specs[0]["name"] == "counter-0010", f"first name {specs[0]['name']!r}")
+check(specs[1]["name"] == "counter-0011", f"second name {specs[1]['name']!r}")
+
+def _run() -> int:
+tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+for t in tests:
+try:
+t()
+except Exception as exc: # a test itself throwing is a failure
+_FAILURES.append(f"{t.__name__} raised {exc!r}")
+total = _PASSES + len(_FAILURES)
+if _FAILURES:
+print(f"FAIL — {_PASSES}/{total} checks passed; {len(_FAILURES)} failure(s):")
+for f in _FAILURES:
+print(f" ✗ {f}")
+return 1
+print(f"OK — {_PASSES}/{total} checks passed across {len(tests)} tests.")
+return 0
+
+if __name__ == "__main__":
+raise SystemExit(_run())
+
+Take the whole folder →
+MIT
+Python standard library only, deterministic under --seed, headless
 
 ---
