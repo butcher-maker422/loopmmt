@@ -42,6 +42,11 @@ whole degrees and a compass word, on a published map or a person's word; `rockGr
 read it. Version 8 of the Maine pack carries Casco Bay's, and one more cover, `lawn-thin`: lawn with less than 50 cm of soil
 over rock, which sheds rain like soil group D.
 
+A pack may say when its trees leaf out, turn and drop (v1.8): `trees` is exactly `{cite, read, species}`, and each species has a
+name and four stages of its year (`open`, `grown`, `turned`, `fallen`), each the mean day in tenths, how far the years stray from
+it, and how many years were watched. `treeDates(pack)` gives it, or null when nobody has read it. Version 10 of the Maine pack
+carries eight, from Harvard Forest's record since 1990: red maple turns first, red oak and beech last.
+
 ```
 node place-pack.js load packs/maine-v1.json
 node place-pack.js check packs/maine-v1.json case.json      # case: {"district": "sz-lr", "lot": {...}}
@@ -66,5 +71,5 @@ variance, draw a map, read an ordinance, know which district a lot is in, or cla
 
 ## Tests
 
-`node test_place-pack.js` — 94 tests. Plumb: `plumb/` (a Python rebuild of the contract, 87 pinned cases plus P4,
-conformance 88/88, fuzz 3,000 SAME). Mutation: `place-pack.kill-sheet.json`, 60/60.
+`node test_place-pack.js` — 98 tests. Plumb: `plumb/` (a Python rebuild of the contract, 103 pinned cases plus P4,
+conformance 104/104, fuzz 3,000 SAME). Mutation: `place-pack.kill-sheet.json`, 70/70.

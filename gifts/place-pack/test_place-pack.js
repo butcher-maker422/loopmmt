@@ -508,7 +508,7 @@ t('v1.5: a cover may carry {cn_cover, cn_group, cn_source}; curveCovers gives {k
   assert.strictEqual(G.curveCovers(G.load(tiny()).pack), null, 'no section, no table');
   const q = tiny(); q.runoff = clone(RUNOFF);
   assert.deepStrictEqual(G.curveCovers(G.load(q).pack), {}, 'a section with no curve rows: an empty table, not null');
-  assert.strictEqual(G.VERSION, 'v1.7');
+  assert.strictEqual(G.VERSION, 'v1.8');
 });
 t('v1.5: a broken curve row is refused at runoff.covers.<kind>[.field], after c and k', () => {
   const law = (fn) => { const p = tiny(); p.runoff = clone(RUNOFF_CN); fn(p); const r = G.load(p); assert.strictEqual(r.ok, false); return [r.law, r.at]; };
@@ -589,11 +589,64 @@ t('v1.7: layers fall across their strike: toward is the compass word nearest squ
 });
 t('v1.7: the Maine pack (version 8) carries the published grain and thin lawn over rock: the same lawn in soil group D', () => {
   const r = G.load(MAINE);
-  assert.strictEqual(r.pack.version, 9);
+  assert.strictEqual(r.pack.version, 10);
   assert.deepStrictEqual([r.pack.rock.strike, r.pack.rock.dip, r.pack.rock.toward, r.pack.rock.basis], [30, 67, 'se', 'published']);
   const cc = G.curveCovers(r.pack), rc = G.runoffCovers(r.pack);
   assert.deepStrictEqual(cc['lawn-thin'], { cover: cc['lawn-heavy'].cover, group: 'D' });
   assert.ok(rc['lawn-heavy'].c < rc['lawn-thin'].c && rc['lawn-thin'].c < rc.rock.c, 'thin soil sheds more than lawn and less than bare rock');
+});
+const STAGE = (day, swing, years) => ({ day, swing, years });
+const TREES = { cite: 'Tiny woods, thirty springs', read: '2026-12-19', species: {
+  ash: { name: 'ash', open: STAGE(1316, 50, 34), grown: STAGE(1532, 55, 34), turned: STAGE(2732, 43, 33), fallen: STAGE(2835, 50, 33) } } };
+t('v1.8: a pack may say when its trees leaf out, turn and drop; it loads whole and treeDates gives it; with none nobody has read it, null', () => {
+  const p = tiny(); p.trees = clone(TREES);
+  const r = G.load(p);
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.deepStrictEqual(r.pack.trees, TREES);
+  const got = G.treeDates(r.pack);
+  assert.deepStrictEqual(got, TREES);
+  got.species.ash.open.day = 1;
+  assert.deepStrictEqual(r.pack.trees, TREES, 'the answer is the caller\'s own copy');
+  assert.strictEqual(G.treeDates(G.load(tiny()).pack), null, 'no section: unread, never a date');
+  assert.strictEqual(G.treeDates(null), null);
+});
+t('v1.8: a broken trees section is refused at its place, in the order its laws are written, after every other law', () => {
+  const law = (fn) => { const p = tiny(); p.trees = clone(TREES); fn(p.trees, p); const r = G.load(p); assert.strictEqual(r.ok, false); return [r.law, r.at]; };
+  assert.deepStrictEqual(law((y, p) => { p.trees = []; }), ['trees-bad', 'trees']);
+  assert.deepStrictEqual(law((y) => { y.place = 'here'; y.cite = ''; }), ['trees-bad', 'trees']);
+  assert.deepStrictEqual(law((y) => { y.cite = ''; y.read = ''; }), ['trees-cite-bad', 'trees.cite']);
+  assert.deepStrictEqual(law((y) => { y.read = '2026-02-30'; y.species = {}; }), ['trees-read-bad', 'trees.read']);
+  const many = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => ['t' + i, clone(TREES.species.ash)]));
+  for (const v of [{}, [], null, 'ash', many(65)]) assert.deepStrictEqual(law((y) => { y.species = v; }), ['trees-species-bad', 'trees.species']);
+  const p64 = tiny(); p64.trees = clone(TREES); p64.trees.species = many(64); assert.strictEqual(G.load(p64).ok, true);
+  assert.deepStrictEqual(law((y) => { y.species = { Ash: y.species.ash }; }), ['trees-one-bad', 'trees.species.Ash']);
+  assert.deepStrictEqual(law((y) => { delete y.species.ash.grown; y.species.ash.name = ''; }), ['trees-one-bad', 'trees.species.ash']);
+  assert.deepStrictEqual(law((y) => { y.species.ash.bare = STAGE(1, 1, 1); }), ['trees-one-bad', 'trees.species.ash']);
+  for (const v of ['', 3, 'a'.repeat(81)]) assert.deepStrictEqual(law((y) => { y.species.ash.name = v; y.species.ash.open = 5; }), ['trees-name-bad', 'trees.species.ash.name']);
+  for (const v of [1316, null, [], { day: 1316 }]) assert.deepStrictEqual(law((y) => { y.species.ash.open = v; y.species.ash.grown.day = 0; }), ['trees-stage-bad', 'trees.species.ash.open']);
+  for (const v of [9, 3661, 1.5, '1316', null]) assert.deepStrictEqual(law((y) => { y.species.ash.grown.day = v; y.species.ash.grown.swing = -1; }), ['trees-day-bad', 'trees.species.ash.grown.day']);
+  for (const v of [-1, 0.5, 1001]) assert.deepStrictEqual(law((y) => { y.species.ash.turned.swing = v; y.species.ash.turned.years = 0; }), ['trees-swing-bad', 'trees.species.ash.turned.swing']);
+  for (const v of [0, 1.5, 1001]) assert.deepStrictEqual(law((y) => { y.species.ash.fallen.years = v; y.species.ash.open.day = 2000; }), ['trees-years-bad', 'trees.species.ash.fallen.years']);
+  assert.deepStrictEqual(law((y, p) => { y.cite = ''; p.rock = []; }), ['rock-bad', 'rock']);
+  const g = tiny(); g.trees = clone(TREES);
+  Object.defineProperty(g.trees.species.ash.open, 'day', { get() { return 1316; }, enumerable: true });
+  assert.deepStrictEqual([G.load(g).law, G.load(g).at], ['trees-day-bad', 'trees.species.ash.open.day'], 'a getter is no value');
+});
+t('v1.8: the four stages come in their order going round the year from the buds opening, wherever the year is cut', () => {
+  const takes = (...d) => { const p = tiny(); p.trees = clone(TREES); ['open', 'grown', 'turned', 'fallen'].forEach((k, i) => { p.trees.species.ash[k].day = d[i]; }); const r = G.load(p); return r.ok || r.law + ' ' + r.at; };
+  assert.strictEqual(takes(1316, 1532, 2732, 2835), true);
+  assert.strictEqual(takes(2700, 2900, 1000, 1200), true, 'a southern tree: open in September, down in May');
+  assert.strictEqual(takes(10, 11, 12, 3659), true);
+  for (const d of [[1316, 1316, 2732, 2835], [1316, 1200, 2732, 2835], [1316, 1532, 1500, 2835], [1316, 1532, 2835, 2732], [1316, 1532, 2732, 2732], [1316, 1532, 2732, 1316]])
+    assert.strictEqual(takes(...d), 'trees-order-bad trees.species.ash', d.join());
+});
+t('v1.8: the Maine pack (version 10) carries eight trees as Harvard Forest watched them: red maple turns first, oak and beech last', () => {
+  const r = G.load(MAINE), y = G.treeDates(r.pack).species, by = (k) => Object.keys(y).sort((a, b) => y[a][k].day - y[b][k].day);
+  assert.strictEqual(r.pack.version, 10);
+  assert.deepStrictEqual(Object.keys(y).sort(), ['aspen', 'beech', 'paper-birch', 'red-maple', 'red-oak', 'sugar-maple', 'white-ash', 'yellow-birch']);
+  assert.deepStrictEqual(y['sugar-maple'], { name: 'sugar maple', open: STAGE(1215, 59, 34), grown: STAGE(1399, 63, 34), turned: STAGE(2809, 47, 33), fallen: STAGE(2930, 45, 33) });
+  assert.strictEqual(by('turned')[0], 'red-maple');
+  assert.deepStrictEqual(by('fallen').slice(-2).sort(), ['beech', 'red-oak']);
 });
 t('v1.6: the Maine pack says five feet, on the operator\'s word, dated', () => {
   const f = G.frostDepth(G.load(MAINE).pack);
@@ -635,13 +688,13 @@ t('pack v6: surface rock is a cover, impervious, and both its factors say they a
   const r = G.load(MAINE);
   assert.ok(r.ok, JSON.stringify(r));
   const rock = r.pack.runoff.covers.rock;
-  assert.strictEqual(r.pack.version, 9);
+  assert.strictEqual(r.pack.version, 10);
   assert.strictEqual(rock.c_source, 'rock-as-impervious-pencil');
   assert.strictEqual(rock.k_source, 'kirpich-impervious-pencil');
   assert.deepStrictEqual(G.curveCovers(r.pack).rock, { cover: 'impervious', group: 'C' });
   assert.ok(/pencil/.test(r.pack.runoff.sources['rock-as-impervious-pencil'].cite));
 });
-t('version', () => { assert.strictEqual(G.VERSION, 'v1.7'); });
+t('version', () => { assert.strictEqual(G.VERSION, 'v1.8'); });
 
 process.stdout.write(`test_place-pack: ${pass} passed, ${fail} failed\n`);
 process.exitCode = fail ? 1 : 0;

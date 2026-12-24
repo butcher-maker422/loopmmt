@@ -9,7 +9,7 @@
 // optionally a runoff section: per kind of ground, the rational method's runoff coefficient and Kirpich's cover factor,
 // each with its source, the cover table commission-predicates judges a commission's peak with; and (v1.6) optionally how
 // deep the ground freezes there, the depth a foundation has to reach; and (v1.7) optionally which way the rock under it
-// runs. The engine declares the wire every pack must speak: the facts a rule may depend on and the words a pack must
+// runs; and (v1.8) optionally when its trees leaf out, turn and drop, by species. The engine declares the wire every pack must speak: the facts a rule may depend on and the words a pack must
 // supply. A pack loads only if it is bounded and complete for what it declares: every rule's rows cover every
 // combination of the facts they name. Then `check` holds a lot to its district and states one finding per rule, with
 // the numbers; a rule the pack did not read, or a fact the lot does not give, is "cant-tell", never a guess.
@@ -26,7 +26,7 @@
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-const VERSION = 'v1.7';
+const VERSION = 'v1.8';
 const EDGE = 'place-pack loads a place\'s rules as data and checks a lot against its district\'s numbers; it does NOT '
   + 'decide a variance, draw a map, read an ordinance, know which district a lot is in, or claim to be the law.';
 
@@ -517,6 +517,51 @@ function rockGrain(pack) {
   return out;
 }
 
+// v1.8: the optional trees section, {cite, read, species}: when the trees that drop their leaves do what they do here. cite
+// printable, 1..200 characters; read a real date; species 1..64 ids, each exactly {fallen, grown, name, open, turned}: name
+// printable, 1..80 characters, and four stages of its year (half the buds open, the leaves three quarters grown, half the
+// leaves turned, half of them down), each exactly {day, swing, years}: day the mean day of the year in tenths, 10..3660;
+// swing how far the years stray from it, in tenths of a day, 0..1000; years how many were watched, 1..1000. Going round
+// the year from the buds opening the four come in that order, no two on one day (so a place south of the equator, whose
+// leaves fall after New Year, reads too). A closed record judged in that order, after every other law. -> null, or [law, at].
+const TREES_KEYS = ['cite', 'read', 'species'];
+const TREE_STAGES = ['open', 'grown', 'turned', 'fallen'];
+const TREE_KEYS = ['fallen', 'grown', 'name', 'open', 'turned'];
+const STAGE_KEYS = ['day', 'swing', 'years'];
+const YEAR_TENTHS = 3650;
+function readTrees(Y) {
+  if (!isObj(Y) || !keysAre(Y, TREES_KEYS)) return ['trees-bad', ''];
+  const cite = own(Y, 'cite'), S = own(Y, 'species');
+  if (typeof cite !== 'string' || !TEXT.test(cite)) return ['trees-cite-bad', 'cite'];
+  if (!isDate(own(Y, 'read'))) return ['trees-read-bad', 'read'];
+  const sk = isObj(S) ? keys(S) : null;
+  if (sk === null || sk.length < 1 || sk.length > 64) return ['trees-species-bad', 'species'];
+  for (const id of sk) {
+    const one = own(S, id), at = 'species.' + id, days = [];
+    if (!ID.test(id) || !isObj(one) || !keysAre(one, TREE_KEYS)) return ['trees-one-bad', at];
+    const name = own(one, 'name');
+    if (typeof name !== 'string' || !TEXT.test(name) || name.length > 80) return ['trees-name-bad', at + '.name'];
+    for (const k of TREE_STAGES) {
+      const g = own(one, k);
+      if (!isObj(g) || !keysAre(g, STAGE_KEYS)) return ['trees-stage-bad', at + '.' + k];
+      const day = own(g, 'day'), swing = own(g, 'swing'), years = own(g, 'years');
+      if (!isNat(day) || day < 10 || day > 3660) return ['trees-day-bad', at + '.' + k + '.day'];
+      if (!isNat(swing) || swing > 1000) return ['trees-swing-bad', at + '.' + k + '.swing'];
+      if (!isNat(years) || years < 1 || years > 1000) return ['trees-years-bad', at + '.' + k + '.years'];
+      days.push(day);
+    }
+    const past = days.map((d) => (d - days[0] + YEAR_TENTHS) % YEAR_TENTHS);
+    if (!(past[0] < past[1] && past[1] < past[2] && past[2] < past[3])) return ['trees-order-bad', at];
+  }
+  return null;
+}
+
+// treeDates(pack) -> the trees section {cite, read, species} of a pack load() accepted, or null when the pack carries none:
+// nobody has read when this place's trees turn, and the caller says so rather than choosing a date
+function treeDates(pack) {
+  return isObj(pack) && isObj(own(pack, 'trees')) ? JSON.parse(canonical(own(pack, 'trees'))) : null;
+}
+
 // load(pack) -> {ok: true, pack, text} or {ok: false, law, at}: the first law broken, walking in a fixed order. Every
 // value is read once, by descriptor, at its own law (v1.2): a getter is no value and fails that law with that law's
 // path; a pack is closed at every level, so by the end every value in it has been judged plain and the copy it hands
@@ -528,7 +573,8 @@ function load(pack) {
   const withRunoff = pk !== null && pk.includes('runoff');    // v1.4
   const withFrost = pk !== null && pk.includes('frost');      // v1.6
   const withRock = pk !== null && pk.includes('rock');        // v1.7
-  if (!keysAre(pack, PACK_KEYS.concat(withSiting ? ['siting'] : [], withRunoff ? ['runoff'] : [], withFrost ? ['frost'] : [], withRock ? ['rock'] : []).sort())) return no('pack-keys');
+  const withTrees = pk !== null && pk.includes('trees');      // v1.8
+  if (!keysAre(pack, PACK_KEYS.concat(withSiting ? ['siting'] : [], withRunoff ? ['runoff'] : [], withFrost ? ['frost'] : [], withRock ? ['rock'] : [], withTrees ? ['trees'] : []).sort())) return no('pack-keys');
   const id = own(pack, 'pack');
   if (typeof id !== 'string' || !ID.test(id)) return no('pack-id-bad', 'pack');
   const version = own(pack, 'version');
@@ -599,6 +645,10 @@ function load(pack) {
   if (withRock) {   // v1.7, judged after the frost section
     const bad = readRock(own(pack, 'rock'));
     if (bad) return no(bad[0], 'rock' + (bad[1] ? '.' + bad[1] : ''));
+  }
+  if (withTrees) {   // v1.8, judged after the rock section
+    const bad = readTrees(own(pack, 'trees'));
+    if (bad) return no(bad[0], 'trees' + (bad[1] ? '.' + bad[1] : ''));
   }
   const text = canonical(pack);
   if (text === null) return no('pack-keys');   // only a Proxy that answers differently on a second read reaches here
@@ -728,7 +778,7 @@ function stamp(pack) {
   return { ok: true, line };
 }
 
-const api = { load, check, capacity, stamp, runoffCovers, curveCovers, frostDepth, rockGrain, canonical, isDate, readShare, FACTS, RULE_KEYS, WORD_KEYS, VERSION, EDGE };
+const api = { load, check, capacity, stamp, runoffCovers, curveCovers, frostDepth, rockGrain, treeDates, canonical, isDate, readShare, FACTS, RULE_KEYS, WORD_KEYS, VERSION, EDGE };
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['place-pack'] = api; }
 
