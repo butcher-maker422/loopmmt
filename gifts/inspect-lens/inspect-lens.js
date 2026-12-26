@@ -1138,13 +1138,47 @@ function smap(lot, answer) {
   return { ok: true, map: grid.map((row) => row.join('')) };
 }
 
-function canonical(v) {
-  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
-  if (v && typeof v === 'object') {
-    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';
+/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
+   block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
+   record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
+   index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
+   hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
+   null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
+   roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
+   map method and species). */
+function canonical(v) { return plainCanon(v, 0); }
+function plainCanon(v, depth) {
+  if (depth > 256) return null;
+  if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'number') return Number.isFinite(v) ? JSON.stringify(v) : null;
+  if (isList(v) === true) {
+    const n = own(v, 'length');
+    if (!Number.isSafeInteger(n) || n < 0) return null;
+    const parts = [];
+    for (let i = 0; i < n; i++) {
+      const x = own(v, String(i));
+      const s = x === ABSENT ? null : plainCanon(x, depth + 1);
+      if (s === null) return null;
+      parts.push(s);
+    }
+    return '[' + parts.join(',') + ']';
   }
-  return JSON.stringify(v);
+  if (isObj(v)) {
+    const k = keys(v);
+    if (k === null) return null;
+    const parts = [];
+    for (const key of k) {
+      const x = own(v, key);
+      const s = x === ABSENT ? null : plainCanon(x, depth + 1);
+      if (s === null) return null;
+      parts.push(JSON.stringify(key) + ':' + s);
+    }
+    return '{' + parts.join(',') + '}';
+  }
+  return null;
 }
+/* <<< gift-block plain-canonical <<< */
 
 const api = { lens, diff, canonical, parseRat, tone, VERSION, EDGE, DEFAULT_TONES, utilities, umap, UTILITIES_VERSION, UTILITIES_EDGE, SERVICES,
   siting, smap, SITING_VERSION, SITING_EDGE };

@@ -172,6 +172,66 @@ test("render is the hand-written frame", function () {
   assert.strictEqual(L.render(GOLD_STATE), "lull mode=awake cause=- since=153 last=153 count=6");
 });
 
+// ---- 5b. which touches may wake it (v1.1) ------------------------------------------------------------------------
+// Expected by hand. A house that rests after 14 days with no word from its owner: "rest" is anybody's word, "tap" is
+// the only event that wakes, and "note" is an ordinary touch. Each comment is the arithmetic.
+var HOUSE = { gestures: ["rest"], quietTicks: 14, wakes: ["tap"] };
+
+test("a second gesture while resting does not wake it when only a tap may", function () {
+  var r = L.foldLog([ev(3, "rest"), ev(5, "rest")], HOUSE);
+  assert.deepStrictEqual(r.emits[1], { t: 5, was: "resting", mode: "resting", cause: "gesture", passThrough: false });
+  assert.deepStrictEqual(r.state, { mode: "resting", since: 3, lastTick: 5, cause: "gesture", count: 2 });   // resting since the FIRST word
+});
+
+test("without wakes the same two gestures wake it, as v1 did", function () {
+  var r = L.foldLog([ev(3, "rest"), ev(5, "rest")], { gestures: ["rest"], quietTicks: 14 });
+  assert.strictEqual(r.state.mode, "awake");
+  assert.deepStrictEqual(L.foldLog([ev(3, "rest"), ev(5, "rest")], { gestures: ["rest"], quietTicks: 14, wakes: null }), r);
+});
+
+test("a touch that may not wake leaves a quiet rest resting, since the tick the quiet ran out", function () {
+  var r = L.foldLog([ev(2, "note"), ev(40, "note")], HOUSE);   // 2 + 14 = 16
+  assert.deepStrictEqual(r.emits[1], { t: 40, was: "resting", mode: "resting", cause: "quiet", passThrough: false });
+  assert.deepStrictEqual(r.state, { mode: "resting", since: 16, lastTick: 40, cause: "quiet", count: 2 });
+  assert.strictEqual(L.at(r.state, 41, HOUSE).mode, "resting");
+  assert.strictEqual(L.restsAt(r.state, HOUSE), null);
+});
+
+test("a gesture during a quiet rest does not change why, or since when", function () {
+  var r = L.foldLog([ev(2, "note"), ev(20, "rest"), ev(21, "rest")], HOUSE);
+  assert.deepStrictEqual(r.state, { mode: "resting", since: 16, lastTick: 21, cause: "quiet", count: 3 });
+});
+
+test("the one that may wake does, once, and is consumed", function () {
+  var r = L.foldLog([ev(2, "note"), ev(40, "note"), ev(41, "tap"), ev(42, "tap")], HOUSE);
+  assert.deepStrictEqual(r.emits[2], { t: 41, was: "resting", mode: "awake", cause: null, passThrough: false });
+  assert.deepStrictEqual(r.emits[3], { t: 42, was: "awake", mode: "awake", cause: null, passThrough: true });
+  assert.deepStrictEqual(r.state, { mode: "awake", since: 42, lastTick: 42, cause: null, count: 4 });
+});
+
+test("awake, a touch that may not wake still counts as a touch", function () {
+  var r = L.foldLog([ev(0, "note"), ev(13, "note")], HOUSE);   // 13 + 14 = 27
+  assert.strictEqual(L.at(r.state, 26, HOUSE).mode, "awake");
+  assert.strictEqual(L.restsAt(r.state, HOUSE), 27);
+  assert.strictEqual(r.emits[1].passThrough, true);
+});
+
+test("bad wakes are refused by name, and so is a rest nothing can end", function () {
+  [["tap", "wakes-not-list"], [[""], "wake-not-string"], [[7], "wake-not-string"], [["tap", "tap"], "wake-repeated"],
+   [[], "no-way-to-wake"]].forEach(function (pair) {
+    assert.deepStrictEqual(L.checkConfig({ gestures: ["rest"], quietTicks: 14, wakes: pair[0] }), { ok: false, reason: pair[1] }, JSON.stringify(pair[0]));
+  });
+});
+
+test("CLI --wake names what may wake it", function () {
+  var input = '{"t":3,"type":"rest"}\n{"t":5,"type":"rest"}\n';
+  var run = function (extra) {
+    return child.execFileSync("node", [path.join(__dirname, "lull.js"), "--quiet", "14"].concat(extra), { input: input }).toString().trim().split("\n").pop();
+  };
+  assert.strictEqual(run(["--wake", "tap"]), "lull mode=resting cause=gesture since=3 last=5 count=2");
+  assert.strictEqual(run([]), "lull mode=awake cause=- since=5 last=5 count=2");
+});
+
 // ---- 6. the CLI (the AI People and headless surface) -------------------------------------------------------------
 test("CLI folds stdin, prints emits, render and the mode at a tick", function () {
   var input = GOLD.map(function (e) { return JSON.stringify(e); }).join("\n") + "\n";

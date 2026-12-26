@@ -752,6 +752,16 @@ t('siting: the CLI — siting and smap', () => {
   fs.rmSync(dir, { recursive: true });
 });
 
+t('canonical serializes a plain value without running the caller\'s code, and answers null for anything else', () => {
+  let ran = 0;
+  assert.strictEqual(L.canonical({ get x() { ran++; return 7; } }), null);
+  const a = [1]; a.map = () => ['99'];
+  assert.strictEqual(L.canonical(a), '[1]');
+  assert.strictEqual(L.canonical([1, , 3]), null);
+  assert.strictEqual(L.canonical({ b: [1, 'two', null, true], a: { y: 0.5 } }), '{"a":{"y":0.5},"b":[1,"two",null,true]}');
+  assert.strictEqual(ran, 0);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 process.stdout.write(`${pass}/${pass + fail} passed\n`);
 process.exitCode = fail ? 1 : 0;

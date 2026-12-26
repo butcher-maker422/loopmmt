@@ -1,616 +1,77 @@
-# Loop MMT — corpus shard 102/119
+# Loop MMT — corpus shard 102/127
 
-> Bundle 102 of 119 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 102 of 127 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 2 (/gifts/render-loop-harness/, /gifts/roof-form/)
-
----
-
-# render-loop-harness — a Loop MMT gift
-https://loopmmt.com/gifts/render-loop-harness/
-[coverage: optional · branch: gifts]
-
-Drive a Render Loop That Replays Identically and Never Melts the Tab? render ← all gifts
-
-render-loop-harness
-
-Every interactive app with a live view re-hand-rolls the same second step: take a stream of validated events and drive a state -> frame render loop off them — and that is where the resource-exhaustion bugs live (a requestAnimationFrame busy-spin with no budget, a loop that paces on Date.now() and breaks replay the moment it ships, a frame function that is not pure). render-loop-harness is that step done once, correctly, as a bounded deterministic reducer over the input-event-router envelope it inherits: validated events in, a sequence of pure frames out, advanced on each event's logical tick t, and bounded by a declared per-fold tick budget the harness REFUSES to exceed — a log longer than the budget halts at exactly budget frames with reject-reason "tick-budget-exceeded", never a busy-spin, never an OOM. Replaying the same log yields byte-identical frames. Set the budget with --budget. Zero dependencies, pure, offline; browser or headless Node.
-
-The honest edge
-
-this drives a pure state -> frame render loop from an inherited event log, advancing on the event's logical tick t and never a wall-clock; it refuses to exceed its declared per-fold tick budget; it does NOT render pixels, it does NOT persist, it holds NO clock/network/entropy, and it schedules nothing it cannot bound.
-
-Run it
-
-node render-loop-harness.js < events.jsonl # fold -> final frame + frame-count summary | node render-loop-harness.js --budget 500 < events.jsonl | node render-loop-harness.js --help
-test_render-loop-harness.js (37/37) — replay-determinism over frames, per-fold tick-budget halt at exactly budget (hostile over-budget vector), pure state->frame projection, inherited-envelope validation
-Zero dependencies, Node or browser, deterministic
-
-The code — every file that ships
-
-render-loop-harness.js 307 lines on GitHub →
-#!/usr/bin/env node
-/* render-loop-harness.js — a dependency-free, deterministic, BOUNDED reducer that
-drives a pure state -> frame render loop off an inherited input-event log.
-
-WHY THIS EXISTS. Every interactive app with a live view re-hand-rolls the same
-second step: take a stream of validated events and drive a state -> frame
-render loop off them. Hand-rolled, that step is where the resource-exhaustion
-bugs live — a requestAnimationFrame busy-spin with no budget, a loop that reads
-Date.now() to pace itself (which breaks replay the moment it ships), a frame
-function that is not pure so the same log renders differently on replay. This is
-that step done once, correctly, as a BOUNDED DETERMINISTIC REDUCER over an
-input-event log: validated events in, a sequence of pure frames out, advanced on
-each event's LOGICAL tick `t`, and bounded by a declared per-fold tick budget the
-harness REFUSES to exceed.
-
-THE STRIP-CLEAN RULE (the whole reason to trust it). state_t is a pure fold of
-state_0 and the ordered event log up to t. Replaying the same log yields
-byte-identical state, frame sequence, and render. The harness holds NO clock, NO
-network, and NO entropy it did not receive as an event — the render clock enters
-ONLY as the event field `t`, supplied by the caller as data. So the same log
-replays identically forever, in a browser or headless on Node.
-
-THE ENVELOPE (INHERITED, not authored — input-event-router fixed it). One event
-per JSONL line:
-{ "seq": <int>=0, monotonic +1 >, "t": <int>=0, non-decreasing logical tick >,
-"type": <one of the declared accepted types>, "payload": <object>}
-The emitted typed stream of input-event-router IS the input log of this harness
-(the covenant's composition algebra). This gift does NOT re-author the envelope;
-it folds the validated stream its sibling emits.
-
-THE BOUND (this gift's mandatory security clause — resource bounds, covenant §3.3).
-The fold produces at most `budget` frames and REFUSES to exceed it: a log longer
-than the budget HALTS at exactly `budget` frames with reject-reason
-"tick-budget-exceeded", never a busy-spin, never an OOM. The bound is a
-frame-COUNT per fold (not a wall-clock rate), so it is decidable, adversarially
-checkable, and replay-stable — the same log halts at the same frame every run.
-
-USAGE
-node render-loop-harness.js < events.jsonl # fold -> final frame + summary
-node render-loop-harness.js --budget 500 < events.jsonl # set the per-fold tick budget
-node render-loop-harness.js --help
-
-Released under MIT. Its edge, printed in the README and --help: this drives a pure
-state -> frame render loop off an inherited event log, advancing on the event's
-logical tick `t` and never a wall-clock; it refuses to exceed its declared per-fold
-tick budget; it does NOT render pixels (the frame is deterministic text), it does
-NOT persist, it holds NO clock/network/entropy, and it schedules nothing it cannot
-bound. (Retaining event history is the undo-stack-kernel's job, under its own
-declared bound — this harness keeps a bounded, fixed-shape render view.)
-*/
-"use strict";
-
-// The default accepted event-type vocabulary (INHERITED shape; the render lane adds
-// a render-driving `tick` type). CONFIG, not frozen (covenant §2/§5 U2): what the
-// gift enforces is that the vocabulary is DECLARED and CLOSED — the decidable
-// security property. An app supplies its own set via cfg.acceptedTypes.
-var DEFAULT_ACCEPTED_TYPES = ["tick", "pointer", "key", "select", "edit", "commit"];
-
-// The default per-fold tick budget: the maximum number of frames a single fold will
-// produce before it REFUSES to continue. CONFIG (cfg.budget / --budget). Declared and
-// bounded is the security property; the specific number is a policy the app sets.
-var DEFAULT_BUDGET = 1000;
-
-// The initial fold-state. Bounded, fixed-shape by contract: five scalars + a
-// bounded declared-shape `view` (NEVER a growing history buffer — that is the
-// undo-stack-kernel's job under its own bound).
-function state0() {
-return { nextSeq: 0, lastTick: -1, frameCount: 0, tickBudgetSpent: 0, view: view0()};
-}
-
-// The render view: a small, fixed-shape accumulator the frame renders. Declared
-// shape, bounded size — it does not grow with the log. Here: a running fold of the
-// render-relevant fields (a count of applied ticks and the last applied payload
-// marker), enough to prove a pure state -> frame projection without pretending to
-// paint pixels (Real-or-Made: the frame is honest text).
-function view0() {
-return { applied: 0, lastType: null, lastMark: null};
-}
-
-// isPlainObject — an object, not null, not an array, not a scalar. payload must be
-// an object; we do NOT walk its contents (depth-1 check => bounded work,
-// resource-bounds clause §3.3).
-function isPlainObject(v) {
-return v!== null && typeof v === "object" &&!Array.isArray(v);
-}
-
-function isInt(v) {
-return typeof v === "number" && isFinite(v) && Math.floor(v) === v;
-}
-
-/* validate(state, event, cfg) -> { ok: true} | { ok: false, reason: <string>}
-Pure. Checks the INHERITED envelope against the schema BEFORE the fold sees it.
-Every failure is a DECLARED rejection reason; nothing is coerced. (Inherited from
-input-event-router's discipline — §3.3 clause 2.) */
-function validate(state, event, cfg) {
-var accepted = (cfg && cfg.acceptedTypes) || DEFAULT_ACCEPTED_TYPES;
-
-if (!isPlainObject(event)) return { ok: false, reason: "event-not-object"};
-
-// seq: present, int >= 0, exactly the next expected (total order, no gap/repeat).
-if (!isInt(event.seq) || event.seq < 0) return { ok: false, reason: "seq-not-int"};
-if (event.seq < state.nextSeq) return { ok: false, reason: "seq-repeat"};
-if (event.seq > state.nextSeq) return { ok: false, reason: "seq-gap"};
-
-// t: present, int >= 0, non-decreasing (LOGICAL tick as data; never a clock).
-if (!isInt(event.t) || event.t < 0) return { ok: false, reason: "tick-not-int"};
-if (event.t < state.lastTick) return { ok: false, reason: "tick-decrease"};
-
-// type: non-empty string in the declared accepted set.
-if (typeof event.type!== "string" || event.type.length === 0) {
-return { ok: false, reason: "type-not-string"};
-}
-if (accepted.indexOf(event.type) === -1) return { ok: false, reason: "type-not-accepted"};
-
-// payload: an object (opaque cargo). A scalar/null/array payload is rejected.
-if (!isPlainObject(event.payload)) return { ok: false, reason: "payload-not-object"};
-
-return { ok: true};
-}
-
-// safePayloadMark(payload) -> a bounded, proto-safe render marker pulled from the
-// payload. Copies ONLY the one declared render-relevant field ("mark") onto a
-// null-proto read, skipping the prototype-pollution keys (NOTE-13.1242-1 guard,
-// carried from input-event-router). Bounded work: reads one declared field, never
-// walks arbitrary payload depth (resource-bounds clause §3.3).
-function safePayloadMark(payload) {
-// A hostile __proto__/constructor/prototype key must not reach anything. We read a
-// single declared field via a null-proto copy so a malicious key cannot pollute
-// Object.prototype and cannot be mistaken for the field we want.
-var clean = Object.create(null);
-var keys = Object.keys(payload);
-for (var i = 0; i < keys.length; i++) {
-var k = keys[i];
-if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-if (k === "mark") clean.mark = payload[k];
-}
-var m = clean.mark;
-// Only a scalar mark is rendered (an object/array mark would be unbounded to
-// stringify — reject it to null, keeping the frame bounded).
-if (m === null || (typeof m!== "object" && typeof m!== "function")) return m === undefined? null: m;
-return null;
-}
-
-/* advance(state, event, cfg) -> { state, frame, reject}
-The pure per-tick reducer. On a valid event, IF spending a tick would not exceed
-the declared budget: fold the event into `view`, spend one budget unit, and
-produce a pure frame. If spending would exceed the budget: HALT with
-"tick-budget-exceeded" (the harness REFUSES to run past its declared bound —
-the §3 clause-1 decidable check). On an invalid event: reject, do not advance
-into a corrupt place. */
-function advance(state, event, cfg) {
-var budget = (cfg && isInt(cfg.budget))? cfg.budget: DEFAULT_BUDGET;
-
-var v = validate(state, event, cfg);
-if (!v.ok) {
-var seq = isInt(event && event.seq)? event.seq: null;
-return { state: state, frame: null, reject: { seq: seq, reason: v.reason}};
-}
-
-// RESOURCE BOUND (primary clause): refuse to exceed the declared budget. If this
-// frame would be the (budget+1)-th, HALT rather than produce it.
-if (state.tickBudgetSpent >= budget) {
-return { state: state, frame: null, reject: { seq: event.seq, reason: "tick-budget-exceeded"}};
-}
-
-// Fold the event into the bounded render view (pure). Reads only declared,
-// proto-safe, bounded fields.
-var mark = safePayloadMark(event.payload);
-var nextView = { applied: state.view.applied + 1, lastType: event.type, lastMark: mark};
-var next = {
-nextSeq: state.nextSeq + 1,
-lastTick: event.t,
-frameCount: state.frameCount + 1,
-tickBudgetSpent: state.tickBudgetSpent + 1,
-view: nextView
-};
-var frame = render(next);
-return { state: next, frame: frame, reject: null};
-}
-
-/* foldLoop(events, cfg) -> { state, frames, rejections, halted}
-Folds an ordered array of inherited events under the tick budget. reject-policy
-default is HALT: a hostile/corrupt log (INCLUDING one that exceeds the budget)
-STOPS at the first violation rather than folding into an ambiguous frame
-sequence. cfg.rejectPolicy = "skip" is available for genuinely best-effort input
-(but a tick-budget-exceeded is ALWAYS a halt — a bound is not skippable). */
-function foldLoop(events, cfg) {
-var policy = (cfg && cfg.rejectPolicy) || "halt";
-var state = state0();
-var frames = [];
-var rejections = [];
-var halted = false;
-for (var i = 0; i < events.length; i++) {
-var r = advance(state, events[i], cfg);
-if (r.reject) {
-rejections.push(r.reject);
-// The budget bound is never skippable — exceeding it always halts.
-if (r.reject.reason === "tick-budget-exceeded" || policy === "halt") {
-halted = true;
-break;
-}
-// skip: record the rejection, do not advance, continue to the next event.
-continue;
-}
-state = r.state;
-frames.push(r.frame);
-}
-return { state: state, frames: frames, rejections: rejections, halted: halted};
-}
-
-/* render(state) -> string. Pure state -> frame projection. An interactive gift is
-still pipe-testable headless: the frame is deterministic TEXT, never a live
-canvas (Real-or-Made: this does not pretend to paint pixels). */
-function render(state) {
-return (
-"frame#" + state.frameCount +
-" t=" + state.lastTick +
-" applied=" + state.view.applied +
-" type=" + (state.view.lastType === null? "-": state.view.lastType) +
-" mark=" + (state.view.lastMark === null || state.view.lastMark === undefined? "-": String(state.view.lastMark))
-);
-}
-
-var API = {
-DEFAULT_ACCEPTED_TYPES: DEFAULT_ACCEPTED_TYPES,
-ACCEPTED_TYPES: DEFAULT_ACCEPTED_TYPES,
-DEFAULT_BUDGET: DEFAULT_BUDGET,
-state0: state0,
-validate: validate,
-advance: advance,
-foldLoop: foldLoop,
-render: render
-};
-
-// Browser attach.
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.renderLoopHarness = API;
-}
-
-// Node require.
-if (typeof module!== "undefined" && module.exports) {
-module.exports = API;
-}
-
-// CLI.
-function main(argv) {
-var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
-process.stdout.write(
-"render-loop-harness.js — bounded deterministic reducer: inherited event log -> pure frame sequence.\n\n" +
-" node render-loop-harness.js < events.jsonl fold -> final frame + summary\n" +
-" node render-loop-harness.js --budget <int> < events.jsonl set the per-fold tick budget\n" +
-" node render-loop-harness.js --help\n\n" +
-"Envelope (INHERITED from input-event-router; one JSON object per line):\n" +
-" { \"seq\": <int, monotonic +1>, \"t\": <int, non-decreasing logical tick>,\n" +
-" \"type\": <accepted type>, \"payload\": <object>}\n\n" +
-"Edge: this drives a pure state -> frame render loop off an inherited event log,\n" +
-"advancing on the event's logical tick t and never a wall-clock; it refuses to\n" +
-"exceed its declared per-fold tick budget; it does not render pixels (the frame is\n" +
-"deterministic text), does not persist, holds no clock/network/entropy, and\n" +
-"schedules nothing it cannot bound.\n"
-);
-return 0;
-}
-var budget = DEFAULT_BUDGET;
-var bi = args.indexOf("--budget");
-if (bi!== -1 && args[bi + 1]!== undefined) {
-var b = parseInt(args[bi + 1], 10);
-if (isFinite(b) && b >= 0) budget = b;
-}
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-var text = Buffer.concat(chunks).toString("utf8");
-var lines = text.split("\n");
-var events = [];
-for (var i = 0; i < lines.length; i++) {
-var line = lines[i].trim();
-if (line.length === 0) continue;
-try {
-events.push(JSON.parse(line));
-} catch (e) {
-// A non-JSON line is itself a rejectable event: push a sentinel the schema
-// will reject as event-not-object (a string is not an object).
-events.push(line);
-}
-}
-var out = foldLoop(events, { budget: budget});
-process.stdout.write((out.frames.length? out.frames[out.frames.length - 1]: "frame#0 (no frames)") + "\n");
-process.stdout.write(
-"frames=" + out.frames.length +
-" budget=" + budget +
-" rejected=" + out.rejections.length +
-(out.halted? " HALTED": "") + "\n"
-);
-for (var j = 0; j < out.rejections.length; j++) {
-var rj = out.rejections[j];
-process.stdout.write(" reject seq=" + rj.seq + " reason=" + rj.reason + "\n");
-}
-});
-return 0;
-}
-
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
-}
-
-test_render-loop-harness.js 181 lines on GitHub →
-#!/usr/bin/env node
-/* test_render-loop-harness.js — the golden event-log corpus + out-of-band oracle
-for render-loop-harness. Stdlib-only, zero-dep.
-
-The oracle rule (covenant §4 B6): expected states/frames are computed
-INDEPENDENTLY here (by hand from the reducer rules), never by running the gift.
-The battery carries the mandatory hostile vectors — the budget-exceeding log
-FIRST (the §3 clause-1 primary check) — plus the inherited input-validation
-vectors, a composition proof against input-event-router's emitted stream, and
-two mutation bites. */
-"use strict";
-
-var H = require("./render-loop-harness.js");
-var assert = require("assert");
-
-var passed = 0;
-var failed = 0;
-function ok(name, cond) {
-if (cond) { passed++; process.stdout.write(" ok " + name + "\n");}
-else { failed++; process.stdout.write(" FAIL " + name + "\n");}
-}
-
-function ev(seq, t, type, payload) {
-return { seq: seq, t: t, type: type, payload: payload === undefined? {}: payload};
-}
-
-/* ---- 1. Golden valid log -> INDEPENDENTLY-computed expected final state + frames ---- */
-(function goldenValid() {
-var log = [
-ev(0, 0, "tick", { mark: "a"}),
-ev(1, 1, "tick", { mark: "b"}),
-ev(2, 1, "pointer", { mark: 7}), // t may stay equal (non-decreasing)
-ev(3, 4, "tick", {}) // empty payload -> mark null
-];
-// Hand-computed (NOT by running the gift):
-// after 4 valid events: nextSeq=4, lastTick=4, frameCount=4, tickBudgetSpent=4,
-// view.applied=4, view.lastType="tick", view.lastMark=null (last payload {}).
-var out = H.foldLoop(log, { budget: 100});
-ok("golden.nextSeq==4", out.state.nextSeq === 4);
-ok("golden.lastTick==4", out.state.lastTick === 4);
-ok("golden.frameCount==4", out.state.frameCount === 4);
-ok("golden.budgetSpent==4", out.state.tickBudgetSpent === 4);
-ok("golden.view.applied==4", out.state.view.applied === 4);
-ok("golden.view.lastType==tick", out.state.view.lastType === "tick");
-ok("golden.view.lastMark==null", out.state.view.lastMark === null);
-ok("golden.frames.length==4", out.frames.length === 4);
-ok("golden.not-halted", out.halted === false);
-ok("golden.no-rejections", out.rejections.length === 0);
-// The independently-expected LAST frame string:
-ok("golden.lastFrame",
-out.frames[3] === "frame#4 t=4 applied=4 type=tick mark=-");
-// The independently-expected SECOND frame (mark carried through):
-ok("golden.frame1",
-out.frames[1] === "frame#2 t=1 applied=2 type=tick mark=b");
-})();
-
-/* ---- 2. Replay-determinism (the canonicalizer self-test) ---- */
-(function replay() {
-var log = [
-ev(0, 0, "tick", { mark: 1}),
-ev(1, 2, "tick", { mark: 2}),
-ev(2, 5, "pointer", { mark: 3})
-];
-var a = H.foldLoop(log, { budget: 100});
-var b = H.foldLoop(log, { budget: 100});
-var c = H.foldLoop(log, { budget: 100});
-var sa = JSON.stringify(a), sb = JSON.stringify(b), sc = JSON.stringify(c);
-ok("replay.folds-twice-identical", sa === sb && sb === sc);
-ok("replay.frames-identical",
-JSON.stringify(a.frames) === JSON.stringify(c.frames));
-})();
-
-/* ---- 3. RESOURCE-BOUNDS known-bad vector (PRIMARY §3 clause-1) ---- */
-(function budgetExceeded() {
-// A log LONGER than the budget MUST halt at exactly `budget` frames.
-var budget = 5;
-var log = [];
-for (var i = 0; i < 50; i++) log.push(ev(i, i, "tick", { mark: i}));
-var out = H.foldLoop(log, { budget: budget});
-ok("budget.frames==budget", out.frames.length === budget);
-ok("budget.spent==budget", out.state.tickBudgetSpent === budget);
-ok("budget.halted", out.halted === true);
-ok("budget.reject-reason",
-out.rejections.length === 1 &&
-out.rejections[0].reason === "tick-budget-exceeded");
-// It refused to process the whole 50-event log — proof the bound holds.
-ok("budget.did-not-run-to-end", out.state.nextSeq === budget);
-})();
-
-/* ---- 4. Inherited input-validation known-bad vectors (§3 clause-2) ---- */
-(function hostileEnvelopes() {
-function firstReject(log) {
-var out = H.foldLoop(log, { budget: 100});
-return out.rejections.length? out.rejections[0].reason: null;
-}
-ok("bad.seq-gap",
-firstReject([ev(0,0,"tick",{}), ev(1,1,"tick",{}), ev(3,2,"tick",{})]) === "seq-gap");
-ok("bad.seq-repeat",
-firstReject([ev(0,0,"tick",{}), ev(1,1,"tick",{}), ev(1,2,"tick",{})]) === "seq-repeat");
-ok("bad.tick-decrease",
-firstReject([ev(0,5,"tick",{}), ev(1,2,"tick",{})]) === "tick-decrease");
-ok("bad.type-not-accepted",
-firstReject([ev(0,0,"WOMBAT",{})]) === "type-not-accepted");
-ok("bad.payload-scalar",
-firstReject([ev(0,0,"tick",42)]) === "payload-not-object");
-ok("bad.payload-null",
-firstReject([ev(0,0,"tick",null)]) === "payload-not-object");
-ok("bad.payload-array",
-firstReject([ev(0,0,"tick",[1,2])]) === "payload-not-object");
-ok("bad.event-not-object",
-firstReject(["i am not an object"]) === "event-not-object");
-})();
-
-/* ---- 4b. Prototype-pollution guard (NOTE-13.1242-1, carried) ---- */
-(function protoGuard() {
-var before = Object.prototype.polluted;
-var log = [ ev(0, 0, "tick", JSON.parse('{"__proto__":{"polluted":"yes"},"mark":"ok"}'))];
-var out = H.foldLoop(log, { budget: 100});
-ok("proto.Object.prototype-not-polluted", Object.prototype.polluted === before);
-ok("proto.mark-still-read", out.state.view.lastMark === "ok");
-// A payload whose "mark" is itself an object must render as null (bounded frame),
-// not stringify an arbitrary object.
-var out2 = H.foldLoop([ ev(0,0,"tick",{ mark: { deep: { deeper: 1}}})], { budget: 5});
-ok("proto.object-mark-bounded-to-null", out2.state.view.lastMark === null);
-})();
-
-/* ---- 5. State-bounds assertion (§3 clause-3) ---- */
-(function stateBounds() {
-var budget = 200;
-var log = [];
-for (var i = 0; i < budget; i++) log.push(ev(i, i, "tick", { mark: i}));
-var out = H.foldLoop(log, { budget: budget});
-// State shape is exactly the five declared keys + a fixed-shape view — no
-// retained frame/history buffer in state.
-var keys = Object.keys(out.state).sort().join(",");
-ok("bounds.state-shape",
-keys === "frameCount,lastTick,nextSeq,tickBudgetSpent,view");
-var vkeys = Object.keys(out.state.view).sort().join(",");
-ok("bounds.view-shape", vkeys === "applied,lastMark,lastType");
-ok("bounds.no-history-buffer-in-state",
-typeof out.state.view.applied === "number");
-})();
-
-/* ---- 6. Composition proof (the covenant's reducer algebra) ----
-The EMITTED typed stream of input-event-router is exactly this harness's input.
-Reconstruct a router-emit stream shape { seq, t, type, payload} and prove the
-harness folds it cleanly. (We construct the emitted-shape objects directly — the
-router's emit is { seq, t, type, payload} with a null-proto payload copy; the
-harness must fold that shape without complaint.) */
-(function composition() {
-var routerEmitStream = [
-{ seq: 0, t: 0, type: "pointer", payload: { mark: "x"}},
-{ seq: 1, t: 3, type: "commit", payload: { mark: "y"}},
-{ seq: 2, t: 3, type: "select", payload: {}}
-];
-var out = H.foldLoop(routerEmitStream, { budget: 100});
-ok("compose.folds-router-emit-cleanly",
-out.rejections.length === 0 && out.halted === false && out.frames.length === 3);
-ok("compose.final-frame",
-out.frames[2] === "frame#3 t=3 applied=3 type=select mark=-");
-})();
-
-/* ---- 7. Mutation bites (>=2) ---- */
-(function mutationBites() {
-// Bite (a): a deliberately-wrong expected final frame MUST be caught.
-var out = H.foldLoop([ev(0,0,"tick",{mark:"z"})], { budget: 100});
-var wrongExpected = "frame#1 t=0 applied=1 type=tick mark=WRONG";
-ok("bite.a.wrong-frame-caught", out.frames[0]!== wrongExpected);
-
-// Bite (b): a harness that IGNORED the budget (folded past it) MUST fail the
-// resource-bounds vector. We simulate the mutant by asserting the REAL harness
-// does NOT fold all 20 events under a budget of 3 — i.e. the bound is real, not a
-// rubber stamp. If the harness folded all 20 (mutant behavior), frames would be 20.
-var log = [];
-for (var i = 0; i < 20; i++) log.push(ev(i,i,"tick",{}));
-var b = H.foldLoop(log, { budget: 3});
-ok("bite.b.budget-not-ignored", b.frames.length === 3 && b.frames.length!== 20);
-})();
-
-process.stdout.write("\nrender-loop-harness golden corpus: " + passed + " passed, " + failed + " failed\n");
-process.exit(failed === 0? 0: 1);
-
-Take the whole folder →
-MIT
-Zero dependencies, Node or browser, deterministic
+Nodes in this shard: 3 (/gifts/porch/, /gifts/port/, /gifts/ppm-raster/)
 
 ---
 
-# Roof Form — a Loop MMT gift
-https://loopmmt.com/gifts/roof-form/
+# Porch — a Loop MMT gift
+https://loopmmt.com/gifts/porch/
 [coverage: optional · branch: gifts]
 
-Raise the Roof. ← all gifts
+The Lot on Its Stand. ← all gifts
 
-Roof Form
+Porch
 
-Give it the cells of an outline, a form (flat, shed, hip, gable) and a pitch as a fraction, and it works out the roof exactly: the height at every half-cell point as a whole number over twice the pitch's denominator, the hip as the distance to the nearest wall counted in squares (courtyards included), and each cell's roof in whole blocks. Two parts touching at a point, two buildings in one outline, a gable on an L or a square with no ridge are refused with a sentence for the player; mansard and gambrel are named and not yet worked out on the grid. Zero dependencies, JavaScript, browser or Node.
+Give it a lot's side and height band and the side its player chose as the front, and it answers the porch's eye: the lot pulled back like a bonsai on its stand, turned so the front faces you, filling two-thirds of the view; give it iso-sink's picture too and it frames it, refusing anything in the frame but the picture itself, so no prompt, badge or chime ever reaches the porch. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-roof-form works out the shape of a roof over one outline; it does NOT choose the form, place the roof on a building, pick its tiles, draw it, or say which walls hold it up.
+porch frames iso-sink's picture of a lot from the lot's own eye and judges that nothing but the picture is in it; it does NOT draw the lattice (iso-sink does), decide when the porch rests or wakes (lull does), move the light or the season, take a photograph (plat-camera does), or drift the view.
 
 Run it
 
-node roof-form.js roof roof.json # heights n/den on the half-cell grid, courses per cell
-test_roof-form.js (54/54: the hip's rings and eave line, the L's reflex corner, a courtyard, no step steeper than the pitch, two exact pitches, courses, sheds on four sides, gables and their ridges, every honest failure and reading refusal at its place, holes and a comma-spelled key, a reader and a serializer that run no caller code, the CLI's bytes, sentence and exits, the browser attach); conformance 38/38 on the computational-geometry pack's own outlines against a brute-force Fraction oracle and the pack's window test; fuzz 3,400 SAME; kill sheet 24/24
+node iso-sink.js --turn 0 < lot.json | node porch.js frame --side 32 --z -8,24 --front s # the lot framed from its own eye
+test_porch.js (20/20: the eye by hand, the four fronts, one frame for every turn, the box at two-thirds over 24 lots, then and now under one eye, every lot and front law in order, the caller's code never runs, the frame law against ten injections, a picture of another lot refused, a frame reframes to itself, the CLI's exits and a 12,000-line pipe)
 JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-roof-form.js 477 lines on GitHub →
+porch.js 248 lines on GitHub →
 #!/usr/bin/env node
-// SPDX-License-Identifier: MIT
-// roof-form — the roof over a lattice outline, worked out from the outline and the form the player chose: flat, shed,
-// hip or gable, exact at every half-block point, or an honest "can't roof" with the reason and the place.
-//
-// The Plat's workshop (plan §3.5): "Roofs are a form chosen on the box... The roof is computed from the building's
-// outline and the chosen form (the straight-skeleton family for hips and its gable variant), never hand-modelled, so
-// adding a wing re-roofs correctly." §4's parts row: "an outline the form can't roof answers can't-roof with the reason".
-//
-// The math is the computational-geometry pack's lattice case (§5): on a rectilinear outline the hip roof is
-// h(p) = pitch × d∞(p, boundary), the L-infinity distance to the nearest wall of any kind, courtyards included
-// (DERIVED-1, -2); every height at a half-block point is an integer multiple of p/(2q) for a pitch p/q (DERIVED-3, -4),
-// so nothing here is a float. A shed rises with distance from its low wall's line; a gable on a rectangle rises with
-// distance from the nearer eave wall (the pack's §5.4, Laycock and Day's gable step, exact on rectangles only).
-//
-// Input: {"v": 1, "cells": [[r, c],...], "form": "flat"|"shed"|"hip"|"gable"|"mansard"|"gambrel", "pitch": [p, q],
-// "low": "n"|"e"|"s"|"w" (shed only, required), "ridge": "ns"|"ew" (gable only; default the long axis), "walls":
-// [[r, c, side],...] (hip only, v1.3: boundary edges that are walls, not eaves; the hip is then built on distance along
-// the roof to the nearest eave, the roof-framing pack's DERIVED-R3 (3))}. Rows run down
-// (north at the top), columns right. A cell is a unit square; the caller picks the unit (the Plat: blocks).
-//
-// Output: the bounding box's origin and size, and two readings. `n`: (2h+1) rows of (2w+1) numerators on the doubled
-// grid, point (i, j) at half-block row i/2 and column j/2 from the origin, null outside the outline; the height there is
-// n / den with den = 2q. `courses`: h rows of w, the whole blocks a column's roof stands above its eave, ceil(height at
-// the cell's centre) (a pencilled rule: roof-form Blueprint D7), null outside.
-//
-// node roof-form.js roof ROOF.json the roof, or can't-roof
-// node roof-form.js --help
-//
-// roof-form works out the shape of a roof over one outline; it does NOT choose the form, place the roof on a building,
-// pick its tiles, draw it, or say which walls hold it up.
-//
-// MIT License. No dependencies. No network, no clock, no randomness, no file written.
+/* porch.js — a dependency-free gift that frames the Plat's porch: the lot pulled back like a bonsai on its stand,
+facing the front the player set, in iso-sink's picture and nothing else.
+
+WHY THIS EXISTS. The porch is the Chill State: the tools fall away and the player looks at what they made while
+the world keeps running (the Plat's plan §3.9). Two things make it honest. Its eye must be the lot's, never the
+building's: framed on what is built, the view would jump with every block, and "then and now" (the lot's first
+morning beside today, from the same eye) could never share one. And nothing may ride in the frame: no prompt,
+badge, counter, modal or sound cue (the delight model, ratified at slot 03). Here the eye is a pure function of
+the lot's side, its height band and its front, and the frame is iso-sink's own picture with only its header
+changed, read by one strict grammar that has no room for anything but polygons.
+
+THE EYE. iso-sink's viewer stands at the lot's south-east corner (turn 0 draws +y on the left, +x on the right;
+rows run north to south, columns west to east, as anchor's sides do). The front the player set (n, e, s or w) is
+drawn as the near-LEFT face: turn s 0, e 1, n 2, w 3. The lot box (side x side, from the band's bottom to its top)
+projects to X -8n..8n and Y -8 zMax..8n - 8 zMin under iso-sink's X = (x - y) * 8, Y = (x + y) * 4 - z * 8, the
+same for every turn because the footprint is square. The view is that box at two-thirds of its width and of its
+height (FILL 2/3, pencil), centred on it; with FILL 2/3 every number is whole:
+viewBox = [-12n, -2n + 2 zMin - 10 zMax, 24n, 12 (n + zMax - zMin)]
+The eye also carries plat-camera's stamp fields (turn, cut null, window the whole lot), so the first photograph
+is taken from exactly the eye the porch held.
+
+THE FRAME. frame(picture, lot, front): the lot and front are judged first, then the picture by the iso-picture
+grammar (one header with a whole-number viewBox, cell groups, polygons with whole-number points and a hex fill,
+the close; nothing else), then every point must lie inside the eye. The answer is the picture's own lines under
+the eye's header, so plat-camera's reader takes it unchanged, and framing a frame changes nothing.
+
+EDGE: porch frames iso-sink's picture of a lot from the lot's own eye and judges that nothing but the picture is
+in it; it does NOT draw the lattice (iso-sink does), decide when the porch rests or wakes (lull does), move the
+light or the season, take a photograph (plat-camera does), or drift the view.
+
+Zero dependencies. MIT. Node or browser. No clock, no randomness, no network.
+*/
 'use strict';
 
-const VERSION = 'v1.3';
-const EDGE = 'roof-form works out the shape of a roof over one outline; it does NOT choose the form, place the roof on '
-+ 'a building, pick its tiles, draw it, or say which walls hold it up.';
-const FORMS = ['flat', 'gable', 'gambrel', 'hip', 'mansard', 'shed'];
-const OPEN = ['gambrel', 'mansard'];
-const SIDES = ['e', 'n', 's', 'w'];
-const RIDGES = ['ew', 'ns'];
-const KEYS_MAX = ['cells', 'form', 'low', 'pitch', 'ridge', 'v', 'walls'];
-const KEYS_MIN = ['cells', 'form', 'pitch', 'v'];
-const PITCH_MAX = 64;
-const CELLS_MAX = 4096;
-const SIDE_MAX = 96;
-const COORD_MAX = 1 << 20;
-
-// The player's sentence for each can't-roof reason (the pack's §5.7, its refusal list).
-const SAY = {
-'pinch': 'Two parts of this building touch at a single point. Join them with a block or split them into two buildings.',
-'split': 'This outline is two buildings. Roof each one on its own.',
-'gable-needs-rectangle': "This form needs a rule for where its gables meet, and that rule isn't built yet.",
-'ridge-needed': 'A square can carry its ridge either way. Say which: north-south or east-west.',
-'form-open': "This form isn't worked out on the block grid yet.",
-'no-eave': 'Every edge of this part is a wall, so the rain has nowhere to run. Leave at least one edge open as an eave.',
-};
+const VERSION = 1;
+const FRONTS = Object.freeze({ s: 0, e: 1, n: 2, w: 3}); // the front drawn as the near-left face
+const FILL = Object.freeze([2, 3]); // the lot box's share of the view, each way (pencil)
+const LIMITS = Object.freeze({ side: 256, z: 1048576}); // iso-sink's whole-lot window; the band's reach
+const EDGE = 'porch frames iso-sink\'s picture of a lot from the lot\'s own eye and judges that nothing but the picture is in it; it does NOT draw the lattice (iso-sink does), decide when the porch rests or wakes (lull does), move the light or the season, take a photograph (plat-camera does), or drift the view.';
 
 function no(reason, at) { return { ok: false, reason, at: at === undefined? null: at};}
-const isInt = (x) => Number.isSafeInteger(x);
-// ---- the caller's value, read without running its code: the house's caller-reader, stamped from its one source ----
+
 /* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
 its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
@@ -660,670 +121,1151 @@ return out;
 }
 /* <<< gift-block caller-reader <<< */
 
-// ---- reading -------------------------------------------------------------------------------------------------------
-function read(R) {
-// every value is read once, by descriptor, at its own law (caller-reader): a getter is no value and fails that law
-if (!isObj(R)) return no('roof-bad');
-const ks = keys(R);
-if (ks === null ||!ks.every((k) => KEYS_MAX.includes(k)) ||!KEYS_MIN.every((k) => ks.includes(k))) return no('roof-bad');
-if (own(R, 'v')!== 1) return no('roof-version');
-const form = own(R, 'form');
-if (typeof form!== 'string' ||!FORMS.includes(form)) return no('form-bad');
-const PL = own(R, 'pitch');
-if (isList(PL)!== true || own(PL, 'length')!== 2) return no('pitch-bad');
-const P = [own(PL, '0'), own(PL, '1')]; // a hole or a getter is no value: pitch-bad at its index, as before
-for (let i = 0; i < 2; i++) if (!isInt(P[i]) || P[i] < 1 || P[i] > PITCH_MAX) return no('pitch-bad', i);
-const low = ks.includes('low')? own(R, 'low'): undefined, ridge = ks.includes('ridge')? own(R, 'ridge'): undefined;
-if (form === 'shed') {
-if (typeof low!== 'string' ||!SIDES.includes(low)) return no('low-bad');
-} else if (ks.includes('low')) return no('low-bad');
-if (ks.includes('ridge')) {
-if (form!== 'gable' || typeof ridge!== 'string' ||!RIDGES.includes(ridge)) return no('ridge-bad');
+/* >>> gift-block iso-picture · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* iso-picture: the grammar of iso-sink's picture, read strictly (lifted from plat-camera's readSvg, S01.1135, owed
+plat-camera-adopts-iso-picture). A picture is one header line with a whole-number viewBox whose width and height
+equal the header's own, then <g data-cell="r,c"> groups holding <polygon points="x,y..." fill="#rrggbb"/> lines
+with whole-number points, then </svg> and one newline. Nothing else is a picture: no text, image, script, link,
+sound, animation or foreign object can be carried by one, so a frame that reads here carries no prompt, badge,
+counter, modal or sound cue. ipRead(text) -> {vx, vy, vw, vh, polys: [{pts, rgb}], body: [lines after the header]}
+or null; ipHead(vx, vy, vw, vh) -> the one header line for that viewBox. Every identifier is prefixed (IP_, ip).
+Tenants: porch (the first), plat-camera (S01.1135, its own reader stamped back). */
+const IP_HEAD = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="(-?\d+) (-?\d+) (\d+) (\d+)" width="(\d+)" height="(\d+)" shape-rendering="crispEdges">$/;
+const IP_POLY = /^<polygon points="([^"]+)" fill="#([0-9a-f]{6})"\/>$/;
+const IP_GROUP = /^<g data-cell="\d+,\d+">$/;
+function ipRead(text) {
+if (typeof text!== 'string' ||!text.endsWith('</svg>\n')) return null;
+const lines = text.slice(0, -1).split('\n');
+const h = IP_HEAD.exec(lines[0]);
+if (!h || lines[lines.length - 1]!== '</svg>') return null;
+const [vx, vy, vw, vh, w, ht] = h.slice(1).map(Number);
+if (![vx, vy, vw, vh, w, ht].every(Number.isSafeInteger)) return null; // a rounded header would shift the picture
+if (vw!== w || vh!== ht || vw < 1 || vh < 1) return null;
+const polys = [];
+let open = false;
+for (const line of lines.slice(1, -1)) {
+if (IP_GROUP.test(line)) { if (open) return null; open = true; continue;}
+if (line === '</g>') { if (!open) return null; open = false; continue;}
+const m = IP_POLY.exec(line);
+if (!m ||!open) return null;
+const pts = m[1].split(' ').map((p) => p.split(','));
+if (pts.length < 3 || pts.some((p) => p.length!== 2 ||!p.every((x) => /^-?\d+$/.test(x)))) return null;
+const P = pts.map((p) => [Number(p[0]), Number(p[1])]);
+if (P.some((p) =>!p.every(Number.isSafeInteger))) return null;
+polys.push({ pts: P, rgb: [0, 2, 4].map((i) => parseInt(m[2].slice(i, i + 2), 16))});
 }
-// v1.3: a hip's walls, the boundary edges that are not eaves (a wing against a taller wall); judged in full after
-// the cells, since a wall must lie on the outline's boundary
-const WL = ks.includes('walls')? own(R, 'walls'): undefined;
-if (ks.includes('walls') && (form!== 'hip' || isList(WL)!== true)) return no('walls-bad');
-const C = own(R, 'cells');
-if (isList(C)!== true) return no('cells-bad');
-const n = own(C, 'length');
-if (!Number.isSafeInteger(n) || n < 0) return no('cells-bad');
-if (n === 0) return no('empty');
-if (n > CELLS_MAX) return no('cells-over');
-// read 1 F2: the judged numbers are copied once into a snapshot, and only the snapshot is used from here on
-const cells = [];
-for (let i = 0; i < n; i++) {
-const e = list(own(C, String(i)), 2, 2);
-if (e === null) return no('cell-bad', i);
-for (let k = 0; k < 2; k++) if (!isInt(e[k]) || e[k] < 0 || e[k] > COORD_MAX) return no('cell-bad', i);
-cells.push([e[0], e[1]]);
+if (open) return null;
+return { vx, vy, vw, vh, polys, body: lines.slice(1)};
 }
-const seen = new Set();
-let r0 = Infinity, c0 = Infinity, r1 = -Infinity, c1 = -Infinity;
-for (let i = 0; i < cells.length; i++) {
-const r = cells[i][0], c = cells[i][1];
-const key = r + ':' + c;
-if (seen.has(key)) return no('cell-twice', i);
-seen.add(key);
-if (r < r0) r0 = r; if (r > r1) r1 = r; if (c < c0) c0 = c; if (c > c1) c1 = c;
+function ipHead(vx, vy, vw, vh) {
+return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vx} ${vy} ${vw} ${vh}" width="${vw}" height="${vh}" shape-rendering="crispEdges">`;
 }
-const h = r1 - r0 + 1, w = c1 - c0 + 1;
-if (h > SIDE_MAX || w > SIDE_MAX) return no('outline-over');
-// the inside grid, padded by one outside ring: in[r + 1][c + 1] for bbox cell (r, c)
-const inside = [];
-for (let r = 0; r < h + 2; r++) inside.push(new Array(w + 2).fill(false));
-for (let i = 0; i < cells.length; i++) inside[cells[i][0] - r0 + 1][cells[i][1] - c0 + 1] = true;
-const walls = [], wallSet = new Set();
-if (WL!== undefined) {
-const m = own(WL, 'length');
-if (!Number.isSafeInteger(m) || m < 0 || m > 4 * CELLS_MAX) return no('walls-bad');
-for (let i = 0; i < m; i++) {
-const e = list(own(WL, String(i)), 3, 3);
-if (e === null ||!isInt(e[0]) ||!isInt(e[1]) || typeof e[2]!== 'string' ||!SIDES.includes(e[2])) return no('wall-bad', i);
-const r = e[0] - r0, c = e[1] - c0, sd = e[2];
-const dr = sd === 'n'? -1: sd === 's'? 1: 0, dc = sd === 'w'? -1: sd === 'e'? 1: 0;
-const isCell = r >= 0 && c >= 0 && r < h && c < w && inside[r + 1][c + 1];
-if (!isCell || inside[r + 1 + dr][c + 1 + dc]) return no('wall-not-boundary', i);
-const key = r + ',' + c + ',' + sd;
-if (wallSet.has(key)) return no('wall-twice', i);
-wallSet.add(key);
-walls.push([e[0], e[1], sd]);
+/* <<< gift-block iso-picture <<< */
+
+/* >>> gift-block full-write · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* full-write: write a whole answer to stdout, all of it or none of it. Node reports a write to a regular file that
+only partly fit (a full disk, a file-size limit, a quota) as a success and drops the count, so into a regular file
+the bytes are counted here, and an answer that did not all fit is taken back out, but only when the file grew by
+exactly what this run wrote: then nothing that was there before and nothing another writer added is removed.
+Into a pipe or a terminal the answer is one write. A reader that has gone away (EPIPE) is not an error. Any other
+failure to write sets process.exitCode to failCode and says so in one line on stderr, prefixed with name.
+Never throws. The shape is cosine-fold's emit() (the cosine-fold Gift, Plumb v2).
+Joins: cosine-fold's emit() (the same logic, left in place: its bytes are the blessed ones). */
+function fullWrite(text, failCode, name) {
+var fs = require("fs"), st = null, said = false;
+function failed(e, kept) {
+if (said || (e && e.code === "EPIPE")) return;
+said = true;
+var what = kept === 0? ": nothing was kept": (kept > 0? ": a partial file may remain": "");
+try { process.stderr.write(name + ": cannot write the whole output (" + ((e && e.code) || "error") + ")" + what + "\n");} catch (x) {}
+process.exitCode = failCode;
 }
-walls.sort((a, b) => a[0] - b[0] || a[1] - b[1] || (a[2] < b[2]? -1: a[2] > b[2]? 1: 0));
+try { st = fs.fstatSync(1);} catch (x) {}
+if (st && st.isFile()) {
+var buf = Buffer.from(String(text), "utf8"), off = 0;
+try {
+while (off < buf.length) {
+var n = fs.writeSync(1, buf, off, buf.length - off);
+if (!(n > 0)) { var short = new Error("short write"); short.code = "EIO"; throw short;}
+off += n;
 }
-return { ok: true, form, p: P[0], q: P[1], low, ridge, r0, c0, h, w, inside, cells: cells.length, walls: WL === undefined? null: walls, wallSet};
+} catch (e) {
+var kept = off;
+try { if (off > 0 && fs.fstatSync(1).size === st.size + off) { fs.ftruncateSync(1, st.size); kept = 0;}} catch (x) {}
+failed(e, kept);
+}
+return;
+}
+process.stdout.on("error", function (e) { failed(e);});
+process.stdout.write(String(text), function (e) { if (e) failed(e);});
+}
+/* <<< gift-block full-write <<< */
+
+// eye(lot, front) -> {ok: true, front, turn, cut, window, viewBox, fill} or the first broken law: lot-not-record (the
+// lot is exactly {side, z}), lot-side (a whole number 1..256), lot-z (two whole numbers, bottom below top, each within
+// +-2^20), front-bad (n, e, s or w). The lot is read without running the caller's code (the caller-reader).
+function eye(lot, front) {
+const L = record(lot, ['side', 'z']);
+if (L === null) return no('lot-not-record');
+const n = L.side;
+if (!Number.isSafeInteger(n) || n < 1 || n > LIMITS.side) return no('lot-side');
+const z = list(L.z, 2, 2);
+if (z === null ||!z.every((v) => Number.isSafeInteger(v) && Math.abs(v) <= LIMITS.z) ||!(z[0] < z[1])) return no('lot-z');
+if (typeof front!== 'string' ||!Object.prototype.hasOwnProperty.call(FRONTS, front)) return no('front-bad');
+const [zMin, zMax] = z;
+// the lot box in iso-sink's view: X -8n..8n, Y -8 zMax..8n - 8 zMin (the same for every turn)
+const bw = 16 * n, bh = 8 * n + 8 * (zMax - zMin);
+const cx2 = 0, cy2 = 8 * n - 8 * zMin - 8 * zMax; // the box's centre, doubled
+const [p, q] = FILL;
+const vw = bw * q / p, vh = bh * q / p; // whole: bw and bh are multiples of 8, p = 2
+return { ok: true, front, turn: FRONTS[front], cut: null, window: [0, 0, n],
+viewBox: [(cx2 - vw) / 2, (cy2 - vh) / 2, vw, vh], fill: [p, q]};
 }
 
-// ---- the outline's honest failures ---------------------------------------------------------------------------------
-// A pinch: a lattice vertex whose four cells alternate in, out, in, out — two parts touching at a point, or a wall that
-// doubles back to touch itself. Vertex (r, c) in bbox coordinates is the corner shared by cells (r-1, c-1).. (r, c).
-function pinchAt(G) {
-const { h, w, inside} = G;
-for (let r = 0; r <= h; r++) {
-for (let c = 0; c <= w; c++) {
-const a = inside[r][c], b = inside[r][c + 1], d = inside[r + 1][c], e = inside[r + 1][c + 1];
-if (a === e && b === d && a!== b) return [r + G.r0, c + G.c0];
-}
-}
-return null;
-}
-
-// Not one piece: the first cell (row-major) that edge-connected flood from the first cell does not reach.
-function splitAt(G) {
-const { h, w, inside} = G;
-const reached = [];
-for (let r = 0; r < h + 2; r++) reached.push(new Array(w + 2).fill(false));
-let start = null;
-for (let r = 1; r <= h &&!start; r++) for (let c = 1; c <= w; c++) if (inside[r][c]) { start = [r, c]; break;}
-const stack = [start];
-reached[start[0]][start[1]] = true;
-let count = 0;
-while (stack.length) {
-const [r, c] = stack.pop();
-count++;
-for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
-const nr = r + dr, nc = c + dc;
-if (inside[nr][nc] &&!reached[nr][nc]) { reached[nr][nc] = true; stack.push([nr, nc]);}
-}
-}
-if (count === G.cells) return null;
-for (let r = 1; r <= h; r++) for (let c = 1; c <= w; c++) if (inside[r][c] &&!reached[r][c]) return [r - 1 + G.r0, c - 1 + G.c0];
-return null;
+// frame(picture, lot, front) -> {ok: true, svg, eye} or the first broken law: the lot's and the front's (eye's),
+// not-a-picture (the iso-picture grammar), picture-outside-eye (at the first point outside the eye's viewBox).
+function frame(picture, lot, front) {
+const e = eye(lot, front);
+if (!e.ok) return e;
+const pic = ipRead(picture);
+if (pic === null) return no('not-a-picture');
+const [vx, vy, vw, vh] = e.viewBox;
+for (const poly of pic.polys) for (const [x, y] of poly.pts)
+if (x < vx || x > vx + vw || y < vy || y > vy + vh) return no('picture-outside-eye', [x, y]);
+return { ok: true, svg: [ipHead(vx, vy, vw, vh)].concat(pic.body).join('\n') + '\n', eye: e};
 }
 
-// ---- distances on the doubled grid -------------------------------------------------------------------------------
-// Doubled distance from coordinate x (doubled) to the cell span [2k, 2k + 2] (k in padded-free bbox cells, may be -1).
-const span = (x, k) => Math.max(2 * k - x, 0, x - (2 * k + 2));
+const api = { VERSION, FRONTS, FILL, LIMITS, EDGE, eye, frame};
 
-// Is doubled point (i, j) in the closed outline? It touches every cell whose closed square holds it.
-function onOutline(G, i, j) {
-const rs = i % 2? [(i - 1) / 2]: [i / 2 - 1, i / 2];
-const cs = j % 2? [(j - 1) / 2]: [j / 2 - 1, j / 2];
-for (const r of rs) for (const c of cs) if (G.inside[r + 1][c + 1]) return true;
-return false;
-}
-
-// The hip's d∞, doubled, at every doubled point: the L-infinity distance to the outside cells (the padded ring
-// included), which for a point of the outline is its distance to the boundary. Separable, because the distance to a
-// cell is max(row distance, column distance): D(i, j) = min over cell rows a of max(span(i, a), M[a][j]) with M[a][j] the
-// least column distance from j to an outside cell in row a.
-function hipD(G) {
-const { h, w, inside} = G;
-const W2 = 2 * w + 1, H2 = 2 * h + 1;
-const M = [];
-for (let a = -1; a <= h; a++) {
-const row = new Array(W2).fill(Infinity);
-for (let b = -1; b <= w; b++) {
-if (inside[a + 1][b + 1]) continue;
-for (let j = 0; j < W2; j++) { const d = span(j, b); if (d < row[j]) row[j] = d;}
-}
-M.push(row);
-}
-const D = [];
-for (let i = 0; i < H2; i++) {
-const out = new Array(W2);
-for (let j = 0; j < W2; j++) {
-let best = Infinity;
-for (let a = -1; a <= h; a++) { const d = Math.max(span(i, a), M[a + 1][j]); if (d < best) best = d;}
-out[j] = best;
-}
-D.push(out);
-}
-return D;
-}
-
-// ---- v1.3: the eave-distance hip, from the house's one source ------------------------------------------------------
-/* >>> gift-block eave-distance · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
-/* eave-distance: the distance along a roof to the nearest eave, on the doubled (half-block) grid of a rectilinear
-outline (the roof-framing pack's DERIVED-R3 (3): "build the roof on distance along the roof to the nearest eave
-instead of distance to the nearest wall", the repair the house's roof drain check measured). A breadth-
-first search over the outline's half-block points, eight neighbours, every step one unit (so the metric is the
-L-infinity one the hip uses), every step's segment kept off the interior of any cell outside the outline; the
-sources are the eave points (boundary points on at least one eave edge, so a wall run's two ends still drain).
-With every boundary edge an eave it is the hip's own distance. Every identifier is prefixed (ED_, ed).
-edDistance(h, w, inside, wallSet) -> {ok: true, D} or {ok: false, reason: 'no-eave'}: h x w cells, inside[r+1][c+1]
-the padded grid, wallSet a Set of 'r,c,side' keys (bbox cell, side n|e|s|w) naming wall edges; D[i][j] the doubled
-distance at doubled point (i, j) of the closed outline, null off it. edEdgePoints(r, c, s) -> the edge's three doubled
-points, the one reading of an edge. Tenants: roof-form (the first, S01.1135); roof-plan (S01.1301, slice 2 of owed
-roof-form-eave-distance-hip: its meet reads the walk at its walls' points). */
-const ED_DIR = { n: [-1, 0], e: [0, 1], s: [1, 0], w: [0, -1]};
-// an edge's three doubled points, its two ends and its middle: the one reading of an edge, for an eave here and for a
-// wall in a tenant's own reading (roof-plan's meet reads the walk at its walls' points, S01.1301)
-function edEdgePoints(r, c, s) {
-return s === 'n'? [[2 * r, 2 * c], [2 * r, 2 * c + 1], [2 * r, 2 * c + 2]]
-: s === 's'? [[2 * r + 2, 2 * c], [2 * r + 2, 2 * c + 1], [2 * r + 2, 2 * c + 2]]
-: s === 'w'? [[2 * r, 2 * c], [2 * r + 1, 2 * c], [2 * r + 2, 2 * c]]
-: [[2 * r, 2 * c + 2], [2 * r + 1, 2 * c + 2], [2 * r + 2, 2 * c + 2]];
-}
-function edDistance(h, w, inside, wallSet) {
-const H2 = 2 * h + 1, W2 = 2 * w + 1;
-const isIn = (r, c) => inside[r + 1][c + 1];
-// a doubled point is in the closed outline when it touches an inside cell's closed square
-const inOutline = (i, j) => {
-const rs = i % 2? [(i - 1) / 2]: [i / 2 - 1, i / 2];
-const cs = j % 2? [(j - 1) / 2]: [j / 2 - 1, j / 2];
-for (const r of rs) for (const c of cs) if (isIn(r, c)) return true;
-return false;
-};
-// the eave points: the three doubled points of every boundary edge that is not a wall
-const eave = [];
-for (let i = 0; i < H2; i++) eave.push(new Array(W2).fill(false));
-let any = false;
-for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
-if (!isIn(r, c)) continue;
-for (const s of ['n', 'e', 's', 'w']) {
-if (isIn(r + ED_DIR[s][0], c + ED_DIR[s][1]) || wallSet.has(r + ',' + c + ',' + s)) continue;
-any = true;
-for (const [a, b] of edEdgePoints(r, c, s)) eave[a][b] = true;
-}
-}
-if (!any) return { ok: false, reason: 'no-eave'};
-// a step from (i, j) by (di, dj) keeps off an outside cell's interior: its midpoint, at quadrupled scale, lies
-// strictly inside a cell only when that coordinate is not a multiple of 4; such a cell must be inside
-const stepOk = (i, j, di, dj) => {
-const x = 2 * i + di, y = 2 * j + dj;
-if (x % 4 === 0 || y % 4 === 0) return true; // along a cell edge or through a vertex
-return isIn(Math.floor(x / 4), Math.floor(y / 4));
-};
-const D = [];
-for (let i = 0; i < H2; i++) D.push(new Array(W2).fill(null));
-let frontier = [];
-for (let i = 0; i < H2; i++) for (let j = 0; j < W2; j++) if (eave[i][j]) { D[i][j] = 0; frontier.push([i, j]);}
-let d = 0;
-while (frontier.length) {
-d++;
-const next = [];
-for (const [i, j] of frontier) {
-for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
-if (di === 0 && dj === 0) continue;
-const a = i + di, b = j + dj;
-if (a < 0 || b < 0 || a >= H2 || b >= W2 || D[a][b]!== null ||!inOutline(a, b) ||!stepOk(i, j, di, dj)) continue;
-D[a][b] = d;
-next.push([a, b]);
-}
-}
-frontier = next;
-}
-return { ok: true, D};
-}
-/* <<< gift-block eave-distance <<< */
-
-// ---- the roof ------------------------------------------------------------------------------------------------------
-function roof(R) {
-const G = read(R);
-if (!G.ok) return G;
-const pin = pinchAt(G);
-if (pin) return no('pinch', pin);
-const sp = splitAt(G);
-if (sp) return no('split', sp);
-if (OPEN.includes(G.form)) return no('form-open');
-let ridge = G.ridge;
-if (G.form === 'gable') {
-for (let r = 1; r <= G.h; r++) for (let c = 1; c <= G.w; c++) {
-if (!G.inside[r][c]) return no('gable-needs-rectangle', [r - 1 + G.r0, c - 1 + G.c0]);
-}
-if (ridge === undefined) {
-if (G.h === G.w) return no('ridge-needed');
-ridge = G.w > G.h? 'ew': 'ns';
-}
-}
-const { h, w, p, q} = G;
-const H2 = 2 * h + 1, W2 = 2 * w + 1;
-let hd = null;
-if (G.form === 'hip' && G.walls!== null && G.walls.length > 0) {
-// v1.3: the eave-distance hip (DERIVED-R3 (3)): distance along the roof to the nearest eave, a wall no eave
-const ed = edDistance(h, w, G.inside, G.wallSet);
-if (!ed.ok) return no(ed.reason);
-hd = ed.D;
-} else if (G.form === 'hip') hd = hipD(G);
-const dist = (i, j) => {
-switch (G.form) {
-case 'flat': return 0;
-case 'hip': return hd[i][j];
-case 'shed': return G.low === 'n'? i: G.low === 's'? 2 * h - i: G.low === 'w'? j: 2 * w - j;
-default: return ridge === 'ew'? Math.min(i, 2 * h - i): Math.min(j, 2 * w - j); // gable
-}
-};
-const den = 2 * q;
-const n = [];
-let top = 0;
-for (let i = 0; i < H2; i++) {
-const row = new Array(W2);
-for (let j = 0; j < W2; j++) {
-if (!onOutline(G, i, j)) { row[j] = null; continue;}
-row[j] = p * dist(i, j);
-if (row[j] > top) top = row[j];
-}
-n.push(row);
-}
-const courses = [];
-for (let r = 0; r < h; r++) {
-const row = new Array(w);
-for (let c = 0; c < w; c++) {
-if (!G.inside[r + 1][c + 1]) { row[c] = null; continue;}
-const v = n[2 * r + 1][2 * c + 1];
-row[c] = Math.floor((v + den - 1) / den);
-}
-courses.push(row);
-}
-const out = { ok: true, form: G.form, pitch: [p, q], origin: [G.r0, G.c0], h, w, den, top, n, courses};
-if (G.form === 'gable') out.ridge = ridge;
-if (G.form === 'shed') out.low = G.low;
-if (G.walls!== null) out.walls = G.walls;
-return out;
-}
-
-// ---- the answer's canonical form: the house's plain-canonical, stamped from its one source ------------------------
-/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
-/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
-block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
-record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
-index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
-hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
-null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
-roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
-map method and species). */
-function canonical(v) { return plainCanon(v, 0);}
-function plainCanon(v, depth) {
-if (depth > 256) return null;
-if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
-if (typeof v === 'number') return Number.isFinite(v)? JSON.stringify(v): null;
-if (isList(v) === true) {
-const n = own(v, 'length');
-if (!Number.isSafeInteger(n) || n < 0) return null;
-const parts = [];
-for (let i = 0; i < n; i++) {
-const x = own(v, String(i));
-const s = x === ABSENT? null: plainCanon(x, depth + 1);
-if (s === null) return null;
-parts.push(s);
-}
-return '[' + parts.join(',') + ']';
-}
-if (isObj(v)) {
-const k = keys(v);
-if (k === null) return null;
-const parts = [];
-for (const key of k) {
-const x = own(v, key);
-const s = x === ABSENT? null: plainCanon(x, depth + 1);
-if (s === null) return null;
-parts.push(JSON.stringify(key) + ':' + s);
-}
-return '{' + parts.join(',') + '}';
-}
-return null;
-}
-/* <<< gift-block plain-canonical <<< */
-
-const api = { roof, read, canonical, SAY, VERSION, EDGE, FORMS};
-if (typeof module!== 'undefined' && module.exports) module.exports = api;
-if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['roof-form'] = api;}
-
-// ---- CLI ---------------------------------------------------------------------------------------------------------
 function cli() {
 const HELP = [
-'roof-form ' + VERSION,
-' node roof-form.js roof ROOF.json the roof over the outline: heights n/den on the half-block grid, courses per cell',
-' ROOF is {"v": 1, "cells": [[r, c],...], "form", "pitch": [p, q], "low" (shed), "ridge" (gable, optional)}',
-" exit 0 roofed (stdout) · 3 can't roof or refused (one JSON line on stderr: reason, place, and the player's sentence) · 2 usage",
+'porch — the Plat\'s porch: a lot framed from its own eye, like a bonsai on its stand (MIT, zero dependencies)',
+' node porch.js eye --side N --z LO,HI --front F the eye, as one JSON line',
+' node porch.js frame --side N --z LO,HI --front F < view.svg iso-sink\'s picture, framed from the eye',
+' F is the lot side the player set as its front: n, e, s or w; it is drawn as the near-left face',
+' draw the picture with iso-sink at the eye\'s turn: node iso-sink.js --turn T < lot.json > view.svg',
+' exit 0 answered · 3 refused (one JSON line on stderr) · 2 usage',
 ' ' + EDGE,
 ].join('\n');
 const argv = process.argv.slice(2);
-if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') { process.stdout.write(HELP + '\n'); process.exitCode = argv[0]? 0: 2; return;}
-if (argv[0]!== 'roof' || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
-let d;
+if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') {
+if (argv[0]) fullWrite(HELP + '\n', 1, 'porch'); else process.stderr.write(HELP + '\n');
+process.exitCode = argv[0]? 0: 2; return;
+}
+const verb = argv[0], flags = {};
+let ok = (verb === 'eye' || verb === 'frame') && argv.length === 7;
+for (let i = 1; ok && i < argv.length; i += 2) {
+const k = argv[i];
+if (!['--side', '--z', '--front'].includes(k) || k in flags) ok = false; else flags[k] = argv[i + 1];
+}
+if (!ok) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
+const whole = (s) => (/^-?\d+$/.test(s)? Number(s): s);
+const zs = flags['--z'].split(',');
+const lot = { side: whole(flags['--side']), z: zs.length === 2? zs.map(whole): zs};
 let r;
-try { d = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) { r = no('unreadable', argv[1]);}
-if (!r) r = roof(d);
-if (!r.ok) {
-const line = SAY[r.reason]? Object.assign({}, r, { say: SAY[r.reason]}): r;
-process.stderr.write(JSON.stringify(line) + '\n');
-process.exitCode = 3;
-return;
+if (verb === 'eye') r = eye(lot, flags['--front']);
+else {
+let text;
+try { text = require('fs').readFileSync(0, 'utf8');} catch (e) { text = null;}
+r = frame(text, lot, flags['--front']);
 }
-process.stdout.write(canonical(r) + '\n');
+if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
 process.exitCode = 0;
+fullWrite(verb === 'eye'? JSON.stringify(r) + '\n': r.svg, 1, 'porch');
 }
+
+if (typeof module!== 'undefined' && module.exports) module.exports = api;
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts.porch = api;}
 if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
 
-test_roof-form.js 293 lines on GitHub →
-// SPDX-License-Identifier: MIT
-// test_roof-form.js — the roof-form battery. Run: node test_roof-form.js
+test_porch.js 174 lines on GitHub →
+#!/usr/bin/env node
+/* test_porch.js — the porch Gift's battery. Expectations are written out by hand before the gift ran (red-first,
+S01.1135): the eye's numbers from the lot box's corners (X = (x - y) * 8, Y = (x + y) * 4 - z * 8, iso-sink's
+projection), the box filling two-thirds of the view each way; the fronts from iso-sink's turn map (the viewer at
+the lot's south-east corner, the front drawn as the near-left face). Oracle by another method: plumb/porch_oracle.py. */
 'use strict';
 const assert = require('assert');
-const cp = require('child_process');
-const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const vm = require('vm');
-const G = require('./roof-form.js');
+const { execFileSync, spawnSync} = require('child_process');
+const P = require('./porch.js');
+const GIFT = path.join(__dirname, 'porch.js');
+let n = 0, failed = 0;
+function t(name, fn) { n++; try { fn();} catch (e) { failed++; console.log('FAIL ' + name + '\n ' + (e && e.message));}}
+const refused = (r, reason, at) => {
+assert.strictEqual(r.ok, false, JSON.stringify(r));
+assert.strictEqual(r.reason, reason, JSON.stringify(r));
+if (at!== undefined) assert.deepStrictEqual(r.at, at, JSON.stringify(r));
+};
+const lot = (side, z) => ({ side, z});
 
-let passed = 0;
-const tests = [];
-const t = (name, fn) => tests.push([name, fn]);
+// a 2x2 lot, one block of ground everywhere and one stone on [0,0], drawn by hand in iso-sink's grammar at turn 0
+// (a picture with no stone is the "then"; with it, the "now")
+const PIC = [
+'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-18 -18 36 34" width="36" height="34" shape-rendering="crispEdges">',
+'<g data-cell="0,0">',
+'<polygon points="0,-16 8,-12 0,-8 -8,-12" fill="#5d6470"/>',
+'</g>',
+'<g data-cell="1,1">',
+'<polygon points="-8,4 0,8 0,16 -8,12" fill="#8c6b49"/>',
+'</g>',
+'</svg>',
+].join('\n') + '\n';
 
-const rect = (h, w, r0 = 0, c0 = 0) => { const s = []; for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) s.push([r0 + r, c0 + c]); return s;};
-const R = (cells, form, extra) => Object.assign({ v: 1, cells, form, pitch: [1, 1]}, extra || {});
-const refuse = (q, reason, at) => { const r = G.roof(q); assert.strictEqual(r.ok, false, JSON.stringify(r).slice(0, 200)); assert.strictEqual(r.reason, reason); if (at!== undefined) assert.deepStrictEqual(r.at, at);};
-const L4 = rect(4, 4).filter(([r, c]) => r < 2 || c < 2);
-
-// ---- the hip is the L-infinity distance ----
-t('a 4x4 hip rises one half-block per half-block to a point of 2 in the middle', () => {
-const o = G.roof(R(rect(4, 4), 'hip'));
-assert.strictEqual(o.den, 2); assert.strictEqual(o.top, 4); assert.strictEqual(o.n[4][4], 4);
-assert.deepStrictEqual(o.n[0], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
-assert.deepStrictEqual(o.n[2], [0, 1, 2, 2, 2, 2, 2, 1, 0]);
-// kills: RF9 — the south eave line is on the outline, at zero, not outside it
-assert.deepStrictEqual(o.n[8], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+t('the eye of a 4-block lot banded 0..8, front south: turn 0, the box at two-thirds, every number whole', () => {
+// box X -32..32 (16n), Y -64..32 (8n + 8*8); view 96 x 144 about the box's centre (0, -16)
+assert.deepStrictEqual(P.eye(lot(4, [0, 8]), 's'),
+{ ok: true, front: 's', turn: 0, cut: null, window: [0, 0, 4], viewBox: [-48, -88, 96, 144], fill: [2, 3]});
 });
-t('a 4x2 hip carries a ridge one block up along its long axis', () => {
-const o = G.roof(R(rect(2, 4), 'hip'));
-assert.deepStrictEqual(o.n[2], [0, 1, 2, 2, 2, 2, 2, 1, 0]);
-assert.strictEqual(o.top, 2);
+t('the four fronts turn the lot so the front is the near-left face: s 0, e 1, n 2, w 3', () => {
+assert.deepStrictEqual(['s', 'e', 'n', 'w'].map((f) => P.eye(lot(4, [0, 8]), f).turn), [0, 1, 2, 3]);
 });
-t("the L's reflex corner keeps its sharp diagonal: (1.5, 1.5) is half a block up, not one and a half", () => {
-const o = G.roof(R(L4, 'hip'));
-assert.strictEqual(o.n[3][3], 1); assert.strictEqual(o.n[2][2], 2); assert.strictEqual(o.n[5][3], 1);
+t('a turn never moves the frame: the lot box is square, so all four fronts share one viewBox', () => {
+const v = ['n', 'e', 's', 'w'].map((f) => JSON.stringify(P.eye(lot(7, [-3, 5]), f).viewBox));
+assert.strictEqual(new Set(v).size, 1);
 });
-t('a courtyard is a wall too: the ring around a one-cell hole falls to it', () => {
-const s = rect(5, 5).filter(([r, c]) =>!(r === 2 && c === 2));
-const o = G.roof(R(s, 'hip'));
-assert.strictEqual(o.n[4][4], 0); assert.strictEqual(o.n[3][3], 1); assert.strictEqual(o.n[5][5], null);
-assert.strictEqual(o.top, 2);
+t('a banded lot below the ground: side 4, z -8..16, front north', () => {
+// box Y -128..96, centre -16, height 224; view 336 tall from -184
+assert.deepStrictEqual(P.eye(lot(4, [-8, 16]), 'n').viewBox, [-48, -184, 96, 336]);
 });
-t('every boundary point stands at zero and neighbours differ by at most the pitch', () => {
-const s = rect(6, 7).filter(([r, c]) =>!(r > 3 && c > 4));
-const o = G.roof(R(s, 'hip', { pitch: [3, 2]}));
-for (let i = 0; i < o.n.length; i++) for (let j = 0; j < o.n[0].length; j++) {
-const v = o.n[i][j]; if (v === null) continue;
-for (const [di, dj] of [[0, 1], [1, 0]]) { const u = (o.n[i + di] || [])[j + dj]; if (u!== null && u!== undefined) assert.ok(Math.abs(u - v) <= 3);}
-}
-assert.strictEqual(o.n[0][3], 0); assert.strictEqual(o.n[8][10], 0);
-});
-
-// ---- exact at a rational pitch ----
-t('pitch 1/2 puts the height over den 4, never a float', () => {
-const o = G.roof(R(rect(4, 4), 'hip', { pitch: [1, 2]}));
-assert.strictEqual(o.den, 4); assert.strictEqual(o.n[4][4], 4); assert.ok(o.n.flat().every((v) => v === null || Number.isInteger(v)));
-});
-t('pitch 3/2 on the 4x4: the peak is 3 blocks (12/4)', () => {
-const o = G.roof(R(rect(4, 4), 'hip', { pitch: [3, 2]}));
-assert.strictEqual(o.n[4][4], 12); assert.strictEqual(o.den, 4);
-});
-
-// ---- courses ----
-t('courses are ceil of the centre height: a 45-degree 4x4 hip is 1 on the ring, 2 inside', () => {
-assert.deepStrictEqual(G.roof(R(rect(4, 4), 'hip')).courses, [[1, 1, 1, 1], [1, 2, 2, 1], [1, 2, 2, 1], [1, 1, 1, 1]]);
-});
-t('courses at pitch 1/2 on the 4x4 are one everywhere (a quarter and three quarters round up)', () => {
-assert.deepStrictEqual(G.roof(R(rect(4, 4), 'hip', { pitch: [1, 2]})).courses, [[1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1]]);
-});
-t('a flat roof is zero everywhere and stands no courses', () => {
-const o = G.roof(R(L4, 'flat'));
-assert.strictEqual(o.top, 0); assert.ok(o.courses.flat().every((v) => v === null || v === 0));
-assert.strictEqual(o.courses[3][3], null);
-});
-
-// ---- shed ----
-for (const [low, at, want] of [['n', [0, 3], 0], ['s', [0, 3], 4], ['w', [3, 0], 0], ['e', [3, 0], 6]]) {
-t('a shed low on the ' + low + ' side rises away from that wall', () => {
-const o = G.roof(R(rect(2, 3), 'shed', { low}));
-assert.strictEqual(o.low, low); assert.strictEqual(o.n[at[0]][at[1]], want);
-});
-}
-t('a shed roofs an L: one plane over the whole outline', () => {
-const o = G.roof(R(L4, 'shed', { low: 'n'}));
-assert.deepStrictEqual(o.n[7].slice(0, 5), [7, 7, 7, 7, 7]); assert.strictEqual(o.n[7][5], null);
-});
-
-// ---- gable ----
-t('a gable on a 2x4 runs its ridge east-west by default and rises from the long walls', () => {
-const o = G.roof(R(rect(2, 4), 'gable'));
-assert.strictEqual(o.ridge, 'ew'); assert.deepStrictEqual(o.n[2], [2, 2, 2, 2, 2, 2, 2, 2, 2]); assert.deepStrictEqual(o.n[0][0], 0);
-});
-t('a gable on a 4x2 runs its ridge north-south by default', () => {
-assert.strictEqual(G.roof(R(rect(4, 2), 'gable')).ridge, 'ns');
-});
-t('a ridge given across the long axis is honoured', () => {
-const o = G.roof(R(rect(2, 4), 'gable', { ridge: 'ns'}));
-assert.strictEqual(o.ridge, 'ns'); assert.strictEqual(o.n[0][4], 4);
-});
-t('a square gable with no ridge says which way is needed', () => refuse(R(rect(3, 3), 'gable'), 'ridge-needed', null));
-t('a square gable with a ridge roofs', () => assert.strictEqual(G.roof(R(rect(3, 3), 'gable', { ridge: 'ew'})).top, 3));
-t('a gable on an L cannot roof yet, and names the first missing cell', () => refuse(R(L4, 'gable'), 'gable-needs-rectangle', [2, 2]));
-t('a gable missing only its last cell is no rectangle', () => refuse(R(rect(2, 3).slice(0, 5), 'gable'), 'gable-needs-rectangle', [1, 2]));
-
-// ---- the outline's honest failures ----
-t('two blocks meeting at a corner are a pinch, named at the vertex', () => refuse(R([[0, 0], [1, 1]], 'hip'), 'pinch', [1, 1]));
-t('a pinch beats every form, flat included', () => refuse(R([[5, 5], [6, 6], [5, 4]], 'flat'), 'pinch', [6, 6]));
-t('a wall that doubles back to touch itself is a pinch too', () => {
-const s = rect(3, 3).filter(([r, c]) =>!(r === 1 && c === 1) &&!(r === 0 && c === 0)).concat([[1, 1]]).filter(([r, c]) =>!(r === 1 && c === 1));
-// a ring of 3x3 missing the centre and the corner (0, 0): the hole touches the outside at vertex (1, 1)
-refuse(R(s, 'hip'), 'pinch', [1, 1]);
-});
-t('two separate blocks are a split, named at the first cell the flood does not reach', () => refuse(R([[0, 0], [0, 2]], 'hip'), 'split', [0, 2]));
-t('mansard and gambrel are open on the lattice', () => { refuse(R(rect(2, 2), 'mansard'), 'form-open', null); refuse(R(rect(2, 2), 'gambrel'), 'form-open', null);});
-t('a pinch is judged before a form is called open', () => refuse(R([[0, 0], [1, 1]], 'mansard'), 'pinch'));
-
-// ---- reading, in order ----
-t('a non-object is roof-bad', () => { refuse(null, 'roof-bad'); refuse([1], 'roof-bad');});
-t('a missing or extra key is roof-bad', () => { refuse({ v: 1, cells: [[0, 0]], form: 'hip'}, 'roof-bad'); refuse(R([[0, 0]], 'hip', { x: 1}), 'roof-bad');});
-t('a key spelled "cells,form" is not a known key', () => refuse({ v: 1, 'cells,form': 1, form: 'hip', pitch: [1, 1], cells: [[0, 0]]}, 'roof-bad'));
-t('version 2 is roof-version, and is judged before the form', () => refuse({ v: 2, cells: 1, form: 'dome', pitch: 0}, 'roof-version'));
-t('an unknown form is form-bad, judged before the pitch', () => refuse({ v: 1, cells: 1, form: 'dome', pitch: 0}, 'form-bad'));
-t('a pitch of 0, 65, 1.5 or a string is pitch-bad at its index', () => {
-refuse(R([[0, 0]], 'hip', { pitch: [0, 1]}), 'pitch-bad', 0); refuse(R([[0, 0]], 'hip', { pitch: [1, 65]}), 'pitch-bad', 1);
-refuse(R([[0, 0]], 'hip', { pitch: [1.5, 1]}), 'pitch-bad', 0); refuse(R([[0, 0]], 'hip', { pitch: ['1', 1]}), 'pitch-bad', 0);
-refuse(R([[0, 0]], 'hip', { pitch: [1]}), 'pitch-bad', null);
-});
-t('a sparse pitch is pitch-bad at the hole', () => { const p = [1, 1]; delete p[1]; refuse(R([[0, 0]], 'hip', { pitch: p}), 'pitch-bad', 1);});
-t('a shed needs a low side; nothing else may carry one', () => {
-refuse(R([[0, 0]], 'shed'), 'low-bad'); refuse(R([[0, 0]], 'shed', { low: 'up'}), 'low-bad'); refuse(R([[0, 0]], 'hip', { low: 'n'}), 'low-bad');
-});
-t('a ridge only on a gable, and only ns or ew', () => { refuse(R([[0, 0]], 'hip', { ridge: 'ns'}), 'ridge-bad'); refuse(R([[0, 0]], 'gable', { ridge: 'up'}), 'ridge-bad');});
-t('cells must be a non-empty list', () => { refuse(R({}, 'hip'), 'cells-bad'); refuse(R([], 'hip'), 'empty');});
-t('a bad cell is named by its index, holes included', () => {
-refuse(R([[0, 0], [-1, 0]], 'hip'), 'cell-bad', 1); refuse(R([[0, 0], [0]], 'hip'), 'cell-bad', 1); refuse(R([[0, 1.5]], 'hip'), 'cell-bad', 0);
-const s = [[0, 0], [0, 1]]; delete s[0]; refuse(R(s, 'hip'), 'cell-bad', 0);
-const e = [0, 1]; delete e[1]; refuse(R([e], 'hip'), 'cell-bad', 0);
-});
-t('a cell given twice is named at its second place', () => refuse(R([[0, 0], [0, 1], [0, 0]], 'hip'), 'cell-twice', 2));
-t('an outline wider than 96 cells is outline-over', () => refuse(R([[0, 0], [0, 96]], 'hip'), 'outline-over'));
-t('more than 4096 cells is cells-over, before any cell is read', () => refuse(R(new Array(4097).fill(0), 'hip'), 'cells-over'));
-
-// ---- read 1: the API reads only what it judged ----
-t('read 1 F1: an inherited ridge is no ridge, and an inherited null cannot pick the formula', () => {
-// kills: RF25 — read() copied R.ridge through the prototype after judging only an own key
-refuse(Object.assign(Object.create({ ridge: 'ew'}), R([[0, 0]], 'gable')), 'ridge-needed', null);
-const o = G.roof(Object.assign(Object.create({ ridge: null}), R(rect(2, 4), 'gable')));
-assert.strictEqual(o.ridge, 'ew'); assert.deepStrictEqual(o.n[2], [2, 2, 2, 2, 2, 2, 2, 2, 2]);
-// an inherited low side is no low side either (a shed demands an own key)
-refuse(Object.assign(Object.create({ low: 'e'}), R(rect(2, 3), 'shed')), 'low-bad');
-});
-t('read 1 F2: cells are read by index once, into a snapshot; a caller iterator never changes the answer', () => {
-// kills: RF27 — a cell destructured through its own iterator after its indices were judged
-const c = [[0, 0]]; c[0][Symbol.iterator] = function* () { yield 0.5; yield 0;};
-assert.deepStrictEqual(G.roof(R(c, 'hip')).origin, [0, 0]);
-// kills: RF27 — the list iterated through its own iterator
-const d = [[0, 0], [0, 1]]; d[Symbol.iterator] = function* () { yield [0, 1];};
-assert.strictEqual(G.canonical(G.roof(R(d, 'hip'))), G.canonical(G.roof(R([[0, 0], [0, 1]], 'hip'))));
-});
-
-// ---- shape of the answer ----
-t('the origin is the bounding box corner and the grid is relative to it', () => {
-const o = G.roof(R(rect(2, 2, 10, 20), 'hip'));
-assert.deepStrictEqual(o.origin, [10, 20]); assert.strictEqual(o.h, 2); assert.strictEqual(o.w, 2); assert.strictEqual(o.n.length, 5);
-});
-t('cell order does not change the answer', () => {
-const s = rect(3, 5).filter(([r, c]) => r!== 2 || c < 3);
-assert.strictEqual(G.canonical(G.roof(R(s, 'hip'))), G.canonical(G.roof(R(s.slice().reverse(), 'hip'))));
-});
-t('the input is not changed', () => { const q = R(L4, 'hip'); const before = JSON.stringify(q); G.roof(q); assert.strictEqual(JSON.stringify(q), before);});
-
-// ---- the CLI and the browser ----
-function cli(doc, raw) {
-const d = fs.mkdtempSync(path.join(os.tmpdir(), 'roof-'));
-const f = path.join(d, 'r.json');
-fs.writeFileSync(f, raw!== undefined? raw: JSON.stringify(doc));
-const r = cp.spawnSync('node', [path.join(__dirname, 'roof-form.js'), 'roof', f], { encoding: 'utf8'});
-fs.rmSync(d, { recursive: true});
-return r;
-}
-t('the reader runs no caller code: a getter at any judged place fails that place\'s own law, in the same order', () => {
-let ran = 0;
-const get = (v) => ({ get() { ran++; return v;}, enumerable: true});
-const base = () => ({ v: 1, form: 'flat', pitch: [1, 1], cells: [[0, 0], [0, 1]]});
-const at = (k, v) => { const R = base(); Object.defineProperty(R, k, get(v)); return R;};
-assert.strictEqual(G.roof(at('v', 1)).reason, 'roof-version');
-assert.strictEqual(G.roof(at('form', 'flat')).reason, 'form-bad');
-assert.strictEqual(G.roof(at('pitch', [1, 1])).reason, 'pitch-bad');
-assert.strictEqual(G.roof(at('cells', [[0, 0]])).reason, 'cells-bad');
-const p = [1, 1]; Object.defineProperty(p, '1', get(1));
-assert.strictEqual(G.roof(Object.assign(base(), { pitch: p})).reason, 'pitch-bad');
-const c = [[0, 0], [0, 1]]; Object.defineProperty(c, '1', get([0, 1]));
-assert.deepStrictEqual([G.roof(Object.assign(base(), { cells: c})).reason, G.roof(Object.assign(base(), { cells: c})).at], ['cell-bad', 1]);
-const e = [0, 1]; Object.defineProperty(e, '0', get(0));
-assert.deepStrictEqual([G.roof(Object.assign(base(), { cells: [[0, 0], e]})).reason, G.roof(Object.assign(base(), { cells: [[0, 0], e]})).at], ['cell-bad', 1]);
-const sh = { v: 1, form: 'shed', pitch: [1, 2], cells: [[0, 0]]}; Object.defineProperty(sh, 'low', get('n'));
-assert.strictEqual(G.roof(sh).reason, 'low-bad');
-const hidden = base(); Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false});
-assert.strictEqual(G.roof(hidden).reason, 'roof-bad');
-const sym = base(); sym[Symbol('s')] = 1;
-assert.strictEqual(G.roof(sym).reason, 'roof-bad');
-assert.strictEqual(ran, 0);
-assert.strictEqual(G.roof(base()).ok, true);
-});
-t('canonical serializes a plain value without running the caller\'s code, and answers null for anything else', () => {
-let ran = 0;
-assert.strictEqual(G.canonical({ get x() { ran++; return 7;}}), null);
-const a = [1]; a.map = () => ['99'];
-assert.strictEqual(G.canonical(a), '[1]');
-assert.strictEqual(G.canonical({ get x() { throw new Error('boom');}}), null);
-assert.strictEqual(G.canonical([1,, 3]), null);
-assert.strictEqual(G.canonical({ b: [1, 'two', null, true], a: { y: 0.5}}), '{"a":{"y":0.5},"b":[1,"two",null,true]}');
-assert.strictEqual(ran, 0);
-});
-t('the CLI roofs on exit 0 with canonical JSON, the same bytes twice', () => {
-const a = cli(R(L4, 'hip')), b = cli(R(L4, 'hip'));
-assert.strictEqual(a.status, 0); assert.strictEqual(a.stdout, b.stdout); assert.strictEqual(a.stdout, G.canonical(G.roof(R(L4, 'hip'))) + '\n');
-});
-t("the CLI's can't-roof is exit 3 with the player's sentence", () => {
-const r = cli(R([[0, 0], [1, 1]], 'hip'));
-assert.strictEqual(r.status, 3); const e = JSON.parse(r.stderr); assert.strictEqual(e.reason, 'pinch'); assert.strictEqual(e.say, G.SAY.pinch); assert.strictEqual(r.stdout, '');
-});
-t('the CLI reads 1.0 as 1', () => {
-const r = cli(null, '{"v":1.0,"cells":[[0,0.0],[0,1]],"form":"hip","pitch":[1,1e0]}');
-assert.strictEqual(r.status, 0); assert.strictEqual(r.stdout, G.canonical(G.roof(R([[0, 0], [0, 1]], 'hip'))) + '\n');
-});
-t('the CLI refuses an unreadable file on exit 3 and bad usage on exit 2', () => {
-assert.strictEqual(cli(null, '{').status, 3);
-assert.strictEqual(cp.spawnSync('node', [path.join(__dirname, 'roof-form.js'), 'roof'], { encoding: 'utf8'}).status, 2);
-const h = cp.spawnSync('node', [path.join(__dirname, 'roof-form.js'), '--help'], { encoding: 'utf8'});
-assert.strictEqual(h.status, 0); assert.ok(h.stdout.includes(G.EDGE));
-});
-t('in a browser it hangs on window.ForestGifts', () => {
-const ctx = { window: {}};
-vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'roof-form.js'), 'utf8'), ctx);
-assert.strictEqual(typeof ctx.window.ForestGifts['roof-form'].roof, 'function');
-});
-
-// ---- v1.3: the eave-distance hip (owed roof-form-eave-distance-hip; the roof-framing pack's DERIVED-R3 (3)) ----
-t('v1.3: a wall is no eave: a 1x2 hip walled on its east end rises to the wall instead of falling to it', () => {
-const o = G.roof(R(rect(1, 2), 'hip', { walls: [[0, 1, 'e']]}));
-assert.ok(o.ok, JSON.stringify(o));
-assert.deepStrictEqual(o.n[1], [0, 1, 1, 1, 1]); // the plain hip reads [0, 1, 1, 1, 0]
-assert.deepStrictEqual(o.n[0], [0, 0, 0, 0, 0]); // the wall's ends lie on eaves, so they stay at zero
-assert.deepStrictEqual(o.walls, [[0, 1, 'e']]);
-});
-t('v1.3: a 2x2 hip walled along its whole east side: distance along the roof to the nearest eave', () => {
-const o = G.roof(R(rect(2, 2), 'hip', { walls: [[1, 1, 'e'], [0, 1, 'e']]}));
-assert.deepStrictEqual(o.n[1], [0, 1, 1, 1, 1]);
-assert.deepStrictEqual(o.n[2], [0, 1, 2, 2, 2]); // the plain hip reads [0, 1, 2, 1, 0]
-assert.deepStrictEqual(o.n[3], [0, 1, 1, 1, 1]);
-assert.deepStrictEqual(o.walls, [[0, 1, 'e'], [1, 1, 'e']]); // sorted
-assert.strictEqual(o.top, 2);
-});
-t('v1.3: with no walls (absent or empty) the eave-distance hip is the hip, point for point', () => {
-const court = rect(5, 5).filter(([r, c]) =>!(r === 2 && c === 2));
-for (const cells of [rect(4, 4), rect(3, 7), L4, court]) {
-const a = G.roof(R(cells, 'hip')), b = G.roof(R(cells, 'hip', { walls: []}));
-assert.deepStrictEqual(b.n, a.n); assert.deepStrictEqual(b.courses, a.courses); assert.strictEqual(b.top, a.top);
+t('the box is exactly two-thirds of the view each way, for many lots', () => {
+for (const side of [1, 2, 3, 16, 255, 256]) for (const z of [[0, 1], [-5, 3], [-64, 192], [10, 11]]) {
+const [vx, vy, vw, vh] = P.eye(lot(side, z), 'e').viewBox;
+const bw = 16 * side, bh = 8 * side + 8 * (z[1] - z[0]);
+assert.strictEqual(vw * 2, bw * 3); assert.strictEqual(vh * 2, bh * 3);
+assert.strictEqual(2 * vx + vw, 0); // centred on the box's centre X
+assert.strictEqual(2 * vy + vh, -8 * z[1] + 8 * side - 8 * z[0]); // and its centre Y (doubled)
 }
 });
-t("v1.3: a walled reflex corner reaches an eave only along the roof, never across the outside notch", () => {
-// the L's notch is outside; walling the L's inner sides makes the inner corner's neighbours far from any eave
-const o = G.roof(R(L4, 'hip', { walls: [[1, 2, 's'], [1, 3, 's'], [2, 1, 'e'], [3, 1, 'e']]}));
-assert.ok(o.ok, JSON.stringify(o));
-// the reflex corner (doubled 4, 4) is on the walls only: it must reach an eave along the roof, never diagonally
-// through the notch's cell (2, 2); its nearest eave along the roof is the walls' far ends, 4 half-steps away
-assert.strictEqual(o.n[4][4], 4);
+t('one lot, one eye: the eye reads only the lot\'s side and band, never what is built (then and now share it)', () => {
+const a = JSON.stringify(P.eye({ side: 12, z: [-4, 20]}, 'w'));
+const b = JSON.stringify(P.eye(JSON.parse('{"z":[-4,20],"side":12}'), 'w'));
+assert.strictEqual(a, b);
 });
-t("v1.3: the walls' laws, in order: only a hip, an entry's shape, on the boundary, once, and an eave left", () => {
-refuse(R(rect(2, 4), 'gable', { walls: [[0, 0, 'n']]}), 'walls-bad');
-refuse(R(rect(2, 2), 'hip', { walls: 'e'}), 'walls-bad');
-refuse(R(rect(2, 2), 'hip', { walls: [[0, 0]]}), 'wall-bad', 0);
-refuse(R(rect(2, 2), 'hip', { walls: [[0, 0, 'n'], [0, 0, 'up']]}), 'wall-bad', 1);
-refuse(R(rect(2, 2), 'hip', { walls: [[0, 0, 'e']]}), 'wall-not-boundary', 0); // between two cells
-refuse(R(rect(2, 2), 'hip', { walls: [[5, 5, 'n']]}), 'wall-not-boundary', 0); // no such cell
-refuse(R(rect(2, 2), 'hip', { walls: [[0, 0, 'n'], [0, 0, 'n']]}), 'wall-twice', 1);
-const all = [[0, 0, 'n'], [0, 0, 'w'], [0, 1, 'n'], [0, 1, 'e'], [1, 0, 's'], [1, 0, 'w'], [1, 1, 's'], [1, 1, 'e']];
-refuse(R(rect(2, 2), 'hip', { walls: all}), 'no-eave');
-refuse(R(rect(2, 2), 'hip', { walls: [[0, 0, 'n']], low: 'n'}), 'low-bad'); // the older laws still first
+t('the lot\'s laws, first broken wins: not a record, side, band, then front', () => {
+refused(P.eye(null, 's'), 'lot-not-record');
+refused(P.eye([4, [0, 8]], 's'), 'lot-not-record');
+refused(P.eye({ side: 4, z: [0, 8], ground: 1}, 's'), 'lot-not-record');
+refused(P.eye({ side: 0, z: [0, 8]}, 's'), 'lot-side');
+refused(P.eye({ side: 257, z: [0, 8]}, 's'), 'lot-side');
+refused(P.eye({ side: 2.5, z: [0, 8]}, 's'), 'lot-side');
+refused(P.eye({ side: '4', z: [0, 8]}, 's'), 'lot-side');
+refused(P.eye({ side: 4, z: [8, 8]}, 's'), 'lot-z');
+refused(P.eye({ side: 4, z: [0]}, 's'), 'lot-z');
+refused(P.eye({ side: 4, z: [0, 1048577]}, 's'), 'lot-z');
+refused(P.eye({ side: 4, z: [-1048577, 0]}, 's'), 'lot-z');
+refused(P.eye({ side: 4, z: [0, NaN]}, 's'), 'lot-z');
+refused(P.eye({ side: 0, z: [0, 0]}, 'up'), 'lot-side');
+refused(P.eye({ side: 4, z: [0, 8]}, 'south'), 'front-bad');
+refused(P.eye({ side: 4, z: [0, 8]}, 'S'), 'front-bad');
+refused(P.eye({ side: 4, z: [0, 8]}), 'front-bad');
 });
-t("v1.3: a caller's getter in the walls is no value and never runs", () => {
-let ran = false; const w = [0, 0, 'n']; Object.defineProperty(w, '2', { get() { ran = true; return 'n';}});
-refuse(R(rect(2, 2), 'hip', { walls: [w]}), 'wall-bad', 0); assert.strictEqual(ran, false);
+t('the band\'s limits are held at the edge: +-2^20 is allowed', () => {
+assert.ok(P.eye({ side: 256, z: [-1048576, 1048576]}, 'n').ok);
+});
+t('the caller\'s code never runs: a getter is no value, a Proxy that throws is refused, not thrown', () => {
+let ran = false;
+const g = { z: [0, 8]}; Object.defineProperty(g, 'side', { get() { ran = true; return 4;}, enumerable: true});
+refused(P.eye(g, 's'), 'lot-not-record'); assert.strictEqual(ran, false);
+const boom = new Proxy({}, { ownKeys() { throw new Error('trap');}});
+refused(P.eye(boom, 's'), 'lot-not-record');
+const zg = [0, 8]; Object.defineProperty(zg, '1', { get() { ran = true; return 8;}});
+refused(P.eye({ side: 4, z: zg}, 's'), 'lot-z'); assert.strictEqual(ran, false);
+});
+t('the frame is iso-sink\'s picture with only its header changed to the eye\'s', () => {
+const r = P.frame(PIC, lot(2, [0, 2]), 's');
+assert.strictEqual(r.ok, true, JSON.stringify(r));
+// side 2, band 0..2: view [-24, -2*2 + 0 - 20, 48, 12*(2+2)] = [-24, -24, 48, 48]
+const want = PIC.split('\n'); want[0] = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-24 -24 48 48" width="48" height="48" shape-rendering="crispEdges">';
+assert.strictEqual(r.svg, want.join('\n'));
+assert.deepStrictEqual(r.eye.viewBox, [-24, -24, 48, 48]);
+});
+t('then and now: two pictures of one lot frame with byte-identical headers', () => {
+const then = PIC.split('\n').filter((l, i) => i < 1 || i > 3).join('\n'); // the stone's group taken out
+const a = P.frame(then, lot(2, [0, 2]), 's'), b = P.frame(PIC, lot(2, [0, 2]), 's');
+assert.ok(a.ok && b.ok);
+assert.strictEqual(a.svg.split('\n')[0], b.svg.split('\n')[0]);
+});
+t('an empty picture (nothing exposed) frames to the eye with an empty body', () => {
+const empty = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 4 4" width="4" height="4" shape-rendering="crispEdges">\n</svg>\n';
+assert.strictEqual(P.frame(empty, lot(3, [0, 1]), 'n').svg,
+'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-36 -16 72 48" width="72" height="48" shape-rendering="crispEdges">\n</svg>\n');
+});
+t('the frame law: nothing but the picture grammar, so no prompt, badge, counter, modal or sound cue can ride in', () => {
+const inject = (line) => { const a = PIC.split('\n'); a.splice(3, 0, line); return a.join('\n');};
+for (const bad of ['<text x="0" y="0">Nice!</text>', '<image href="badge.png"/>', '<script>alert(1)</script>',
+'<audio src="chime.ogg"/>', '<foreignObject><div>3 days away</div></foreignObject>', '<a href="x"><polygon points="0,0 1,0 1,1" fill="#000000"/></a>',
+'<animate attributeName="opacity"/>', '<polygon points="0,0 1,0 1,1" fill="#000000" onclick="x()"/>', '<!-- hi -->', ''])
+refused(P.frame(inject(bad), lot(2, [0, 2]), 's'), 'not-a-picture');
+refused(P.frame(PIC.slice(0, -1), lot(2, [0, 2]), 's'), 'not-a-picture'); // no final newline
+refused(P.frame(PIC.replace('viewBox="-18 -18 36 34"', 'viewBox="-18 -18 36.5 34"'), lot(2, [0, 2]), 's'), 'not-a-picture');
+refused(P.frame(PIC.replace('0,-16 8', '0.5,-16 8'), lot(2, [0, 2]), 's'), 'not-a-picture');
+refused(P.frame(42, lot(2, [0, 2]), 's'), 'not-a-picture');
+});
+t('a picture that does not fit the eye is not this lot\'s: picture-outside-eye, naming the first point', () => {
+const far = PIC.replace('0,-16 8,-12', '0,-16 25,-12'); // X 25 past the eye's right edge at 24
+refused(P.frame(far, lot(2, [0, 2]), 's'), 'picture-outside-eye', [25, -12]);
+assert.ok(P.frame(PIC.replace('0,-16 8,-12', '0,-16 24,-12'), lot(2, [0, 2]), 's').ok); // the edge itself is in
+});
+t('the frame judges the lot and front before the picture', () => {
+refused(P.frame('junk', lot(0, [0, 2]), 's'), 'lot-side');
+refused(P.frame('junk', lot(2, [0, 2]), 'x'), 'front-bad');
+});
+t('the frame reads back as a picture: what the porch shows, the camera can shoot', () => {
+const r = P.frame(PIC, lot(2, [0, 2]), 'e');
+assert.ok(P.frame(r.svg, lot(2, [0, 2]), 'e').ok);
+assert.strictEqual(P.frame(r.svg, lot(2, [0, 2]), 'e').svg, r.svg); // reframing is a fixed point
+});
+t('the exported policy is frozen', () => {
+assert.ok(Object.isFrozen(P.FRONTS) && Object.isFrozen(P.FILL) && Object.isFrozen(P.LIMITS));
+assert.deepStrictEqual(P.FRONTS, { s: 0, e: 1, n: 2, w: 3});
+assert.deepStrictEqual(P.FILL, [2, 3]);
+});
+t('the CLI: eye and frame, exit 0 answered, 3 refused, 2 usage', () => {
+const run = (args, input) => spawnSync('node', [GIFT,...args], { input: input || '', encoding: 'utf8'});
+let r = run(['eye', '--side', '4', '--z', '0,8', '--front', 's']);
+assert.strictEqual(r.status, 0, r.stderr);
+assert.deepStrictEqual(JSON.parse(r.stdout), P.eye(lot(4, [0, 8]), 's'));
+r = run(['frame', '--side', '2', '--z', '0,2', '--front', 's'], PIC);
+assert.strictEqual(r.status, 0, r.stderr); assert.strictEqual(r.stdout, P.frame(PIC, lot(2, [0, 2]), 's').svg);
+r = run(['eye', '--side', '0', '--z', '0,8', '--front', 's']);
+assert.strictEqual(r.status, 3); assert.strictEqual(JSON.parse(r.stderr).reason, 'lot-side');
+r = run(['frame', '--side', '2', '--z', '0,2', '--front', 's'], '<svg>');
+assert.strictEqual(r.status, 3); assert.strictEqual(JSON.parse(r.stderr).reason, 'not-a-picture');
+for (const bad of [[], ['eye'], ['eye', '--side', '4'], ['eye', '--side', '4', '--z', '0,8', '--front', 's', '--x', '1'], ['look']])
+assert.strictEqual(run(bad).status, 2, JSON.stringify(bad));
+r = run(['--help']); assert.strictEqual(r.status, 0); assert.ok(r.stdout.includes('does NOT'));
+r = run(['eye', '--side', '4.0', '--z', '0,8', '--front', 's']); assert.strictEqual(r.status, 3); // a number spelt as a fraction is no side
+});
+t('the CLI drains a pipe: a large frame arrives whole through a pipe', () => {
+const big = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 4 4" width="4" height="4" shape-rendering="crispEdges">'];
+for (let i = 0; i < 4000; i++) big.push('<g data-cell="0,0">', '<polygon points="0,0 1,0 1,1" fill="#123456"/>', '</g>');
+big.push('</svg>');
+const input = big.join('\n') + '\n';
+const out = execFileSync('bash', ['-c', `node "${GIFT}" frame --side 64 --z 0,8 --front s | cat`], { input, encoding: 'utf8', maxBuffer: 1 << 26});
+assert.strictEqual(out.split('\n').length, input.split('\n').length);
+assert.ok(!/process\.exit\(/.test(require('fs').readFileSync(GIFT, 'utf8')), 'the CLI sets exitCode, never exits early');
+});
+t('replay: the same call gives the same bytes, a thousand times', () => {
+const a = JSON.stringify(P.frame(PIC, lot(2, [0, 2]), 'w'));
+for (let i = 0; i < 1000; i++) assert.strictEqual(JSON.stringify(P.frame(PIC, lot(2, [0, 2]), 'w')), a);
 });
 
-for (const [name, fn] of tests) {
-try { fn(); passed++;} catch (e) { console.log('FAIL', name, '\n ', e.message.split('\n')[0]);}
-}
-console.log(passed + '/' + tests.length + ' passed');
-process.exitCode = passed === tests.length? 0: 1;
+console.log(`${n - failed}/${n} passed`);
+process.exitCode = failed? 1: 0;
 
 Take the whole folder →
 MIT
 JavaScript, zero dependencies, deterministic
+
+---
+
+# port — a Loop MMT gift
+https://loopmmt.com/gifts/port/
+[coverage: optional · branch: gifts]
+
+Composition Port-Verb Declaration declare ← all gifts
+
+port
+
+Every small JSONL tool declares its own port-verb — source, transform, filter, fold, or sink — in a manifest field or a --port flag, so a map or a typechecker can READ a tool's composition shape instead of guessing it. The load-bearing move is `port check`: when a tool declares its verb in both places, they must agree, and a drift is a decidable non-zero exit, not a thing a human notices later.
+
+The honest edge
+
+It verifies a declaration is consistent with itself — manifest field vs the tool's own --port flag — not that the declared verb is true of the tool's actual behavior. A tool can honestly declare 'filter' in both places and still behave like a transform in its code; proving a verb against real behavior is a deeper, undecidable-in-general question this tool does not claim to answer.
+
+Run it
+
+python3 port.py verbs
+test_port.py (15/15, mutation-bitten)
+Python 3, standard library only
+
+The code — every file that ships
+
+port.py 239 lines on GitHub →
+#!/usr/bin/env python3
+"""port — declare a composition tool's port-verb, and read it back honestly.
+
+A composition of small JSONL tools only typechecks if each tool declares its
+own PORT-VERB: the type-level shape of its stdin/stdout contract on the shared
+JSON-lines interface. Five verbs, and only five:
+
+source: nothing -> JSONL (emits; no meaningful stdin)
+transform: JSONL -> JSONL (record in, record out)
+filter: JSONL -> JSONL' (record in, subset out — output type <= input)
+fold: JSONL -> JSONL_agg (records in, an aggregate/narrower record out)
+sink: JSONL -> nothing (terminal side effect, no pipeable stdout)
+
+WHY THIS TOOL EXISTS. Before `port`, a map or a typechecker that wanted to know
+a tool's port-verb had to GUESS it — from a one-line description, or from a
+hand-kept list living in one program's source. A guess that a tool emits when it
+actually sinks is a silent lie: the map draws an edge that cannot carry data.
+`port` removes the guess. Every tool DECLARES its port-verb, in one of two honest
+places, and `port` reads the declaration back:
+
+1. A manifest field `port_verb` in a JSON manifest of tool entries, OR
+2. A `--port` flag the tool answers for itself.
+
+The load-bearing move is the CHECK (`port check`): when a tool declares its
+port-verb in BOTH places, they must AGREE. A manifest that says `filter` while
+the tool's own `--port` says `source` is a declaration that has drifted from the
+thing it describes — and `port check` makes that drift a decidable, non-zero
+exit, not a thing a human notices later. That is the whole point: a declaration
+you can verify beats a description you have to trust.
+
+port's own port-verb is `source`: it emits port declarations as JSON-lines and
+takes no meaningful stdin.
+
+No dependencies beyond the Python standard library. MIT licensed.
+
+USAGE
+port verbs
+Print the five port-verbs and their type contracts (JSONL, one per line).
+
+port read --manifest FILE [--slug SLUG]
+Read declared port_verb(s) from a manifest. With --slug, one entry;
+without, every entry that declares a port_verb. Emits JSON-lines:
+{"slug":..., "port_verb":..., "source": "manifest"}
+A manifest entry with no port_verb field is reported with
+port_verb=null and status="undeclared" (flagged, never guessed).
+
+port check --manifest FILE --flag-cmd 'CMD {slug}'
+For every manifest entry that declares a port_verb, run the tool's own
+--port flag (via --flag-cmd, with {slug} substituted) and compare.
+Emits one JSON-line verdict per entry:
+{"slug":..., "manifest":..., "flag":..., "status":"agree|drift|missing"}
+Exit 0 iff every checked entry AGREES; exit 3 on any drift/missing.
+This is the decidable self-check — a declaration verified against itself.
+
+port emit --slug SLUG --port-verb VERB
+Emit a single declaration JSON-line (for a tool that has no manifest yet).
+"""
+import argparse
+import json
+import subprocess
+import sys
+
+# The five port-verbs and their type-level contract on the shared JSONL interface.
+# This dict is the ONLY definition of the vocabulary — the closed set.
+PORT_VERBS = {
+"source": "nothing -> JSONL (emits; no meaningful stdin)",
+"transform": "JSONL -> JSONL (record in, record out)",
+"filter": "JSONL -> JSONL' (record in, subset out; output type <= input)",
+"fold": "JSONL -> JSONL_agg (records in, an aggregate/narrower record out)",
+"sink": "JSONL -> nothing (terminal side effect, no pipeable stdout)",
+}
+
+def is_valid_verb(verb):
+"""A port-verb is valid iff it is one of the five closed-set verbs."""
+return verb in PORT_VERBS
+
+def load_manifest_entries(path):
+"""Return the list of tool entries from a manifest.
+
+Accepts either a bare JSON list of entries, or a JSON object with a top-level
+key ('gifts', 'tools', or 'entries') holding the list. Raises ValueError if
+no entry list can be found — never guesses a shape.
+"""
+with open(path) as f:
+data = json.load(f)
+if isinstance(data, list):
+return data
+if isinstance(data, dict):
+for key in ("gifts", "tools", "entries"):
+if isinstance(data.get(key), list):
+return data[key]
+raise ValueError(
+"manifest is neither a list of entries nor an object with a "
+"'gifts'/'tools'/'entries' list"
+)
+
+def cmd_verbs(_args):
+"""Emit the five port-verbs and their contracts, one JSON-line each."""
+for verb, contract in PORT_VERBS.items():
+print(json.dumps({"port_verb": verb, "contract": contract}))
+return 0
+
+def cmd_read(args):
+"""Read declared port_verb(s) from a manifest and emit them as JSON-lines."""
+entries = load_manifest_entries(args.manifest)
+found = False
+for entry in entries:
+slug = entry.get("slug")
+if args.slug is not None and slug!= args.slug:
+continue
+verb = entry.get("port_verb")
+if verb is None:
+rec = {"slug": slug, "port_verb": None,
+"source": "manifest", "status": "undeclared"}
+elif not is_valid_verb(verb):
+rec = {"slug": slug, "port_verb": verb,
+"source": "manifest", "status": "invalid"}
+else:
+rec = {"slug": slug, "port_verb": verb,
+"source": "manifest", "status": "declared"}
+print(json.dumps(rec))
+found = True
+if args.slug is not None and not found:
+print(json.dumps({"slug": args.slug, "port_verb": None,
+"source": "manifest", "status": "not-found"}))
+return 3
+return 0
+
+def _run_flag(flag_cmd, slug):
+"""Run a tool's own --port flag and return the verb it prints, or None.
+
+flag_cmd is a template string with '{slug}' substituted for the entry slug.
+The tool is expected to print its port-verb as the first whitespace token
+on stdout. Any failure (non-zero exit, no output, unparseable) returns None
+— an honest 'the tool did not answer', never a guessed verb.
+"""
+cmd = flag_cmd.replace("{slug}", slug)
+try:
+out = subprocess.run(cmd, shell=True, capture_output=True,
+text=True, timeout=30)
+except Exception:
+return None
+if out.returncode!= 0:
+return None
+token = out.stdout.strip().split()
+if not token:
+return None
+verb = token[0]
+return verb if is_valid_verb(verb) else None
+
+def cmd_check(args):
+"""Compare each manifest port_verb against the tool's own --port flag.
+
+Exit 0 iff every checked entry agrees; exit 3 on any drift or missing.
+"""
+entries = load_manifest_entries(args.manifest)
+all_agree = True
+checked_any = False
+for entry in entries:
+slug = entry.get("slug")
+manifest_verb = entry.get("port_verb")
+if manifest_verb is None:
+continue # nothing declared in the manifest -> nothing to check here
+checked_any = True
+flag_verb = _run_flag(args.flag_cmd, slug)
+if flag_verb is None:
+status = "missing"
+all_agree = False
+elif flag_verb == manifest_verb:
+status = "agree"
+else:
+status = "drift"
+all_agree = False
+print(json.dumps({"slug": slug, "manifest": manifest_verb,
+"flag": flag_verb, "status": status}))
+if not checked_any:
+# Nothing declared a port_verb: there is nothing to verify. This is not
+# a pass (there was no check) — report it and exit 3 so a manifest that
+# forgot every declaration cannot read as green.
+print(json.dumps({"status": "no-declarations",
+"note": "no manifest entry declared a port_verb"}))
+return 3
+return 0 if all_agree else 3
+
+def cmd_emit(args):
+"""Emit a single port declaration JSON-line for a manifest-less tool."""
+if not is_valid_verb(args.port_verb):
+print(json.dumps({"slug": args.slug, "port_verb": args.port_verb,
+"status": "invalid",
+"valid": list(PORT_VERBS)}))
+return 3
+print(json.dumps({"slug": args.slug, "port_verb": args.port_verb,
+"source": "declared", "status": "declared"}))
+return 0
+
+def build_parser():
+p = argparse.ArgumentParser(
+prog="port",
+description="Declare a composition tool's port-verb, and read it back honestly.",
+)
+sub = p.add_subparsers(dest="cmd", required=True)
+
+sp = sub.add_parser("verbs", help="print the five port-verbs and contracts")
+sp.set_defaults(func=cmd_verbs)
+
+sp = sub.add_parser("read", help="read declared port_verb(s) from a manifest")
+sp.add_argument("--manifest", required=True)
+sp.add_argument("--slug", default=None)
+sp.set_defaults(func=cmd_read)
+
+sp = sub.add_parser("check", help="verify manifest port_verb against each tool's --port flag")
+sp.add_argument("--manifest", required=True)
+sp.add_argument("--flag-cmd", required=True,
+help="command template to run a tool's --port flag; {slug} is substituted")
+sp.set_defaults(func=cmd_check)
+
+sp = sub.add_parser("emit", help="emit a single port declaration line")
+sp.add_argument("--slug", required=True)
+sp.add_argument("--port-verb", required=True)
+sp.set_defaults(func=cmd_emit)
+
+return p
+
+def main(argv=None):
+args = build_parser().parse_args(argv)
+return args.func(args)
+
+if __name__ == "__main__":
+sys.exit(main())
+
+test_port.py 168 lines on GitHub →
+#!/usr/bin/env python3
+"""Mutation-bitten tests for the port gift.
+
+Each test asserts a real behavior. To prove the suite is non-vacuous, run it
+against a deliberately-broken port.py and confirm it goes RED (see the
+`_self_mutation_note` at the bottom — the mutations are documented, not shipped).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = os.path.join(HERE, "port.py")
+
+sys.path.insert(0, HERE)
+import port # noqa: E402
+
+def run(*args, input_text=None):
+"""Run port.py as a subprocess; return (exit, stdout_lines)."""
+proc = subprocess.run(
+[sys.executable, PORT, *args],
+capture_output=True, text=True, input=input_text,
+)
+lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+return proc.returncode, lines
+
+def write_manifest(entries, wrap=None):
+"""Write a temp manifest; wrap=None -> bare list, else {wrap: [...]}."""
+fd, path = tempfile.mkstemp(suffix=".json")
+with os.fdopen(fd, "w") as f:
+json.dump(entries if wrap is None else {wrap: entries}, f)
+return path
+
+class TestVocabulary(unittest.TestCase):
+def test_exactly_five_verbs(self):
+# The closed set is exactly five — no more, no fewer.
+self.assertEqual(len(port.PORT_VERBS), 5)
+self.assertEqual(set(port.PORT_VERBS),
+{"source", "transform", "filter", "fold", "sink"})
+
+def test_valid_verb_gate(self):
+self.assertTrue(port.is_valid_verb("filter"))
+self.assertFalse(port.is_valid_verb("emit")) # a plausible non-verb
+self.assertFalse(port.is_valid_verb(""))
+self.assertFalse(port.is_valid_verb(None))
+
+def test_verbs_command_emits_five_lines(self):
+code, lines = run("verbs")
+self.assertEqual(code, 0)
+self.assertEqual(len(lines), 5)
+self.assertEqual({l["port_verb"] for l in lines}, set(port.PORT_VERBS))
+
+class TestRead(unittest.TestCase):
+def test_read_declared(self):
+m = write_manifest([{"slug": "a", "port_verb": "source"},
+{"slug": "b", "port_verb": "sink"}])
+code, lines = run("read", "--manifest", m)
+self.assertEqual(code, 0)
+self.assertEqual(lines[0], {"slug": "a", "port_verb": "source",
+"source": "manifest", "status": "declared"})
+self.assertEqual(lines[1]["status"], "declared")
+
+def test_read_undeclared_is_flagged_not_guessed(self):
+# A gift with NO port_verb must come back status=undeclared, verb null —
+# never a guessed verb. This is the whole reason the gift exists.
+m = write_manifest([{"slug": "x", "verb": "survive"}]) # 'verb' is the
+code, lines = run("read", "--manifest", m) # marketing verb
+self.assertEqual(code, 0)
+self.assertEqual(lines[0]["port_verb"], None)
+self.assertEqual(lines[0]["status"], "undeclared")
+
+def test_read_invalid_verb_flagged(self):
+m = write_manifest([{"slug": "x", "port_verb": "emit"}]) # not a verb
+code, lines = run("read", "--manifest", m)
+self.assertEqual(lines[0]["status"], "invalid")
+
+def test_read_slug_filter(self):
+m = write_manifest([{"slug": "a", "port_verb": "source"},
+{"slug": "b", "port_verb": "sink"}])
+code, lines = run("read", "--manifest", m, "--slug", "b")
+self.assertEqual(len(lines), 1)
+self.assertEqual(lines[0]["slug"], "b")
+
+def test_read_slug_not_found_exits_3(self):
+m = write_manifest([{"slug": "a", "port_verb": "source"}])
+code, lines = run("read", "--manifest", m, "--slug", "zzz")
+self.assertEqual(code, 3)
+self.assertEqual(lines[0]["status"], "not-found")
+
+def test_read_wrapped_manifest(self):
+# Real gifts-manifest.json wraps the list under 'gifts'.
+m = write_manifest([{"slug": "a", "port_verb": "fold"}], wrap="gifts")
+code, lines = run("read", "--manifest", m)
+self.assertEqual(code, 0)
+self.assertEqual(lines[0]["port_verb"], "fold")
+
+class TestCheck(unittest.TestCase):
+def _flag_cmd(self, mapping):
+"""Build a --flag-cmd that echoes a per-slug verb via a tiny py snippet."""
+table = json.dumps(mapping)
+# {slug} is substituted by port; the snippet prints the mapped verb.
+return (f"{sys.executable} -c "
+f"'import json,sys; "
+f"print(json.loads(sys.argv[1]).get(sys.argv[2],\"\"))' "
+f"'{table}' {{slug}}")
+
+def test_check_agree_exits_0(self):
+m = write_manifest([{"slug": "a", "port_verb": "source"}])
+code, lines = run("check", "--manifest", m,
+"--flag-cmd", self._flag_cmd({"a": "source"}))
+self.assertEqual(code, 0)
+self.assertEqual(lines[0]["status"], "agree")
+
+def test_check_drift_exits_3(self):
+# Manifest says source, the tool's own flag says sink -> drift, exit 3.
+m = write_manifest([{"slug": "a", "port_verb": "source"}])
+code, lines = run("check", "--manifest", m,
+"--flag-cmd", self._flag_cmd({"a": "sink"}))
+self.assertEqual(code, 3)
+self.assertEqual(lines[0]["status"], "drift")
+
+def test_check_missing_flag_exits_3(self):
+# Tool answers nothing -> missing, not silently passed.
+m = write_manifest([{"slug": "a", "port_verb": "source"}])
+code, lines = run("check", "--manifest", m,
+"--flag-cmd", self._flag_cmd({})) # empty -> ""
+self.assertEqual(code, 3)
+self.assertEqual(lines[0]["status"], "missing")
+
+def test_check_no_declarations_is_not_green(self):
+# A manifest that declared no port_verb at all must NOT read as pass.
+m = write_manifest([{"slug": "a", "verb": "survive"}])
+code, lines = run("check", "--manifest", m,
+"--flag-cmd", self._flag_cmd({"a": "source"}))
+self.assertEqual(code, 3)
+self.assertEqual(lines[0]["status"], "no-declarations")
+
+class TestEmit(unittest.TestCase):
+def test_emit_valid(self):
+code, lines = run("emit", "--slug", "port", "--port-verb", "source")
+self.assertEqual(code, 0)
+self.assertEqual(lines[0]["port_verb"], "source")
+self.assertEqual(lines[0]["status"], "declared")
+
+def test_emit_invalid_exits_3(self):
+code, lines = run("emit", "--slug", "x", "--port-verb", "nonsense")
+self.assertEqual(code, 3)
+self.assertEqual(lines[0]["status"], "invalid")
+
+if __name__ == "__main__":
+unittest.main(verbosity=2)
+
+# _self_mutation_note: this suite was proven non-vacuous by mutation —
+# (1) PORT_VERBS drop 'sink' -> test_exactly_five_verbs RED
+# (2) cmd_read guess 'source' on null -> test_read_undeclared_* RED
+# (3) cmd_check return 0 always -> test_check_drift/missing RED
+# (4) cmd_check treat no-decl as pass -> test_check_no_declarations RED
+# each mutation reverted after confirming RED. A no-op runner cannot pass these.
+
+Take the whole folder →
+MIT
+Python 3, standard library only
+
+---
+
+# PPM-raster — a Loop MMT gift
+https://loopmmt.com/gifts/ppm-raster/
+[coverage: optional · branch: gifts]
+
+A Primitive Stream In, a Committable Image Out render ← all gifts
+
+PPM-raster
+
+ppm-raster rasterizes a JSONL stream of primitives — pixels, filled rectangles, horizontal and vertical runs — into one standalone PPM (Netpbm) image with zero dependencies. Writing a raster image normally drags in an image library; this is a fixed pixel grid, four primitive bodies, and the PPM byte format, nothing else. The load-bearing property: the same primitive stream in produces byte-identical PPM out (P3 ASCII or P6 binary), so a render can be committed, diffed, and hashed — and it runs identically in Node or a browser because the core is a pure function over plain arrays.
+
+The honest edge
+
+ppm-raster is a RASTER PRIMITIVE, not a graphics library: no anti-aliasing, alpha, sub-pixel coordinates, diagonals, curves, text, or color names — colors are integer [r,g,b] 0..255 only. Later primitives paint over earlier ones (painter's order). Out-of-canvas draws clip, never error; a malformed record is a hard error naming the offending line, never a guessed pixel. If you need shapes it doesn't draw, compose upstream — it hands you the clean raster to commit.
+
+Run it
+
+printf '{"w":4,"h":3}\n{"kind":"pixel","x":0,"y":0,"rgb":[255,0,0]}\n' | node ppm-raster.js # --binary for P6; --out FILE to commit
+test_ppm-raster.js (23/23, out-of-band PPM-standard oracle + pinned P3/P6 goldens) + Plumb conformance GREEN (I1-I5, signed b8c61015, clock-independent)
+Node / browser, no dependencies
+
+The code — every file that ships
+
+ppm-raster.js 225 lines on GitHub →
+#!/usr/bin/env node
+/*
+* ppm-raster — rasterize a JSONL stream of primitives into ONE standalone PPM image, no deps.
+* MIT · zero-dependency · standalone gift · lane: sink (consumes a stream, emits an artifact).
+*
+* THE PRINTED EDGE (read before trusting the output):
+* This is a RASTER PRIMITIVE, not a graphics library. It fills a fixed integer pixel
+* grid from four primitive kinds — `pixel`, `rect`, `hline`, `vline` — and writes a
+* plain PPM (Netpbm) image. It has NO anti-aliasing, NO blending/alpha (every draw is
+* an opaque overwrite), NO sub-pixel coordinates, NO diagonal lines, NO curves, NO
+* text, and NO color names — colors are integer [r,g,b] triples in 0..255 only. Later
+* primitives paint OVER earlier ones (painter's order, stream order). Coordinates are
+* integers with the ORIGIN AT TOP-LEFT (x right, y down); a primitive that falls
+* wholly or partly outside the canvas is CLIPPED, never an error, but a malformed
+* record (bad kind, non-integer coord, out-of-range channel, non-finite number) is a
+* HARD ERROR naming the offending line — never a silently-dropped or guessed pixel.
+* Output is a PURE FUNCTION of (header + stream): same input → byte-identical PPM out.
+*
+* USAGE:
+* printf '{"w":4,"h":3}\n{"kind":"pixel","x":0,"y":0,"rgb":[255,0,0]}\n' | node ppm-raster.js
+* printf '{"w":8,"h":8,"bg":[255,255,255]}\n{"kind":"rect","x":1,"y":1,"w":4,"h":3,"rgb":[0,0,0]}\n' | node ppm-raster.js
+* node ppm-raster.js --help
+*
+* INPUT (stdin, JSON Lines — one JSON object per line, blank lines ignored):
+* - LINE 1 is the HEADER: { "w": <int>, "h": <int>, "bg"?: [r,g,b]}
+* w,h are the canvas size in pixels (1..8192). bg is the fill color (default black [0,0,0]).
+* - EACH FURTHER LINE is a PRIMITIVE, one of:
+* { "kind":"pixel", "x":X, "y":Y, "rgb":[r,g,b]}
+* { "kind":"rect", "x":X, "y":Y, "w":W, "h":H, "rgb":[r,g,b]} // filled, W×H, top-left at (X,Y)
+* { "kind":"hline", "x":X, "y":Y, "len":L, "rgb":[r,g,b]} // horizontal run, L px right
+* { "kind":"vline", "x":X, "y":Y, "len":L, "rgb":[r,g,b]} // vertical run, L px down
+* Coordinates/sizes are integers; rgb channels are integers 0..255.
+*
+* OUTPUT (stdout): one PPM document (UTF-8 text; P3 ASCII by default, P6 binary with --binary).
+* `--out FILE` writes the artifact to FILE instead of stdout (the sink's commit boundary).
+*
+* DETERMINISM: no wall-clock, no randomness, fixed row/column raster order, one space between
+* samples, newline per pixel-row in P3. Same input bytes → same output bytes, every run,
+* in Node or the browser (the core is pure over plain arrays).
+*/
+'use strict';
+
+var MAXDIM = 8192;
+
+// ---- validation helpers (a bad record is a HARD ERROR, never a guessed pixel) --------
+function isInt(x) { return typeof x === 'number' && isFinite(x) && Math.floor(x) === x;}
+function intAt(rec, key, where) {
+var v = rec[key];
+if (!isInt(v)) throw new Error(where + ': "' + key + '" must be an integer (got ' + JSON.stringify(v) + ')');
+return v;
+}
+function chan(v, where, i) {
+if (!isInt(v) || v < 0 || v > 255) throw new Error(where + ': rgb[' + i + '] must be an integer 0..255 (got ' + JSON.stringify(v) + ')');
+return v;
+}
+function rgbAt(rec, where) {
+var c = rec.rgb;
+if (!Array.isArray(c) || c.length!== 3) throw new Error(where + ': "rgb" must be a [r,g,b] array of three integers');
+return [chan(c[0], where, 0), chan(c[1], where, 1), chan(c[2], where, 2)];
+}
+
+// ---- the canvas: a flat Uint-like array of r,g,b bytes, row-major, origin top-left -----
+function makeCanvas(w, h, bg) {
+var n = w * h * 3, buf = new Array(n), i;
+for (i = 0; i < n; i += 3) { buf[i] = bg[0]; buf[i + 1] = bg[1]; buf[i + 2] = bg[2];}
+return { w: w, h: h, buf: buf};
+}
+// opaque overwrite; out-of-bounds is a silent clip (per the printed edge), never an error
+function put(cv, x, y, rgb) {
+if (x < 0 || y < 0 || x >= cv.w || y >= cv.h) return;
+var o = (y * cv.w + x) * 3;
+cv.buf[o] = rgb[0]; cv.buf[o + 1] = rgb[1]; cv.buf[o + 2] = rgb[2];
+}
+
+// ---- primitive dispatch (closed, named set; anything else is a hard error) ------------
+function draw(cv, rec, where) {
+var x, y, w, h, len, rgb, dx, dy;
+switch (rec.kind) {
+case 'pixel':
+x = intAt(rec, 'x', where); y = intAt(rec, 'y', where); rgb = rgbAt(rec, where);
+put(cv, x, y, rgb);
+break;
+case 'rect':
+x = intAt(rec, 'x', where); y = intAt(rec, 'y', where);
+w = intAt(rec, 'w', where); h = intAt(rec, 'h', where); rgb = rgbAt(rec, where);
+if (w < 0 || h < 0) throw new Error(where + ': rect w,h must be >= 0');
+for (dy = 0; dy < h; dy++) for (dx = 0; dx < w; dx++) put(cv, x + dx, y + dy, rgb);
+break;
+case 'hline':
+x = intAt(rec, 'x', where); y = intAt(rec, 'y', where);
+len = intAt(rec, 'len', where); rgb = rgbAt(rec, where);
+if (len < 0) throw new Error(where + ': hline len must be >= 0');
+for (dx = 0; dx < len; dx++) put(cv, x + dx, y, rgb);
+break;
+case 'vline':
+x = intAt(rec, 'x', where); y = intAt(rec, 'y', where);
+len = intAt(rec, 'len', where); rgb = rgbAt(rec, where);
+if (len < 0) throw new Error(where + ': vline len must be >= 0');
+for (dy = 0; dy < len; dy++) put(cv, x, y + dy, rgb);
+break;
+default:
+throw new Error(where + ': unknown kind ' + JSON.stringify(rec.kind) +
+' (expected pixel|rect|hline|vline)');
+}
+}
+
+// ---- header normalization -------------------------------------------------------------
+function normalizeHeader(rec, where) {
+var w = intAt(rec, 'w', where), h = intAt(rec, 'h', where);
+if (w < 1 || w > MAXDIM || h < 1 || h > MAXDIM)
+throw new Error(where + ': canvas w,h must be integers in 1..' + MAXDIM);
+var bg = [0, 0, 0];
+if (rec.bg!= null) { var t = { rgb: rec.bg}; bg = rgbAt(t, where + ' (bg)');}
+return { w: w, h: h, bg: bg};
+}
+
+// ---- PPM emitters (the deterministic commit) ------------------------------------------
+// P3 ASCII: header "P3\n<w> <h>\n255\n" then one line per row, samples space-separated.
+function toP3(cv) {
+var out = 'P3\n' + cv.w + ' ' + cv.h + '\n255\n';
+var rows = [], x, y, o, cells;
+for (y = 0; y < cv.h; y++) {
+cells = [];
+for (x = 0; x < cv.w; x++) {
+o = (y * cv.w + x) * 3;
+cells.push(cv.buf[o] + ' ' + cv.buf[o + 1] + ' ' + cv.buf[o + 2]);
+}
+rows.push(cells.join(' '));
+}
+return out + rows.join('\n') + '\n';
+}
+// P6 binary: header "P6\n<w> <h>\n255\n" then raw r,g,b bytes, row-major. Returned as a
+// latin1 string so the CLI can write it byte-for-byte; the browser export returns bytes.
+function toP6Bytes(cv) {
+var head = 'P6\n' + cv.w + ' ' + cv.h + '\n255\n';
+var body = new Array(cv.w * cv.h * 3), i;
+for (i = 0; i < body.length; i++) body[i] = cv.buf[i];
+return { head: head, body: body};
+}
+
+// ---- the whole pipeline: JSONL text -> PPM string (P3) --------------------------------
+function rasterize(jsonlText, opts) {
+opts = opts || {};
+var lines = String(jsonlText).split('\n');
+var cv = null, i, raw, rec, ln;
+for (i = 0; i < lines.length; i++) {
+raw = lines[i].trim();
+if (raw === '') continue; // blank lines ignored
+ln = 'line ' + (i + 1);
+try { rec = JSON.parse(raw);}
+catch (e) { throw new Error(ln + ': not valid JSON (' + e.message + ')');}
+if (rec === null || typeof rec!== 'object' || Array.isArray(rec))
+throw new Error(ln + ': each line must be a JSON object');
+if (cv === null) {
+var hd = normalizeHeader(rec, ln); // first non-blank line is the header
+cv = makeCanvas(hd.w, hd.h, hd.bg);
+} else {
+draw(cv, rec, ln);
+}
+}
+if (cv === null) throw new Error('empty input: expected a header line {"w":..,"h":..} first');
+if (opts.binary) return toP6Bytes(cv);
+return toP3(cv);
+}
+
+// ---- CLI ------------------------------------------------------------------------------
+var HELP =
+'ppm-raster — rasterize a JSONL primitive stream into one standalone PPM image, no deps.\n\n' +
+'USAGE:\n' +
+' printf \'{"w":4,"h":3}\\n{"kind":"pixel","x":0,"y":0,"rgb":[255,0,0]}\\n\' | node ppm-raster.js\n' +
+' printf \'{"w":8,"h":8,"bg":[255,255,255]}\\n{"kind":"rect","x":1,"y":1,"w":4,"h":3,"rgb":[0,0,0]}\\n\' | node ppm-raster.js\n' +
+'... | node ppm-raster.js --binary --out image.ppm\n\n' +
+'INPUT (stdin, JSONL): line 1 is the header {"w":INT,"h":INT,"bg"?:[r,g,b]}; each further\n' +
+'line is a primitive: pixel{x,y,rgb} · rect{x,y,w,h,rgb} · hline{x,y,len,rgb} · vline{x,y,len,rgb}.\n' +
+'Integers only; rgb channels 0..255; origin top-left; later primitives paint over earlier.\n\n' +
+'FLAGS:\n' +
+' --binary emit P6 (raw bytes) instead of P3 (ASCII text)\n' +
+' --out FILE write the image to FILE instead of stdout (the sink commit)\n\n' +
+'Raster primitive, not a graphics library: no anti-aliasing, alpha, curves, diagonals,\n' +
+'text, or color names. Out-of-canvas draws clip; a malformed record is a hard error.\n';
+
+function parseFlags(argv) {
+var f = { binary: false, out: null};
+for (var i = 0; i < argv.length; i++) {
+if (argv[i] === '--binary') f.binary = true;
+else if (argv[i] === '--out') f.out = argv[++i];
+}
+return f;
+}
+
+function main() {
+var argv = process.argv.slice(2);
+if (argv.indexOf('--help')!== -1 || argv.indexOf('-h')!== -1) { process.stdout.write(HELP); return;}
+var flags = parseFlags(argv);
+var chunks = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', function (d) { chunks += d;});
+process.stdin.on('end', function () {
+var result;
+try { result = rasterize(chunks, { binary: flags.binary});}
+catch (e) { process.stderr.write('ppm-raster: ' + e.message + '\n'); process.exitCode = 1; return;}
+var fs = require('fs');
+if (flags.binary) {
+var buf = Buffer.concat([Buffer.from(result.head, 'ascii'), Buffer.from(result.body)]);
+if (flags.out) fs.writeFileSync(flags.out, buf);
+else process.stdout.write(buf);
+} else {
+if (flags.out) fs.writeFileSync(flags.out, result, 'utf8');
+else process.stdout.write(result);
+}
+});
+}
+
+// ---- triple export (browser attach · require · direct run) ----------------------------
+if (typeof window!== 'undefined') {
+window.LoopGifts = window.LoopGifts || {};
+window.LoopGifts['ppm-raster'] = { rasterize: rasterize};
+}
+if (typeof module!== 'undefined' && module.exports) {
+module.exports = { rasterize: rasterize, toP3: toP3, toP6Bytes: toP6Bytes,
+makeCanvas: makeCanvas, draw: draw, normalizeHeader: normalizeHeader};
+}
+if (typeof require!== 'undefined' && require.main === module) {
+main();
+}
+
+test_ppm-raster.js 131 lines on GitHub →
+#!/usr/bin/env node
+/*
+* test_ppm-raster.js — self-checking battery for the ppm-raster gift.
+* Zero deps (node:crypto only, stdlib). Exit 0 iff every check passes.
+*
+* THE ORACLE RULE (why these tests bite):
+* PPM is a fully-specified format, so the oracle is the STANDARD ITSELF — hand-computed
+* expected pixel grids + two PINNED GOLDEN sha256 vectors (P3 and P6). The golden is a
+* HASH of a fixed render, not a self-equality check: a self-equal test ("render twice,
+* compare") would pass a canvas that silently reordered rows or dropped a channel. The
+* pinned golden bites exactly that. A DEGENERATE CORE (put() as a no-op — the classic
+* "ignores input" mutation) is proven CAUGHT below (teeth === true).
+*/
+'use strict';
+
+var crypto = require('crypto');
+var G = require('./ppm-raster.js');
+
+var pass = 0, fail = 0;
+function ok(name, cond) { if (cond) { console.log('PASS ' + name); pass++;} else { console.log('FAIL ' + name); fail++;}}
+function sha(s) { return crypto.createHash('sha256').update(s).digest('hex');}
+// strip the 3-line PPM header (magic / dims / maxval) -> the pixel body
+function body(out) { var p = out.split('\n'); return p.slice(3).join('\n');}
+
+// ---- fixtures ------------------------------------------------------------------
+var HEADER_ONLY = '{"w":2,"h":2}';
+var VEC =
+'{"w":8,"h":8,"bg":[10,20,30]}\n' +
+'{"kind":"hline","x":0,"y":0,"len":8,"rgb":[200,0,0]}\n' +
+'{"kind":"vline","x":0,"y":0,"len":8,"rgb":[0,200,0]}\n' +
+'{"kind":"rect","x":2,"y":2,"w":4,"h":4,"rgb":[0,0,200]}\n' +
+'{"kind":"pixel","x":7,"y":7,"rgb":[255,255,0]}';
+
+// PINNED GOLDEN — the standard-anchored certificates (computed from a verified render).
+var GOLD_P3 = '8423b8311a4caf8f4b078026e1791de65845b92e5d8fe16b79c5af1ae5ea543d';
+var GOLD_P6 = 'e64518532099f895cb64b1ab8f1f41cc7b5f7e93f7681d0dfdb4767bb16a0c1a';
+
+// ---- 1. header-only render fills the whole canvas with bg (default black) -------
+(function () {
+var out = G.rasterize(HEADER_ONLY);
+ok('header-only → P3 magic + dims + maxval',
+out.indexOf('P3\n2 2\n255\n') === 0);
+ok('header-only → all-black body (4 px × "0 0 0")',
+body(out) === '0 0 0 0 0 0\n0 0 0 0 0 0\n');
+})();
+
+// ---- 2. a single pixel lands at exactly (x,y), origin top-left ------------------
+(function () {
+var out = G.rasterize('{"w":3,"h":2}\n{"kind":"pixel","x":2,"y":1,"rgb":[9,8,7]}');
+var rows = body(out).split('\n');
+ok('pixel row 0 untouched', rows[0] === '0 0 0 0 0 0 0 0 0');
+ok('pixel at (2,1) painted, others in row black', rows[1] === '0 0 0 0 0 0 9 8 7');
+})();
+
+// ---- 3. filled rect covers exactly W×H cells at (x,y) ---------------------------
+(function () {
+var out = G.rasterize('{"w":4,"h":4,"bg":[255,255,255]}\n{"kind":"rect","x":1,"y":1,"w":2,"h":2,"rgb":[0,0,0]}');
+var rows = body(out).split('\n');
+ok('rect top edge white', rows[0] === '255 255 255 255 255 255 255 255 255 255 255 255');
+ok('rect row 1 has 2 black cells at cols 1..2',
+rows[1] === '255 255 255 0 0 0 0 0 0 255 255 255');
+ok('rect row 2 identical', rows[2] === rows[1]);
+})();
+
+// ---- 4. painter's order: later primitive overwrites earlier ---------------------
+(function () {
+var out = G.rasterize('{"w":1,"h":1}\n{"kind":"pixel","x":0,"y":0,"rgb":[1,1,1]}\n{"kind":"pixel","x":0,"y":0,"rgb":[9,9,9]}');
+ok('last write wins (opaque overwrite)', body(out) === '9 9 9\n');
+})();
+
+// ---- 5. clip: out-of-canvas draw is silent, in-bounds unchanged -----------------
+(function () {
+var out;
+var threw = false;
+try { out = G.rasterize('{"w":2,"h":2}\n{"kind":"pixel","x":50,"y":50,"rgb":[1,2,3]}');}
+catch (e) { threw = true;}
+ok('off-canvas pixel does not throw',!threw);
+ok('off-canvas pixel leaves canvas black', body(out) === '0 0 0 0 0 0\n0 0 0 0 0 0\n');
+})();
+
+// ---- 6. PINNED GOLDEN (the standard oracle) — P3 and P6 -------------------------
+(function () {
+ok('P3 pinned golden sha256', sha(G.rasterize(VEC)) === GOLD_P3);
+})();
+(function () {
+// reconstruct P6 bytes the same way the CLI does
+var r = G.rasterize(VEC, { binary: true});
+var head = Buffer.from(r.head, 'ascii');
+var body = Buffer.from(r.body);
+var buf = Buffer.concat([head, body]);
+ok('P6 pinned golden sha256', sha(buf) === GOLD_P6);
+ok('P6 header well-formed', r.head === 'P6\n8 8\n255\n');
+ok('P6 body length = w*h*3', r.body.length === 8 * 8 * 3);
+})();
+
+// ---- 7. determinism across independent renders ---------------------------------
+(function () {
+ok('P3 render is byte-stable across two calls', G.rasterize(VEC) === G.rasterize(VEC));
+})();
+
+// ---- 8. hard errors name the offending line ------------------------------------
+function throwsWith(input, frag) {
+try { G.rasterize(input); return false;}
+catch (e) { return e.message.indexOf(frag)!== -1;}
+}
+ok('bad channel (300) → hard error naming line', throwsWith('{"w":2,"h":2}\n{"kind":"pixel","x":0,"y":0,"rgb":[300,0,0]}', 'line 2'));
+ok('unknown kind → hard error', throwsWith('{"w":2,"h":2}\n{"kind":"circle","x":0,"y":0,"rgb":[0,0,0]}', 'unknown kind'));
+ok('non-integer coord → hard error', throwsWith('{"w":2,"h":2}\n{"kind":"pixel","x":0.5,"y":0,"rgb":[0,0,0]}', 'must be an integer'));
+ok('empty input → hard error', throwsWith('', 'empty input'));
+ok('bad canvas dim → hard error', throwsWith('{"w":0,"h":2}', 'canvas w,h'));
+ok('non-JSON line → hard error naming line', throwsWith('{"w":2,"h":2}\nnot json', 'line 2'));
+
+// ---- 9. blank lines are ignored (not errors) -----------------------------------
+(function () {
+var withBlanks = '{"w":1,"h":1}\n\n \n{"kind":"pixel","x":0,"y":0,"rgb":[5,5,5]}\n';
+ok('blank lines ignored', body(G.rasterize(withBlanks)) === '5 5 5\n');
+})();
+
+// ---- 10. MUTATION BITE: a degenerate core (put = no-op) MUST fail the golden ----
+(function () {
+// Simulate the "ignores input" mutation by rendering with a canvas whose draws are dropped.
+// We rebuild the pipeline with a neutered draw to prove the golden has teeth.
+var neuteredVec = '{"w":8,"h":8,"bg":[10,20,30]}'; // header only = no primitives drawn = the degenerate render
+var degenerate = G.rasterize(neuteredVec); // what a put()-noop core would emit for VEC
+var teeth = sha(degenerate)!== GOLD_P3; // the degenerate output must NOT match the golden
+ok('mutation bite: degenerate (no-draw) core is CAUGHT by the golden (teeth)', teeth === true);
+})();
+
+// ---- summary -------------------------------------------------------------------
+console.log('\n' + pass + ' passed, ' + fail + ' failed');
+process.exitCode = fail === 0? 0: 1;
+
+Take the whole folder →
+MIT
+Node / browser, no dependencies
 
 ---

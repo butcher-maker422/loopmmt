@@ -22,6 +22,9 @@
        waking event is CONSUMED: passThrough is false, so the app must not act
        on it. A gesture is also consumed: it is lull's, not the app's.
      * Quiet can be off: quietTicks null means the app rests only by gesture.
+     * Waking can be kept to some: wakes names the event types that may wake it. Any
+       other event while at rest is consumed and changes nothing: not whether it rests,
+       not why, not since when. Left out, any touch wakes it.
 
    THE INPUT. The typed stream input-event-router emits ({seq, t, type,
    payload}); lull reads only `t` (a non-decreasing logical tick) and `type`.
@@ -29,7 +32,7 @@
    goes backwards or whose type is not a string, and never looks at payload.
 
    USAGE
-     node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--at T] < events.jsonl
+     node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--wake TYPE]... [--at T] < events.jsonl
      node lull.js --help
 
    Released under MIT. Its edge, printed in the README and --help: this decides
@@ -44,7 +47,7 @@ var EDGE = "lull decides resting and waking from a typed event stream and logica
   "anything, does NOT read a clock or schedule a timer, does NOT validate the stream's order or schema " +
   "(input-event-router does), and does NOT decide what a consumed waking touch would have done.";
 
-var DEFAULT_CONFIG = { gestures: ["rest"], quietTicks: null };
+var DEFAULT_CONFIG = { gestures: ["rest"], quietTicks: null, wakes: null };
 
 function isInt(v) {
   return typeof v === "number" && isFinite(v) && Math.floor(v) === v;
@@ -56,7 +59,8 @@ function isPlainObject(v) {
 
 /* checkConfig(cfg) -> { ok: true, cfg } | { ok: false, reason }
    gestures: an array of distinct non-empty strings (may be empty: rest by quiet only).
-   quietTicks: null (rest by gesture only) or an integer >= 1. */
+   quietTicks: null (rest by gesture only) or an integer >= 1.
+   wakes: null (any accepted event wakes it) or an array of distinct non-empty strings, never empty. */
 function checkConfig(cfg) {
   var c = cfg === undefined ? DEFAULT_CONFIG : cfg;
   if (!isPlainObject(c)) return { ok: false, reason: "config-not-object" };
@@ -69,11 +73,21 @@ function checkConfig(cfg) {
   var q = c.quietTicks === undefined ? DEFAULT_CONFIG.quietTicks : c.quietTicks;
   if (q !== null && !(isInt(q) && q >= 1)) return { ok: false, reason: "quiet-not-positive-int" };
   if (g.length === 0 && q === null) return { ok: false, reason: "no-way-to-rest" };
-  return { ok: true, cfg: { gestures: g.slice(), quietTicks: q } };
+  var w = c.wakes === undefined ? DEFAULT_CONFIG.wakes : c.wakes;
+  if (w !== null) {
+    if (!Array.isArray(w)) return { ok: false, reason: "wakes-not-list" };
+    for (var k = 0; k < w.length; k++) {
+      if (typeof w[k] !== "string" || w[k].length === 0) return { ok: false, reason: "wake-not-string" };
+      if (w.indexOf(w[k]) !== k) return { ok: false, reason: "wake-repeated" };
+    }
+    if (w.length === 0) return { ok: false, reason: "no-way-to-wake" };
+  }
+  return { ok: true, cfg: { gestures: g.slice(), quietTicks: q, wakes: w === null ? null : w.slice() } };
 }
 
 /* state0(startTick) — the fold's first state. O(1) by contract: five fields, never a buffer.
-   mode: "awake" | "resting"; since: the tick the quiet span counts from (the last touch, or the start);
+   mode: "awake" | "resting"; since: while awake, the tick the quiet span counts from (the last touch, or the
+   start); while resting, the tick the rest began;
    lastTick: the last tick seen (-1 before any); cause: why it rests ("gesture"), else null; count: events folded. */
 function state0(startTick) {
   var s = startTick === undefined ? 0 : startTick;
@@ -104,7 +118,7 @@ function restsAt(state, cfg) {
 
 /* step(state, event, cfg) -> { state, emit, reject }
    The pure reducer. emit = { t, was, mode, cause, passThrough }: passThrough is true only for an ordinary touch
-   while awake; a gesture and a waking touch are consumed. A refused event leaves the state exactly as it was. */
+   while awake; a gesture, a waking touch and a touch that may not wake it are consumed. A refused event leaves the state exactly as it was. */
 function step(state, event, cfg) {
   var c = checkConfig(cfg);
   if (!c.ok) return { state: state, emit: null, reject: { reason: c.reason } };
@@ -116,7 +130,12 @@ function step(state, event, cfg) {
   if (now.reject) return { state: state, emit: null, reject: { reason: now.reject } };
   var t = event.t;
   var next, emit;
-  if (now.mode === "resting") {
+  if (now.mode === "resting" && c.cfg.wakes !== null && c.cfg.wakes.indexOf(event.type) === -1) {
+    // It rests on. A rest by quiet is written down here for the first time, since the tick the quiet ran out.
+    var began = state.mode === "resting" ? state.since : state.since + c.cfg.quietTicks;
+    next = { mode: "resting", since: began, lastTick: t, cause: now.cause, count: state.count + 1 };
+    emit = { t: t, was: "resting", mode: "resting", cause: now.cause, passThrough: false };
+  } else if (now.mode === "resting") {
     next = { mode: "awake", since: t, lastTick: t, cause: null, count: state.count + 1 };
     emit = { t: t, was: "resting", mode: "awake", cause: null, passThrough: false };
   } else if (c.cfg.gestures.indexOf(event.type) !== -1) {
@@ -162,26 +181,29 @@ if (typeof window !== "undefined") {
    drains (a long fold arrived cut at 64 KiB; owed gift-cli-exit-cuts-piped-output). */
 function cli() {
   var argv = process.argv.slice(2);
-  var HELP = "usage: node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--at T] < events.jsonl\n" +
+  var HELP = "usage: node lull.js [--quiet N] [--gesture TYPE]... [--no-gestures] [--wake TYPE]... [--at T] < events.jsonl\n" +
     "  folds a typed event stream (input-event-router's output: one {seq,t,type,payload} per line)\n" +
     "  --quiet N     rest after N logical ticks with no event (default: off)\n" +
     "  --gesture T   an event type that puts the app to rest (repeatable; default: rest)\n" +
     "  --no-gestures rest by quiet only (needs --quiet)\n" +
+    "  --wake T      only this event type may wake it (repeatable; default: any event wakes it)\n" +
     "  --at T        after the fold, print the mode at logical tick T\n" +
     "  prints one JSON emit per event, then the render; refusals print 'refused <index> <reason>'\n" +
     "  exit 0 folded · 3 refused · 2 usage\n\n" + EDGE + "\n";
-  var gestures = [], quiet = null, atT = null, bad = null, none = false;
+  var gestures = [], wakes = [], quiet = null, atT = null, bad = null, none = false;
   for (var a = 0; a < argv.length; a++) {
     if (argv[a] === "--help" || argv[a] === "-h") { process.stdout.write(HELP); process.exitCode = 0; return; }
     else if (argv[a] === "--quiet") { quiet = Number(argv[++a]); }
     else if (argv[a] === "--gesture") { gestures.push(String(argv[++a])); }
     else if (argv[a] === "--no-gestures") { none = true; }
+    else if (argv[a] === "--wake") { wakes.push(String(argv[++a])); }
     else if (argv[a] === "--at") { atT = Number(argv[++a]); }
     else { bad = argv[a]; }
   }
   if (bad !== null) { process.stderr.write("lull: unknown argument " + bad + "\n" + HELP); process.exitCode = 2; return; }
   if (none && gestures.length) { process.stderr.write("lull: --no-gestures and --gesture together\n" + HELP); process.exitCode = 2; return; }
-  var cfg = { gestures: none ? [] : (gestures.length ? gestures : DEFAULT_CONFIG.gestures), quietTicks: quiet };
+  var cfg = { gestures: none ? [] : (gestures.length ? gestures : DEFAULT_CONFIG.gestures), quietTicks: quiet,
+    wakes: wakes.length ? wakes : null };
   var cc = checkConfig(cfg);
   if (!cc.ok) { process.stderr.write("lull: config refused: " + cc.reason + "\n"); process.exitCode = 2; return; }
   var chunks = [];

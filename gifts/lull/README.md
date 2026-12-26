@@ -10,11 +10,15 @@ line) and it answers three things: is the app resting, why, and should the app a
 - **Wake by touch.** While resting, any event wakes the app, and that waking event is **consumed** (`passThrough:
   false`): a tap meant to wake the screen never also places, deletes or commits anything. A gesture is consumed too.
 - **Quiet can be off.** `quietTicks: null` rests by gesture only, for a person who pauses long and wants no surprise.
+- **Waking can be kept to some.** `wakes: ["key-turn"]` names the only event types that may wake it. Anything else
+  while it rests is consumed and changes nothing: a second "rest" doesn't wake it, and `since` still says when the rest
+  began. Left out, any touch wakes it.
 
 State is five fields, never a buffer, and the same stream folds byte-identically every time.
 
 ```
 node lull.js --quiet 60 --at 300 < events.jsonl     # one JSON emit per event, the render, then the mode at tick 300
+node lull.js --quiet 14 --wake tap < days.jsonl      # only a tap may wake it
 node lull.js --help
 node test_lull.js                                   # the battery
 ```
