@@ -43,6 +43,8 @@ refuses(() => F.settle([[1, 1]], [[2 ** 52, 2 ** 52]]), 'total water past the sa
 refuses(() => F.settle([[1]], [[0]], { neighbours: 6 }), 'six neighbours');
 refuses(() => F.settle([[1]], [[0]], { outlets: [[5, 5]] }), 'an outlet outside the grid');
 refuses(() => F.settle([[1]], [[0]], { passing: 1 }), 'passing that is not a boolean');
+refuses(() => F.settle([[1]], [[0]], { ticks: 0 }), 'ticks that is not a boolean');
+{ const h = [[5, 5, 5, 5], [5, 1, 3, 5], [5, 5, 5, 5]], w = h.map((r) => r.map(() => 4)), all = F.settle(h, w), lean = F.settle(h, w, { passing: false }); ok(all.ticks > 5 && lean.ticks === all.ticks && !('ticks' in F.settle(h, w, { passing: false, ticks: false })), 'the count of transfers is told unless it is left out by name'); }
 refuses(() => F.settle([[1]], [[0]], { pointers: { 'cell 0,0|0,1': -1 } }), 'a negative carried pointer');
 // v8: the storm may be a grid, each cell pouring what its own ground sheds
 {

@@ -73,14 +73,16 @@ function madeLine(s) {
 /* >>> gift-block iso-picture · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* iso-picture: the grammar of iso-sink's picture, read strictly (lifted from plat-camera's readSvg, S01.1135, owed
    plat-camera-adopts-iso-picture). A picture is one header line with a whole-number viewBox whose width and height
-   equal the header's own, then <g data-cell="r,c"> groups holding <polygon points="x,y ..." fill="#rrggbb"/> lines
-   with whole-number points, then </svg> and one newline. Nothing else is a picture: no text, image, script, link,
+   equal the header's own, then <g data-cell="r,c"> groups holding <polygon points="x,y ..." fill="#rrggbb"/> lines,
+   each point a whole number or one with a hundredth at most and no zero on its end (27 Dec 2026: what lies on a slope
+   meets its neighbour between two whole ones), then </svg> and one newline. Nothing else is a picture: no text, image, script, link,
    sound, animation or foreign object can be carried by one, so a frame that reads here carries no prompt, badge,
    counter, modal or sound cue. ipRead(text) -> {vx, vy, vw, vh, polys: [{pts, rgb}], body: [lines after the header]}
    or null; ipHead(vx, vy, vw, vh) -> the one header line for that viewBox. Every identifier is prefixed (IP_, ip).
    Tenants: porch (the first), plat-camera (S01.1135, its own reader stamped back). */
 const IP_HEAD = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="(-?\d+) (-?\d+) (\d+) (\d+)" width="(\d+)" height="(\d+)" shape-rendering="crispEdges">$/;
 const IP_POLY = /^<polygon points="([^"]+)" fill="#([0-9a-f]{6})"\/>$/;
+const IP_POINT = /^-?\d+(?:\.\d?[1-9])?$/;
 const IP_GROUP = /^<g data-cell="\d+,\d+">$/;
 function ipRead(text) {
   if (typeof text !== 'string' || !text.endsWith('</svg>\n')) return null;
@@ -98,9 +100,9 @@ function ipRead(text) {
     const m = IP_POLY.exec(line);
     if (!m || !open) return null;
     const pts = m[1].split(' ').map((p) => p.split(','));
-    if (pts.length < 3 || pts.some((p) => p.length !== 2 || !p.every((x) => /^-?\d+$/.test(x)))) return null;
+    if (pts.length < 3 || pts.some((p) => p.length !== 2 || !p.every((x) => IP_POINT.test(x)))) return null;
     const P = pts.map((p) => [Number(p[0]), Number(p[1])]);
-    if (P.some((p) => !p.every(Number.isSafeInteger))) return null;
+    if (P.some((p) => !p.every((v) => Number.isSafeInteger(Number.isInteger(v) ? v : Math.round(v * 100))))) return null;
     polys.push({ pts: P, rgb: [0, 2, 4].map((i) => parseInt(m[2].slice(i, i + 2), 16)) });
   }
   if (open) return null;
@@ -119,10 +121,11 @@ function readSvg(text) {
 
 // ---- coverage: a pixel takes the colour of the last polygon whose interior holds its centre ---------------------------
 // Doubled integers keep it exact: the centre of pixel (i, j) is (2i+1, 2j+1); a polygon vertex (x, y) of the view is
-// (2s(x - vx), 2s(y - vy)). An edge crosses the row's centre line when exactly one end is at or below it; the crossing's
+// (2s(x - vx), 2s(y - vy)). A shape with a point between two whole ones is held in hundredths, and so is the row it's
+// read on: k is how many to a doubled pixel, 1 or 100. An edge crosses the row's centre line when exactly one end is at or below it; the crossing's
 // doubled x is a rational p/q. Even-odd: pixel i is inside when its centre lies in [x1, x2) or [x3, x4) ... of the
 // sorted crossings, the half-open rule both readers share.
-function rowSpans(poly2, cy, W) {
+function rowSpans(poly2, cy, W, k100) {
   const xs = [];
   const n = poly2.length;
   for (let k = 0; k < n; k++) {
@@ -131,7 +134,7 @@ function rowSpans(poly2, cy, W) {
     // x at cy: x1 + (cy - y1)(x2 - x1)/(y2 - y1) = p/q with q > 0
     let p = x1 * (y2 - y1) + (cy - y1) * (x2 - x1), q = y2 - y1;
     if (q < 0) { p = -p; q = -q; }
-    xs.push([p, q]);
+    xs.push([p, q * k100]);
   }
   xs.sort((a, b) => a[0] * b[1] - b[0] * a[1]);
   const spans = [];
@@ -147,7 +150,7 @@ function rowSpans(poly2, cy, W) {
 function ceilDiv(a, b) { return -Math.floor(-a / b); }   // b > 0; the Number path's operands stay inside 2^53
 
 // The same rule in BigInt, for a polygon whose doubled coordinates pass FAST: exact for any accepted input (#1).
-function rowSpansBig(poly2, cy, W) {
+function rowSpansBig(poly2, cy, W, k100) {
   const xs = [];
   const n = poly2.length;
   for (let k = 0; k < n; k++) {
@@ -155,7 +158,7 @@ function rowSpansBig(poly2, cy, W) {
     if ((y1 <= cy) === (y2 <= cy)) continue;
     let p = x1 * (y2 - y1) + (cy - y1) * (x2 - x1), q = y2 - y1;
     if (q < 0n) { p = -p; q = -q; }
-    xs.push([p, q]);
+    xs.push([p, q * k100]);
   }
   xs.sort((a, b) => { const d = a[0] * b[1] - b[0] * a[1]; return d < 0n ? -1 : d > 0n ? 1 : 0; });
   const spans = [];
@@ -176,23 +179,24 @@ const FAST = 65536;
 function paint(svg, scale, bgRgb) {
   const W = svg.vw * scale, H = svg.vh * scale;
   const px = new Uint8Array(W * H * 3);
-  for (let i = 0; i < W * H; i++) px.set(bgRgb, i * 3);
+  for (let i = 0; i < px.length; i += 3) { px[i] = bgRgb[0]; px[i + 1] = bgRgb[1]; px[i + 2] = bgRgb[2]; }
   const runs = [];                                          // [y, x, len, rgb] in paint order: ppm-raster's hlines
   for (const poly of svg.polys) {
-    const s2 = 2n * BigInt(scale);
-    const big = poly.pts.map(([x, y]) => [s2 * (BigInt(x) - BigInt(svg.vx)), s2 * (BigInt(y) - BigInt(svg.vy))]);
-    const fast = big.every(([x, y]) => x <= BigInt(FAST) && x >= -BigInt(FAST) && y <= BigInt(FAST) && y >= -BigInt(FAST));
+    const k = poly.pts.every((p) => p.every(Number.isInteger)) ? 1 : 100, K = BigInt(k), big1 = (v, from) => (k === 1 ? BigInt(v) : BigInt(Math.round(v * 100))) - K * BigInt(from);
+    const s2 = 2n * BigInt(scale), [r, g, b] = poly.rgb;
+    const big = poly.pts.map(([x, y]) => [s2 * big1(x, svg.vx), s2 * big1(y, svg.vy)]);
+    const fast = k === 1 && big.every(([x, y]) => x <= BigInt(FAST) && x >= -BigInt(FAST) && y <= BigInt(FAST) && y >= -BigInt(FAST));
     let ymin = big[0][1], ymax = big[0][1];
     for (const [, y] of big) { if (y < ymin) ymin = y; if (y > ymax) ymax = y; }
     // rows whose centre 2j+1 lies in [ymin, ymax], clamped to the picture (BigInt, then back to a small Number)
-    const fl = (a) => (a >= 0n ? a / 2n : -((-a + 1n) / 2n));        // floor(a / 2)
-    const lo2 = -fl(-(ymin - 1n)), hi2 = fl(ymax - 1n);
+    const fl = (a) => (a >= 0n ? a / (2n * K) : -((-a + 2n * K - 1n) / (2n * K)));        // floor(a / 2k)
+    const lo2 = -fl(-(ymin - K)), hi2 = fl(ymax - K);
     const j0 = lo2 < 0n ? 0 : lo2 > BigInt(H) ? H : Number(lo2), j1 = hi2 > BigInt(H - 1) ? H - 1 : hi2 < -1n ? -1 : Number(hi2);
     const p2 = fast ? big.map(([x, y]) => [Number(x), Number(y)]) : big;
     for (let j = j0; j <= j1; j++) {
-      const row = fast ? rowSpans(p2, 2 * j + 1, W) : rowSpansBig(p2, BigInt(2 * j + 1), W);
+      const row = fast ? rowSpans(p2, 2 * j + 1, W, 1) : rowSpansBig(p2, BigInt(2 * j + 1) * K, W, K);
       for (const [lo, hi] of row) {
-        for (let i = lo; i <= hi; i++) px.set(poly.rgb, (j * W + i) * 3);
+        for (let o = (j * W + lo) * 3, e = (j * W + hi) * 3; o <= e; o += 3) { px[o] = r; px[o + 1] = g; px[o + 2] = b; }
         runs.push([j, lo, hi - lo + 1, poly.rgb]);
       }
     }
@@ -201,9 +205,14 @@ function paint(svg, scale, bgRgb) {
 }
 
 // ---- PNG: RGB, filter 0, stored deflate blocks (no compressor, so the bytes are fixed by the pixels alone) ----------
-const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-function crc32(bytes) { let c = 0xffffffff; for (const b of bytes) c = CRC[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
-function adler32(bytes) { let a = 1, b = 0; for (const x of bytes) { a = (a + x) % 65521; b = (b + a) % 65521; } return ((b << 16) | a) >>> 0; }
+// eight tables of 256: CRC[k][n] is byte n followed by k zero bytes, so eight bytes are read at a turn (D13). The sum is the plain table's
+const CRC = (() => { const t = Array.from({ length: 8 }, () => new Int32Array(256)); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[0][n] = c; } for (let k = 1; k < 8; k++) for (let n = 0; n < 256; n++) t[k][n] = t[0][t[k - 1][n] & 255] ^ (t[k - 1][n] >>> 8); return t; })();
+function crc32(bytes) {
+  const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC, n = bytes.length, m = n - (n % 8); let c = -1, i = 0;
+  for (; i < m; i += 8) { c ^= bytes[i] | bytes[i + 1] << 8 | bytes[i + 2] << 16 | bytes[i + 3] << 24; c = t7[c & 255] ^ t6[c >>> 8 & 255] ^ t5[c >>> 16 & 255] ^ t4[c >>> 24] ^ t3[bytes[i + 4]] ^ t2[bytes[i + 5]] ^ t1[bytes[i + 6]] ^ t0[bytes[i + 7]]; }
+  for (; i < n; i++) c = t0[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0; }
+function adler32(bytes) { let a = 1, b = 0; const n = bytes.length; for (let i = 0; i < n;) { const e = Math.min(n, i + 5552); for (; i < e; i++) { a += bytes[i]; b += a; } a %= 65521; b %= 65521; } return ((b << 16) | a) >>> 0; }
 const u32 = (v) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
 function latin1(s) { const out = []; for (const ch of s) { const c = ch.codePointAt(0); if (c > 255) throw new Error('not Latin-1'); out.push(c); } return Uint8Array.from(out); }
 function cat(parts) {

@@ -54,7 +54,7 @@ node flow-route.js settle case.json        # also trace, reading, --selftest
 
 ```js
 const F = window.ForestGifts['flow-route'];                // or require('./flow-route.js') in Node
-const lake = F.settle(heights, water);                     // {trace, pointers, outlets, neighbours, passing} as options
+const lake = F.settle(heights, water);                     // {trace, pointers, outlets, neighbours, passing, ticks} as options; passing: false and ticks: false make a big pour two or three times quicker
 const r = F.reading(heights, storm, covers, { per_m: 12 });
 ```
 

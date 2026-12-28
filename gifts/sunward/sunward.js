@@ -17,7 +17,7 @@
 const VERSION = 'v1';
 const EDGE = 'sunward counts the direct sun a face gets in a day, in minutes of full sun, from the way the face looks, the sun\'s own places and the skyline round it; it does NOT know cloud, the light of the open sky, light thrown back off the ground, or which way the trees have leaves, and its air is one clear day\'s.';
 // minutes: a day's rows times the grain, at most a day; with a face 10,010 long the largest sum is 1440 x 1.002e8 x 1000, well under 2^53
-const LIMITS = Object.freeze({ days: 366, faces: 65536, lines: 65536, side: 128, height: 1000000, units: 100000, rise: 1000000, work: 100000000 });
+const LIMITS = Object.freeze({ days: 366, faces: 1048576, lines: 409600, side: 640, height: 1000000, units: 100000, rise: 1000000, work: 100000000 });
 const BEARINGS = 36;
 function no(law) { return { ok: false, law, at: null }; }
 
@@ -179,7 +179,15 @@ const near = (v) => Math.sign(v) * Math.floor((Math.abs(v) + 5000) / 10000);   /
 // skyline({heights, eyes, units}) -> {ok: true, lines} or {ok: false, law}: for every spot, row by row, how high the world rises round it at 36
 // bearings, north first and ten degrees apart, clockwise: rise over run, in thousandths. `heights` what stands on each square and `eyes` where the
 // looking is done from, both in the caller's own units, `units` of them to the side of a square. Rows run north to south, columns west to east.
-// Each bearing is walked in steps one square long, and each step reads the square it lands on, until it leaves the ground given
+// Each bearing is walked in steps one square long, and each step reads the square it lands on, until it leaves the ground given or is so far off
+// that the highest thing there is could not stand above what has been seen. That stops most walks in a few steps and changes no answer
+// steps(long) -> [{dx, dy}] by bearing: how far east and south of a square each of the first `long` steps of that walk lands, step 0 the square itself. For a caller who has a skyline, has changed a square, and wants
+// to know who can see it
+function steps(long) {
+  if (!whole(long, 1, 4 * LIMITS.side)) return no('long');
+  return { ok: true, ways: Array.from({ length: BEARINGS }, (_, b) => { const e = sinC(b * 1000), s = -cosC(b * 1000); return { dx: Int32Array.from({ length: long }, (_, k) => near(k * e)), dy: Int32Array.from({ length: long }, (_, k) => near(k * s)) }; }) };
+}
+
 function skyline(c0) {
   const o = record(c0, ['eyes', 'heights', 'units']);
   if (o === null) return no('shape');
@@ -192,15 +200,17 @@ function skyline(c0) {
   const H = grid(o.heights, 0, 0); if (H === null) return no('heights');
   const rows = H.length, cols = H[0].length, E = grid(o.eyes, cols, rows); if (E === null) return no('eyes');
   if (!whole(o.units, 1, LIMITS.units)) return no('units');
-  const way = Array.from({ length: BEARINGS }, (_, b) => [sinC(b * 1000), -cosC(b * 1000)]), lines = [];
+  const lines = [], flat = new Float64Array(rows * cols); let top = -Infinity;
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) { const h = H[r][c]; flat[r * cols + c] = h; if (h > top) top = h; }
+  const long = Math.ceil(Math.max(rows, cols) * 1.5) + 2, walks = steps(long).ways;
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-    const line = new Array(BEARINGS), eye = E[r][c];
+    const line = new Array(BEARINGS), eye = E[r][c], tallest = (top - eye) * 1000;
     for (let b = 0; b < BEARINGS; b++) {
-      let most = 0;
-      for (let k = 1; ; k++) {
-        const x = c + near(k * way[b][0]), y = r + near(k * way[b][1]);
+      const X = walks[b].dx, Y = walks[b].dy; let most = 0;
+      for (let k = 1; k < long && Math.floor(tallest / (o.units * k)) > most; k++) {
+        const x = c + X[k], y = r + Y[k];
         if (x < 0 || y < 0 || x >= cols || y >= rows) break;
-        const rise = Math.floor((H[y][x] - eye) * 1000 / (o.units * k));
+        const rise = Math.floor((flat[y * cols + x] - eye) * 1000 / (o.units * k));
         if (rise > most) most = rise;
       }
       line[b] = Math.min(most, LIMITS.rise);
@@ -259,7 +269,7 @@ function sun(c0) {
   return { ok: true, minutes };
 }
 
-const api = { sun, skyline, canonical, BEARINGS, LIMITS, VERSION, EDGE };
+const api = { sun, skyline, steps, canonical, BEARINGS, LIMITS, VERSION, EDGE };
 Object.freeze(api);
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['sunward'] = api; }

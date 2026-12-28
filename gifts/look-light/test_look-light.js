@@ -142,6 +142,11 @@ t('v1.2: the CLI reads emissive from a file, beside normals, and gives the libra
   assert.strictEqual(a.status, 0, a.stderr); assert.strictEqual(a.stdout, L.light(pic(polys), { turn: 0, sun: NIGHT, normals: [SLOPE_S, null], emissive: [false, true] }).svg);
   assert.strictEqual(b.status, 0, b.stderr); assert.strictEqual(b.stdout, L.light(pic(polys), { turn: 0, sun: NIGHT, emissive: [false, true] }).svg);
 });
+t('a face whose points lie between whole ones is lit by its normal and keeps its points; past a hundredth it is no picture', () => {
+  const at = '0.25,-0.5 8.07,4 0,8.31 -8,4', r = L.light(pic([[at, 'c8c8c8']]), { turn: 0, sun: NOON, normals: [UP] });
+  assert.ok(r.ok && r.svg.includes('points="' + at + '"'));
+  for (const bad of ['0.255,0 8,4 0,8 -8,4', '0.50,0 8,4 0,8 -8,4', '1e1,0 8,4 0,8 -8,4', '.5,0 8,4 0,8 -8,4']) assert.strictEqual(L.light(pic([[bad, 'c8c8c8']]), { turn: 0, sun: NOON, normals: [UP] }).reason, 'picture-not-iso', bad);
+});
 t('the edge is printed in the source', () => assert.ok(fs.readFileSync(path.join(__dirname, 'look-light.js'), 'utf8').includes(L.EDGE.slice(0, 60))));
 
 console.log('look-light battery: ' + (n - bad) + '/' + n);

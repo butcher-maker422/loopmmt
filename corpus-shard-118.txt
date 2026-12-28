@@ -1,1660 +1,1260 @@
-# Loop MMT — corpus shard 118/127
+# Loop MMT — corpus shard 118/131
 
-> Bundle 118 of 127 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 118 of 131 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 2 (/gifts/tracebus/, /gifts/trellis/)
+Nodes in this shard: 2 (/gifts/sun-table/, /gifts/sunward/)
 
 ---
 
-# Tracebus — a Loop MMT gift
-https://loopmmt.com/gifts/tracebus/
+# Sun Table — a Loop MMT gift
+https://loopmmt.com/gifts/sun-table/
 [coverage: optional · branch: gifts]
 
-Nothing Moves Without a Receipt route ← all gifts
+A Year of Sunlight, in Integers. Every Machine Agrees on Dusk. light ← all gifts
 
-Tracebus
+Sun Table
 
-A publish/subscribe bus with two rules most buses skip: every legal path is declared up front, and every emission is written to an append-only ledger you can replay by trace id. A packet can only reach a subscriber the routing table permits — an unrouted packet is refused, not silently dropped — and a subscriber that throws is caught, recorded, and stepped over so one bad listener can never take the bus down. Thread one traceId through a chain and read the whole journey back out of the ledger, hop by hop.
+Give it a latitude; it gives back a year of the sun in whole numbers: the sun's height and bearing at every slot of every day, sunrise, sunset and day length, polar day and night named. The trig runs once, outside your simulation, on NOAA's solar equations, and is quantized into a table of integers your sim reads and never recomputes, so two machines replaying one world agree about dusk to the minute. Pin the table's bytes; check() re-derives it on any engine and names any cell that moved. Within a few minutes of published almanacs. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-It enforces the topology you declare and records every hop; it does NOT invent routes for you (an unrouted packet is a fault, by design) and its ids are v4-shaped for correlation, not cryptographic (Math.random). request/response is opt-in per bus via { requestResponse: true} — the bus name carries no special meaning.
+sun-table computes the sun's height, bearing, rising, setting and day length for a latitude and a 365-day year on the lot's mean solar clock and quantizes them to integers; it does NOT know a longitude, a time zone or a leap year, does NOT model weather, cloud, terrain shading or twilight colour, does NOT map a game calendar onto days of the year (the tenant does), and does NOT draw.
 
 Run it
 
-node tracebus.js --demo
-test_tracebus.js (72/72, mutation-bitten)
-Zero-dependency JavaScript, Node or browser
+node sun-table.js --lat 4366 --at 172:725
+test_sun-table.js (31/31: published almanac day lengths for Portland, Maine at both solstices and Aug 3, noon heights 90 - lat +- 23.44, equinox days a little over twelve hours, due north at solar midnight and due south at noon, the morning sun east, Sydney's noon sun north, midnight sun and polar night at 70 N, the wandering noon, the light agreeing with the sun's height at every minute on polar-edge days, a day that holds two runs of light, the dark as the complement of the light, every refusal by name, corrupted tables and records refused, byte-identical builds, the drift witness, the command line) + Plumb conformance 69/69 against an independent Python oracle (eleven whole tables byte-identical) + kill sheet 32/32 (three outside reads landed)
+JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-tracebus.js 475 lines on GitHub →
-/*
-* tracebus — a traced, routing-enforced message bus.
-*
-* A publish/subscribe bus where every legal path is declared up front and
-* every emission is written to an append-only ledger you can replay by
-* trace id. A packet can only reach a subscriber the routing table permits;
-* an unrouted packet is refused, not silently dropped. Nothing is delivered
-* without leaving a receipt.
-*
-* The shape: packet ──emit(source)──▶ routingTable.resolve ──▶ subscribers
-* │ │
-* └────────▶ ledger.record ◀─────┘
-*
-* Zero dependencies. Runs in Node or the browser. No I/O, no globals, no
-* clock you can't control (timestamps are ISO strings; ids are v4-shaped).
-*
-* Properties this file holds (see test_tracebus.js):
-* 1. No delivery without a receipt. Every emit() — delivered, partial,
-* rejected, or errored — appends exactly one ledger record.
-* 2. No path that wasn't declared. resolve() throws on an unrouted
-* (packetType, source) pair; emit() records the rejection and rethrows.
-* 3. A wrong-bus packet is refused. A packet routed to bus A cannot be
-* emitted on bus B, even if a subscriber is listening.
-* 4. A subscriber that throws cannot break the emitter. Handler errors are
-* caught, recorded against that destination, and delivery continues.
-* 5. Routing entries are frozen. A registered route cannot be mutated
-* after the fact (deepFreeze), so the declared topology stays declared.
-* 6. A trace is reconstructable. queryByTraceId returns every hop a
-* packet took, in emission order.
-*
-* Origin: stripped from a shipped order-management constellation's internal
-* message fabric (the "one bus, many loops, every packet traced" core) and
-* generalized — the request/response capability, which was hardwired to a
-* single bus name in the original, is now a per-bus flag.
-*
-* MIT licensed. Use it for anything.
-*/
-
-'use strict';
-
-// ────────────────────────────────────────────────────────────────────
-// Primitives (inlined so the file has no dependencies).
-// ────────────────────────────────────────────────────────────────────
-
-/**
-* A v4-shaped identifier: 8-4-4-4-12 hex with the version nibble pinned
-* to 4 and the variant nibble in {8,9,a,b}. Uses Math.random — this is an
-* identifier for correlating log records, NOT a cryptographic token.
-*/
-function generateId() {
-const hex = '0123456789abcdef';
-let id = '';
-for (let i = 0; i < 36; i++) {
-if (i === 8 || i === 13 || i === 18 || i === 23) {
-id += '-';
-} else if (i === 14) {
-id += '4';
-} else if (i === 19) {
-id += hex[(Math.floor(Math.random() * 16) & 0x3) | 0x8];
-} else {
-id += hex[Math.floor(Math.random() * 16)];
-}
-}
-return id;
-}
-
-/** Current time as an ISO-8601 string. The one place time enters. */
-function now() {
-return new Date().toISOString();
-}
-
-/**
-* Recursively freeze an object and everything it owns. A registered
-* routing entry is frozen so the declared topology cannot be edited
-* after registration.
-*/
-function deepFreeze(obj) {
-Object.freeze(obj);
-for (const key of Object.keys(obj)) {
-const val = obj[key];
-if (val && typeof val === 'object' &&!Object.isFrozen(val)) {
-deepFreeze(val);
-}
-}
-return obj;
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Packet — the traceable envelope.
-// ────────────────────────────────────────────────────────────────────
-
-/**
-* Create a packet: a typed payload wrapped in a header that carries a
-* unique packetId, a traceId (shared across a causal chain — pass it in
-* opts to thread a conversation), a timestamp, and an optional source.
-*
-* @param {string} packetType - a non-empty type string, e.g. 'user.created'
-* @param {object} payload - the packet's data (must be an object)
-* @param {object} [opts] - { traceId?, source?} overrides
-* @returns {object} { packetId, packetType, timestamp, traceId, source, payload}
-*/
-function createPacket(packetType, payload, opts) {
-if (!packetType || typeof packetType!== 'string') {
-throw new Error('[tracebus] Cannot create packet: packetType is required and must be a non-empty string');
-}
-if (!payload || typeof payload!== 'object') {
-throw new Error(`[tracebus] Cannot create packet ${packetType}: payload must be an object`);
-}
-
-return {
-packetId: generateId(),
-packetType: packetType,
-timestamp: now(),
-traceId: (opts && opts.traceId) || generateId(),
-source: (opts && opts.source) || null,
-payload: payload
-};
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Ledger — the append-only receipt log.
-// ────────────────────────────────────────────────────────────────────
-
-/**
-* Create an append-only ledger. Every bus emission is recorded here.
-* Nothing is ever removed; queries are pure reads.
-*/
-function createLedger() {
-const entries = [];
-
-return {
-/**
-* Record one emission.
-* @param {object} record - { bus, packet, source, destinations?, status?}
-*/
-record(record) {
-if (!record ||!record.packet ||!record.packet.packetId) {
-throw new Error('[tracebus] Cannot record: a record needs a packet with a packetId');
-}
-entries.push({
-ledgerId: generateId(),
-recordedAt: now(),
-bus: record.bus,
-packetId: record.packet.packetId,
-packetType: record.packet.packetType,
-traceId: record.packet.traceId,
-source: record.source,
-destinations: record.destinations || [],
-status: record.status || 'delivered'
-});
-},
-
-/**
-* Every record for one traceId, in emission order — a packet's journey.
-* @param {string} traceId
-* @returns {object[]}
-*/
-queryByTraceId(traceId) {
-return entries.filter(e => e.traceId === traceId);
-},
-
-/**
-* Every record of one packetType.
-* @param {string} packetType
-* @returns {object[]}
-*/
-queryByPacketType(packetType) {
-return entries.filter(e => e.packetType === packetType);
-},
-
-/** Total records (diagnostic). */
-count() {
-return entries.length;
-},
-
-/** A copy of every record (diagnostic — the ledger stays private). */
-all() {
-return entries.slice();
-}
-};
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Routing table — the declared topology.
-// ────────────────────────────────────────────────────────────────────
-
-/**
-* Create a routing table. Every legal (packetType, source) → destinations
-* path must be registered before a packet can travel it. Registered entries
-* are frozen.
-*/
-function createRoutingTable() {
-// key = `${packetType}:${source}` → array of frozen entries
-const routes = new Map();
-
-return {
-/**
-* Register a legal path.
-* @param {object} entry - { packetType, source, bus, destinations[],
-* entryNumber?, mode?, priority?}
-*/
-register(entry) {
-if (!entry ||!entry.packetType ||!entry.source ||!entry.bus) {
-throw new Error('[tracebus] Cannot register route: packetType, source, and bus are required');
-}
-if (!entry.destinations ||!Array.isArray(entry.destinations) || entry.destinations.length === 0) {
-throw new Error(`[tracebus] Cannot register route ${entry.packetType} from ${entry.source}: destinations must be a non-empty array`);
-}
-
-const key = `${entry.packetType}:${entry.source}`;
-if (!routes.has(key)) {
-routes.set(key, []);
-}
-routes.get(key).push(deepFreeze({
-entryNumber: entry.entryNumber!== undefined? entry.entryNumber: null,
-packetType: entry.packetType,
-source: entry.source,
-bus: entry.bus,
-destinations: entry.destinations.slice(),
-mode: entry.mode || 'push',
-priority: entry.priority || 'standard'
-}));
-},
-
-/**
-* Resolve the routes for a (packetType, source) pair.
-* @throws if no route is registered — an unrouted packet is a fault.
-* @returns {object[]} matching frozen entries
-*/
-resolve(packetType, source) {
-const key = `${packetType}:${source}`;
-const matched = routes.get(key);
-if (!matched || matched.length === 0) {
-throw new Error(`[tracebus] Unrouted packet: ${packetType} from ${source}. No matching routing entry.`);
-}
-return matched;
-},
-
-/** Non-throwing existence check. */
-has(packetType, source) {
-const key = `${packetType}:${source}`;
-const matched = routes.get(key);
-return!!(matched && matched.length > 0);
-},
-
-/** Total registered entries (diagnostic). */
-count() {
-let total = 0;
-for (const list of routes.values()) {
-total += list.length;
-}
-return total;
-}
-};
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Bus — publish/subscribe with enforced routing and a receipt per emit.
-// ────────────────────────────────────────────────────────────────────
-
-/**
-* Create a bus.
-* @param {string} name - this bus's name (matched against a route's `bus`)
-* @param {object} routingTable - a shared routing table (createRoutingTable())
-* @param {object} ledger - a shared ledger (createLedger())
-* @param {object} [opts] - { requestResponse?: boolean} — enable request()
-* on this bus. Default false.
-*/
-function createBus(name, routingTable, ledger, opts) {
-if (!name || typeof name!== 'string') {
-throw new Error('[tracebus] Cannot create bus: name is required and must be a non-empty string');
-}
-if (!routingTable || typeof routingTable.resolve!== 'function') {
-throw new Error(`[tracebus] Cannot create bus ${name}: a routing table is required`);
-}
-if (!ledger || typeof ledger.record!== 'function') {
-throw new Error(`[tracebus] Cannot create bus ${name}: a ledger is required`);
-}
-
-const requestResponse =!!(opts && opts.requestResponse);
-const subscribers = new Map(); // destination name → handler
-
-return {
-name: name,
-
-/**
-* Subscribe a named destination to this bus.
-* @param {string} destination - the name routing entries deliver to
-* @param {function} handler - receives (packet)
-*/
-subscribe(destination, handler) {
-if (!destination || typeof destination!== 'string') {
-throw new Error(`[tracebus:${name}] Cannot subscribe: destination must be a non-empty string`);
-}
-if (typeof handler!== 'function') {
-throw new Error(`[tracebus:${name}] Cannot subscribe ${destination}: handler must be a function`);
-}
-subscribers.set(destination, handler);
-},
-
-/**
-* Emit a packet from a source. Routing decides destinations; a receipt
-* is always recorded. Returns { delivered, missing} — destinations that
-* received the packet and declared destinations with no live subscriber.
-* @param {string} source - the emitter
-* @param {object} packet - from createPacket()
-*/
-emit(source, packet) {
-if (!packet ||!packet.packetType) {
-throw new Error(`[tracebus:${name}] Cannot emit from ${source}: invalid packet (missing packetType)`);
-}
-
-let routeEntries;
-try {
-routeEntries = routingTable.resolve(packet.packetType, source);
-} catch (err) {
-ledger.record({ bus: name, packet, source, destinations: [], status: 'rejected:unrouted'});
-throw err;
-}
-
-const entry = routeEntries[0];
-if (entry.bus!== name) {
-ledger.record({ bus: name, packet, source, destinations: [], status: 'rejected:wrong_bus'});
-throw new Error(`[tracebus:${name}] Cannot emit ${packet.packetType} from ${source}: packet is routed to bus ${entry.bus}, not ${name}`);
-}
-
-const delivered = [];
-const missing = [];
-
-for (const re of routeEntries) {
-for (const dest of re.destinations) {
-const handler = subscribers.get(dest);
-if (handler) {
-try {
-handler(packet);
-delivered.push(dest);
-} catch (handlerErr) {
-ledger.record({
-bus: name, packet, source,
-destinations: [dest],
-status: `error:subscriber:${handlerErr.message}`
-});
-delivered.push(dest); // a thrown handler still received the packet
-}
-} else {
-missing.push(dest);
-}
-}
-}
-
-ledger.record({
-bus: name, packet, source,
-destinations: delivered,
-status: missing.length > 0
-? `delivered:partial (missing: ${missing.join(', ')})`
-: 'delivered'
-});
-
-return { delivered, missing};
-},
-
-/**
-* Request/response: emit to a single destination and return its handler's
-* return value. Only available when the bus was created with
-* { requestResponse: true}.
-* @param {string} source
-* @param {object} packet
-* @returns {*} the handler's return value
-*/
-request(source, packet) {
-if (!requestResponse) {
-throw new Error(`[tracebus:${name}] request() is not enabled on this bus (create it with { requestResponse: true})`);
-}
-if (!packet ||!packet.packetType) {
-throw new Error(`[tracebus:${name}] Cannot request from ${source}: invalid packet`);
-}
-
-let routeEntries;
-try {
-routeEntries = routingTable.resolve(packet.packetType, source);
-} catch (err) {
-ledger.record({ bus: name, packet, source, destinations: [], status: 'rejected:unrouted'});
-throw err;
-}
-
-const entry = routeEntries[0];
-if (entry.bus!== name) {
-ledger.record({ bus: name, packet, source, destinations: [], status: 'rejected:wrong_bus'});
-throw new Error(`[tracebus:${name}] Cannot request ${packet.packetType}: routed to bus ${entry.bus}`);
-}
-
-const dest = entry.destinations[0];
-const handler = subscribers.get(dest);
-if (!handler) {
-ledger.record({ bus: name, packet, source, destinations: [dest], status: 'error:destination_not_registered'});
-throw new Error(`[tracebus:${name}] Cannot request ${packet.packetType} from ${source}: destination ${dest} is not registered`);
-}
-
-let result;
-try {
-result = handler(packet);
-} catch (handlerErr) {
-ledger.record({ bus: name, packet, source, destinations: [dest], status: `error:handler:${handlerErr.message}`});
-throw handlerErr;
-}
-
-ledger.record({ bus: name, packet, source, destinations: [dest], status: 'delivered:request_response'});
-return result;
-},
-
-/** Is a destination subscribed? (diagnostic) */
-hasSubscriber(destination) {
-return subscribers.has(destination);
-},
-
-/** Subscriber count (diagnostic). */
-subscriberCount() {
-return subscribers.size;
-}
-};
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Exports — CommonJS for Node, global for the browser.
-// ────────────────────────────────────────────────────────────────────
-
-const tracebus = {
-generateId,
-createPacket,
-createLedger,
-createRoutingTable,
-createBus,
-deepFreeze
-};
-
-if (typeof module!== 'undefined' && module.exports) {
-module.exports = tracebus;
-}
-if (typeof window!== 'undefined') {
-window.tracebus = tracebus;
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Runnable demo: node tracebus.js --demo
-// Wires a tiny two-subscriber bus, emits one packet, and prints the
-// ledger — so `run` shows the receipt trail with no code to write.
-// ────────────────────────────────────────────────────────────────────
-if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) {
-var arg = process.argv[2];
-if (arg === '--demo' || arg === undefined) {
-var routing = createRoutingTable();
-var ledger = createLedger();
-var bus = createBus('DATA', routing, ledger);
-
-routing.register({ packetType: 'order.placed', source: 'checkout', bus: 'DATA', destinations: ['fulfillment', 'email']});
-bus.subscribe('fulfillment', function (p) { console.log(' fulfillment got order', p.payload.id);});
-bus.subscribe('email', function (p) { console.log(' email got order', p.payload.id);});
-
-console.log('emit order.placed from checkout:');
-var result = bus.emit('checkout', createPacket('order.placed', { id: 1001}, { source: 'checkout'}));
-console.log(' delivered:', result.delivered.join(', '), '| missing:', result.missing.join(', ') || '(none)');
-
-console.log('\nledger (the receipt trail):');
-ledger.all().forEach(function (e) {
-console.log(' ' + e.packetType + ' bus=' + e.bus + ' status=' + e.status + ' ->[' + e.destinations.join(', ') + ']');
-});
-
-console.log('\ntry an unrouted packet (refused, but still recorded):');
-try { bus.emit('checkout', createPacket('order.cancelled', { id: 1001}));}
-catch (e) { console.log(' refused: ' + e.message);}
-console.log(' ledger now has ' + ledger.count() + ' records — nothing moved without a receipt.');
-} else {
-console.log('usage: node tracebus.js --demo');
-}
-}
-
-test_tracebus.js 268 lines on GitHub →
+sun-table.js 433 lines on GitHub →
 #!/usr/bin/env node
-/* test_tracebus.js — proves the bus is honest: nothing moves without a receipt,
-no path travels that wasn't declared, and a bad subscriber can't take the bus down.
+/* sun-table.js — a dependency-free gift that turns a latitude into a year of
+integer sunlight: where the sun stands at every slot of every day, when it
+rises and sets, and how long the day is.
 
-The six properties that ARE the tool:
-1. No delivery without a receipt — every emit() appends exactly one ledger record.
-2. No undeclared path — an unrouted packet is refused (and the refusal is recorded).
-3. A wrong-bus packet is refused — routed to A, cannot be emitted on B.
-4. A throwing subscriber can't break the emitter — error caught, recorded, delivery continues.
-5. Registered routes are frozen — the declared topology stays declared.
-6. A trace is reconstructable — queryByTraceId returns every hop in order.
-Plus the generalizations this strip added over its origin (tested hardest, per the
-"a ported core gets its OWN validation" rule): request() gated by a per-bus flag,
-not a hardcoded bus name. Ends with a mutation bite so a vacuous green fails loud.
-stdlib only, no dependencies. Exit 0 = all pass, exit 1 = a failure (loud). */
-"use strict";
-var tb = require("./tracebus.js");
+WHY THIS EXISTS. A world with a sun needs three things from it: how the light
+looks (the sun's height and bearing), when the day starts and ends, and how
+long it is (the photoperiod a tree or a rule reads). Hand-rolled, that is
+floating-point trig inside the simulation, and floats differ by an ulp
+between engines, so two machines replaying one world disagree about dusk.
+This gift does the trig once, outside the sim, and quantizes it into a table
+of integers the sim reads and never recomputes. The table is the truth; its
+bytes can be pinned; `check` re-derives it on whatever engine is running and
+names any cell that moved.
 
-var pass = 0, fail = 0;
-function ok(name, cond) {
-if (cond) { pass++;} else { fail++; console.error("FAIL " + name);}
-}
-function eq(name, got, want) {
-var g = JSON.stringify(got), w = JSON.stringify(want);
-if (g === w) { pass++;}
-else { fail++; console.error("FAIL " + name + "\n got: " + g + "\n want: " + w);}
-}
-function threws(fn) { try { fn(); return false;} catch (e) { return true;}}
+THE METHOD (NOAA Global Monitoring Laboratory, "General Solar Position
+Calculations", gml.noaa.gov/grad/solcalc/solareqns.PDF):
+gamma = 2*pi/365 * (day - 1 + (hour - 12)/24) (radians)
+eqtime = 229.18*(0.000075 + 0.001868cos g - 0.032077sin g
+- 0.014615cos 2g - 0.040849sin 2g) (minutes)
+decl = 0.006918 - 0.399912cos g + 0.070257sin g - 0.006758cos 2g
++ 0.000907sin 2g - 0.002697cos 3g + 0.00148sin 3g (radians)
+ha = tst/4 - 180, tst = local mean minutes + eqtime (degrees)
+cos(zenith) = sin(lat)sin(decl) + cos(lat)cos(decl)cos(ha)
+up: the sun's centre at or above zenith 90.833 deg (NOAA's allowance for
+refraction and the solar disc): cos(zenith) >= cos(90.833 deg)
+THE CLOCK is local mean solar time on the lot's own meridian (minute 0 is
+mean midnight there): no longitude, no time zone, no daylight saving. The
+sun crosses the meridian at 720 - eqtime, so noon wanders by up to ~16
+minutes through the year, as it does on a real lot's sundial.
+ONE TIME MODEL (v2): every reading uses gamma at its own minute. A slot's
+height and bearing are the sun at that minute; a minute is lit when the sun
+is up at that minute; the day's light is the up minutes, counted. So the
+light never disagrees with the height, polar edge included (v1 froze the
+day's declination at noon for sunrise and sunset; at 89 N on day 266 that
+lit 102 minutes with the sun below the horizon: Outside Read
+the-plat-sun-table/2, finding 1).
+Azimuth is measured clockwise from north by the atan2 form
+az = 180 + atan2(sin ha, cos ha * sin lat - tan decl * cos lat).
 
-// A fresh, wired-up bus system for a test to use.
-function fixture(busOpts) {
-var routing = tb.createRoutingTable();
-var ledger = tb.createLedger();
-var bus = tb.createBus("DATA", routing, ledger, busOpts);
-return { routing: routing, ledger: ledger, bus: bus};
-}
-
-// ── createPacket: shape + validation ─────────────────────────────────────────
-(function () {
-var p = tb.createPacket("user.created", { id: 7});
-ok("packet has packetId", typeof p.packetId === "string" && p.packetId.length === 36);
-ok("packet has traceId", typeof p.traceId === "string" && p.traceId.length === 36);
-ok("packet keeps type", p.packetType === "user.created");
-ok("packet keeps payload", p.payload.id === 7);
-ok("packet source defaults null", p.source === null);
-ok("packetId!== traceId by default", p.packetId!== p.traceId);
-
-var threaded = tb.createPacket("user.updated", { id: 7}, { traceId: "trace-abc", source: "svc"});
-ok("traceId threads through opts", threaded.traceId === "trace-abc");
-ok("source threads through opts", threaded.source === "svc");
-
-ok("empty packetType throws", threws(function () { tb.createPacket("", {});}));
-ok("non-string packetType throws", threws(function () { tb.createPacket(42, {});}));
-ok("null payload throws", threws(function () { tb.createPacket("t", null);}));
-ok("non-object payload throws", threws(function () { tb.createPacket("t", "nope");}));
-})();
-
-// ── generateId: v4 shape + uniqueness ────────────────────────────────────────
-(function () {
-var a = tb.generateId(), b = tb.generateId();
-ok("id is 36 chars", a.length === 36);
-ok("id version nibble is 4", a[14] === "4");
-ok("id variant nibble in 8,9,a,b", /[89ab]/.test(a[19]));
-ok("dashes at 8,13,18,23", a[8] === "-" && a[13] === "-" && a[18] === "-" && a[23] === "-");
-ok("ids are unique", a!== b);
-// 500 draws, no collision
-var seen = {}, collision = false;
-for (var i = 0; i < 500; i++) { var id = tb.generateId(); if (seen[id]) collision = true; seen[id] = 1;}
-ok("500 ids, no collision",!collision);
-})();
-
-// ── PROPERTY 1: no delivery without a receipt ────────────────────────────────
-(function () {
-var f = fixture();
-f.routing.register({ packetType: "e", source: "src", bus: "DATA", destinations: ["sink"]});
-f.bus.subscribe("sink", function () {});
-ok("ledger starts empty", f.ledger.count() === 0);
-f.bus.emit("src", tb.createPacket("e", { n: 1}));
-ok("one emit -> one record", f.ledger.count() === 1);
-f.bus.emit("src", tb.createPacket("e", { n: 2}));
-ok("two emits -> two records", f.ledger.count() === 2);
-ok("delivered status recorded", f.ledger.all()[0].status === "delivered");
-
-// even a REJECTED emit leaves exactly one record
-var g = fixture();
-var before = g.ledger.count();
-threws(function () { g.bus.emit("nobody", tb.createPacket("unrouted", {}));});
-ok("rejected emit still records once", g.ledger.count() === before + 1);
-ok("rejection status is unrouted", g.ledger.all()[0].status === "rejected:unrouted");
-})();
-
-// ── PROPERTY 2: no undeclared path ───────────────────────────────────────────
-(function () {
-var f = fixture();
-ok("unrouted resolve throws", threws(function () { f.routing.resolve("x", "y");}));
-ok("has() is false before register", f.routing.has("x", "y") === false);
-f.routing.register({ packetType: "x", source: "y", bus: "DATA", destinations: ["d"]});
-ok("has() is true after register", f.routing.has("x", "y") === true);
-ok("emit of unrouted throws", threws(function () { f.bus.emit("z", tb.createPacket("x", {}));}));
-// register validation
-ok("register without bus throws", threws(function () { f.routing.register({ packetType: "a", source: "b", destinations: ["d"]});}));
-ok("register with empty destinations throws", threws(function () { f.routing.register({ packetType: "a", source: "b", bus: "DATA", destinations: []});}));
-ok("register with non-array destinations throws", threws(function () { f.routing.register({ packetType: "a", source: "b", bus: "DATA", destinations: "d"});}));
-})();
-
-// ── PROPERTY 3: a wrong-bus packet is refused ────────────────────────────────
-(function () {
-var routing = tb.createRoutingTable();
-var ledger = tb.createLedger();
-var dataBus = tb.createBus("DATA", routing, ledger);
-var ctrlBus = tb.createBus("CONTROL", routing, ledger);
-// route says this packet belongs on CONTROL
-routing.register({ packetType: "cmd", source: "op", bus: "CONTROL", destinations: ["worker"]});
-var landed = false;
-dataBus.subscribe("worker", function () { landed = true;});
-ok("emit on wrong bus throws", threws(function () { dataBus.emit("op", tb.createPacket("cmd", {}));}));
-ok("wrong-bus packet not delivered", landed === false);
-ok("wrong-bus rejection recorded", ledger.all().some(function (e) { return e.status === "rejected:wrong_bus";}));
-})();
-
-// ── PROPERTY 4: a throwing subscriber can't break the emitter ────────────────
-(function () {
-var f = fixture();
-f.routing.register({ packetType: "fan", source: "src", bus: "DATA", destinations: ["good", "bad", "also"]});
-var goodHits = 0, alsoHits = 0;
-f.bus.subscribe("good", function () { goodHits++;});
-f.bus.subscribe("bad", function () { throw new Error("boom");});
-f.bus.subscribe("also", function () { alsoHits++;});
-var result;
-ok("emit with a throwing subscriber does not throw",!threws(function () {
-result = f.bus.emit("src", tb.createPacket("fan", {}));
-}));
-ok("good subscriber ran", goodHits === 1);
-ok("subscriber AFTER the thrower still ran", alsoHits === 1);
-ok("throwing dest counted as delivered", result.delivered.indexOf("bad")!== -1);
-ok("subscriber error recorded", f.ledger.all().some(function (e) { return /error:subscriber/.test(e.status);}));
-
-// a declared destination with NO subscriber -> reported missing, not an error
-var g = fixture();
-g.routing.register({ packetType: "e", source: "s", bus: "DATA", destinations: ["present", "absent"]});
-g.bus.subscribe("present", function () {});
-var r2 = g.bus.emit("s", tb.createPacket("e", {}));
-ok("present delivered", r2.delivered.indexOf("present")!== -1);
-ok("absent reported missing", r2.missing.indexOf("absent")!== -1);
-ok("partial status recorded", g.ledger.all().some(function (e) { return /delivered:partial/.test(e.status);}));
-})();
-
-// ── PROPERTY 5: registered routes are frozen ─────────────────────────────────
-(function () {
-var routing = tb.createRoutingTable();
-routing.register({ packetType: "e", source: "s", bus: "DATA", destinations: ["d"]});
-var entry = routing.resolve("e", "s")[0];
-ok("resolved entry is frozen", Object.isFrozen(entry));
-ok("entry.destinations is frozen", Object.isFrozen(entry.destinations));
-// mutating a frozen entry is a silent no-op in non-strict, throws in strict — either way it must not change
-var beforeBus = entry.bus;
-try { entry.bus = "HACKED";} catch (e) { /* strict-mode throw is fine */}
-ok("frozen entry.bus unchanged", entry.bus === beforeBus);
-try { entry.destinations.push("injected");} catch (e) { /* fine */}
-ok("frozen destinations unchanged", entry.destinations.length === 1);
-
-// deepFreeze on a nested object
-var nested = tb.deepFreeze({ a: { b: { c: 1}}});
-ok("deepFreeze freezes root", Object.isFrozen(nested));
-ok("deepFreeze freezes nested", Object.isFrozen(nested.a.b));
-})();
-
-// ── PROPERTY 6: a trace is reconstructable ───────────────────────────────────
-(function () {
-var f = fixture();
-f.routing.register({ packetType: "step1", source: "a", bus: "DATA", destinations: ["b"]});
-f.routing.register({ packetType: "step2", source: "a", bus: "DATA", destinations: ["b"]});
-f.bus.subscribe("b", function () {});
-var trace = "journey-1";
-f.bus.emit("a", tb.createPacket("step1", {}, { traceId: trace}));
-f.bus.emit("a", tb.createPacket("step2", {}, { traceId: trace}));
-f.bus.emit("a", tb.createPacket("step1", {}, { traceId: "other"}));
-var hops = f.ledger.queryByTraceId(trace);
-ok("trace has exactly its two hops", hops.length === 2);
-ok("trace hops in emission order", hops[0].packetType === "step1" && hops[1].packetType === "step2");
-ok("other trace excluded", hops.every(function (h) { return h.traceId === trace;}));
-// query by packetType
-ok("queryByPacketType finds all step1", f.ledger.queryByPacketType("step1").length === 2);
-})();
-
-// ── THE GENERALIZATION (tested hardest — the ported core's OWN validation) ────
-// In the origin, request() was hardwired to a bus literally named 'VAULT'. The strip
-// replaced that with a per-bus { requestResponse} flag. These prove the new gate.
-(function () {
-var routing = tb.createRoutingTable();
-var ledger = tb.createLedger();
-routing.register({ packetType: "q", source: "asker", bus: "RPC", destinations: ["answerer"]});
-
-// a bus WITHOUT the flag refuses request(), regardless of its name
-var plain = tb.createBus("RPC", routing, ledger); // note: named RPC, not VAULT — name must NOT matter
-plain.subscribe("answerer", function () { return 99;});
-ok("request refused without flag (name irrelevant)", threws(function () {
-plain.request("asker", tb.createPacket("q", {}));
-}));
-
-// a bus WITH the flag answers — and the answer is the handler's return value
-var routing2 = tb.createRoutingTable();
-var ledger2 = tb.createLedger();
-routing2.register({ packetType: "q", source: "asker", bus: "RPC", destinations: ["answerer"]});
-var rpc = tb.createBus("RPC", routing2, ledger2, { requestResponse: true});
-rpc.subscribe("answerer", function (pkt) { return pkt.payload.a + pkt.payload.b;});
-var answer = rpc.request("asker", tb.createPacket("q", { a: 2, b: 3}));
-ok("request returns handler value", answer === 5);
-ok("request_response status recorded", ledger2.all().some(function (e) { return /request_response/.test(e.status);}));
-
-// request to an unregistered destination -> error, recorded
-var routing3 = tb.createRoutingTable();
-var ledger3 = tb.createLedger();
-routing3.register({ packetType: "q", source: "asker", bus: "RPC", destinations: ["ghost"]});
-var rpc3 = tb.createBus("RPC", routing3, ledger3, { requestResponse: true});
-ok("request to unregistered dest throws", threws(function () { rpc3.request("asker", tb.createPacket("q", {}));}));
-ok("unregistered-dest error recorded", ledger3.all().some(function (e) { return /destination_not_registered/.test(e.status);}));
-
-// a throwing request handler propagates (unlike emit) but still records
-var routing4 = tb.createRoutingTable();
-var ledger4 = tb.createLedger();
-routing4.register({ packetType: "q", source: "asker", bus: "RPC", destinations: ["answerer"]});
-var rpc4 = tb.createBus("RPC", routing4, ledger4, { requestResponse: true});
-rpc4.subscribe("answerer", function () { throw new Error("handler failed");});
-ok("request handler error propagates", threws(function () { rpc4.request("asker", tb.createPacket("q", {}));}));
-ok("request handler error recorded", ledger4.all().some(function (e) { return /error:handler/.test(e.status);}));
-})();
-
-// ── constructor validation (the ported core's own guards) ────────────────────
-(function () {
-var routing = tb.createRoutingTable();
-var ledger = tb.createLedger();
-ok("createBus without name throws", threws(function () { tb.createBus("", routing, ledger);}));
-ok("createBus without routing throws", threws(function () { tb.createBus("B", null, ledger);}));
-ok("createBus without ledger throws", threws(function () { tb.createBus("B", routing, null);}));
-ok("createBus with non-table routing throws", threws(function () { tb.createBus("B", {}, ledger);}));
-
-var f = fixture();
-ok("subscribe non-function throws", threws(function () { f.bus.subscribe("d", "not a fn");}));
-ok("subscribe empty dest throws", threws(function () { f.bus.subscribe("", function () {});}));
-ok("ledger.record without packet throws", threws(function () { f.ledger.record({ bus: "DATA"});}));
-
-// diagnostics
-f.bus.subscribe("x", function () {});
-ok("hasSubscriber true for x", f.bus.hasSubscriber("x") === true);
-ok("hasSubscriber false for y", f.bus.hasSubscriber("y") === false);
-ok("subscriberCount is 1", f.bus.subscriberCount() === 1);
-})();
-
-// ── MUTATION BITE: prove the receipt invariant is not vacuously green ─────────
-// If the ledger silently dropped records, property 1's counts would still be
-// "consistent" at zero. This bite asserts the ledger actually grows AND that a
-// real emit produces a record whose fields tie back to the packet — so a no-op
-// record() (the plausible mutation) fails loud here.
-(function () {
-var f = fixture();
-f.routing.register({ packetType: "bite", source: "s", bus: "DATA", destinations: ["d"]});
-f.bus.subscribe("d", function () {});
-var pkt = tb.createPacket("bite", { proof: true});
-f.bus.emit("s", pkt);
-var rec = f.ledger.all()[0];
-ok("mutation bite: ledger actually grew", f.ledger.count() === 1);
-ok("mutation bite: record ties to the packet", rec && rec.packetId === pkt.packetId && rec.traceId === pkt.traceId);
-ok("mutation bite: record carries real status", rec && typeof rec.status === "string" && rec.status.length > 0);
-})();
-
-console.log((fail === 0? "PASS": "FAIL") + " — " + pass + " passed, " + fail + " failed");
-process.exit(fail === 0? 0: 1);
-
-Take the whole folder →
-MIT
-Zero-dependency JavaScript, Node or browser
-
----
-
-# The Trellis — a Loop MMT gift
-https://loopmmt.com/gifts/trellis/
-[coverage: optional · branch: gifts]
-
-Two-Way Consistency, Localized cross ← all gifts
-
-The Trellis
-
-A 2-D consistency checker that tells you WHICH cell is wrong, not just that something is. Lay your objects on a grid where every cell sits in two crossing constraints — its row and its column — and the whole holds only if every row and every column reads valid. When something doesn't fit, it localizes the failure to the single cell where the failing row crosses the failing column. Constraint propagation sorts every open cell into FORCED, FREE, or CONTRADICTORY — no global placer, no global oracle.
-
-The prompt that made this →
-
-The honest edge
-
-It checks that your constraints are consistent WITH EACH OTHER, never that they are the ones you meant. Hand it the wrong constraints and it will faithfully find them consistent — choosing constraints that capture what you actually care about is your job.
-
-Run it
-
-python3 trellis.py --help
-smoke_test.py (6/6)
-Python stdlib only
-
-The code — every file that ships
-
-trellis.py 722 lines on GitHub →
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-# SPDX-License-Identifier: MIT
-"""
-The Trellis -- a 2-D consistency localizer + generator.
-Loop MMT(tm) - Phase 1 of the Trellis V1 plan (S12.1337 -> built S12.1423).
-
-WHAT IT IS (honest claim, post-teardown A1)
-A double word square laid over system objects: every cell sits in exactly two
-orthogonal words (its ROW and its COLUMN). The whole holds iff every row reads
-valid AND every column reads valid. Constraint propagation (arc-consistency,
-AC-3) sorts every open cell into exactly one verdict, and any inconsistency
-localizes to the single cell where the failing row crosses the failing column.
-
-It is a *consistency localizer + generator*, NOT a global-consistency prover
-(A1): a *detected* break localizes uniquely; *silence* is necessary-not-
-sufficient (the rectangular alias -- co-drift that leaves every row and column
-valid is, by construction, a different valid square and is invisible). State
-the bound; do not oversell.
-
-THE THREE VERDICTS (per open cell)
-FORCED <v> one value satisfies both crossing words -> derive it (no choice)
-FREE {set} several satisfy both -> bounded search = slack
-CONTRADICTORY none satisfies both -> dead cell, called loud + located
-(A fixed cell that violates its words is also CONTRADICTORY -- fixed!= skipped.)
-
-CONSTRAINT TYPES (V1 -- decidable facets only: versions, hashes, lease-state, letters)
-equal: every cell on the line must be equal. With a spec-level
-`reference_col`, non-reference cells must equal the reference
-cell -> an equality break localizes to the single deviating cell
-(the product-code property: failing row x off-canonical col).
-wordlist: the line's cells, read in order, must form one of a list of
-allowed words/tuples (the literal crossword / allowed-combos case).
-
-FAIL-CLOSED (A5): any CONTRADICTORY cell -> overall verdict CONTRADICTORY and a
-non-zero exit (3). FREE picks are reported + counted; there is no ungraded
-override. A spec error fails closed too (exit 2), never silently "consistent".
-
-DETERMINISM: the `result` object on stdout is a pure function of the spec --
-fold the same spec twice, get byte-identical bytes (sorted keys, sorted sets,
-no timestamps in the result). The append-only proof chain (--log) carries a
-timestamp for provenance and is a side effect, never part of the result bytes.
-
-FACET-AUDIT (A4 -- Test by Removal): `audit` drops each constraint in turn and
-re-solves. A constraint whose removal changes the result is ACTIVE (unique
-work in this spec); otherwise REDUNDANT (its work is shared by others).
-REDUNDANT is not a defect -- a double word square is over-determined by
-design, and that overlap IS the product code's error-correction power. The
-real A4 failure is a Trellis with NO ACTIVE AXIS (every constraint passes
-trivially -> it can never carry a catch, e.g. a version-only square that reads
-v36==v36 everywhere and goes blind). That, and only that, is REJECTED.
-
-FIVE RULES (ecosystem tool): single file - one command - zero external deps
-(stdlib only) - JSON storage - append-only proof chain.
+THE INTEGERS. Latitude in, as integer centidegrees (Portland, Maine:
+4366). Out: altitude and azimuth in integer centidegrees, each value
+q(x) = floor(x + 0.5) of its float, written
+out as that double-precision expression so every language computes the same
+integer. Library rounding is not one function: Python's round goes half to
+even, C's round half away from zero (-2.5 to -3), and JavaScript's Math.round
+returns -0 on [-0.5, 0) and 0 for 0.49999999999999994, where the written
+expression gives 1 in any language that adds in IEEE double precision. A bearing lies in [0, 36000): one that rounds to 36000 is 0, so
+north has one name. A day's light is its up minutes as runs [start, end)
+on the day's own clock, at most two, and time runs straight: minute 1439 is
+followed by minute 0 of the NEXT day. Day length is the minutes up; sunrise
+is the minute the sun rises inside the day and sunset the minute it sets
+inside the day, each null when the day holds no such event (near a polar
+edge the sun can already be up at minute 0, or still up at 1440). A day the
+sun is never up is polar "night" (dayLength 0, no runs); a day it is up
+every minute is polar "day" (dayLength 1440, one run [0, 1440)).
 
 USAGE
-trellis.py solve <spec.json> [--log] # solve/check a square
-trellis.py audit <spec.json> # Test-by-Removal on every constraint
-trellis.py verify-chain <chain.jsonl> # re-walk a --log proof chain (Pull R5)
-exit 0 = held (consistent / all open cells FORCED|FREE) -- or a clean proof chain
-exit 3 = CONTRADICTORY (held-fail, localized) -- or a DETECTED proof-chain break (located)
-exit 2 = spec error / unreadable proof chain (fail-closed) -- never silently "consistent"
-"""
+node sun-table.js --lat C [--grain M] [--band LO:HI] # the table
+node sun-table.js --lat C [--grain M] --at DAY:MINUTE # one reading
+node sun-table.js --split DAYMINUTES # a 12/12-style window
+node sun-table.js --check FILE # re-derive a pinned table
+node sun-table.js --help
 
-import argparse
-import hashlib
-import json
-import os
-import sys
-from datetime import datetime, timezone
+Released under MIT. Its edge, printed in the README and --help: this
+computes the sun's height, bearing, rising, setting and day length for a
+latitude and a 365-day year on the lot's mean solar clock and quantizes them
+to integers; it does NOT know a longitude, a time zone or a leap year, does
+NOT model weather, cloud, terrain shading or twilight colour, does NOT map a
+game calendar onto days of the year (the tenant does), and does NOT draw.
+*/
+"use strict";
 
-RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_runs")
+var EDGE = "sun-table computes the sun's height, bearing, rising, setting and day length for a latitude and a " +
+"365-day year on the lot's mean solar clock and quantizes them to integers; it does NOT know a longitude, a time " +
+"zone or a leap year, does NOT model weather, cloud, terrain shading or twilight colour, does NOT map a game " +
+"calendar onto days of the year (the tenant does), and does NOT draw.";
 
-# -----------------------------------------------------------------------------
-# spec model
-# -----------------------------------------------------------------------------
+var VERSION = 2; // v2 (D9): daylight from the same time model as the slots; a v1 pin is refused by name
+var YEAR_DAYS = 365;
+var DAY_MINUTES = 1440;
+var LAT_LIMIT = 8900; // centidegrees; at the pole the hour angle and the bearing have no meaning
+var RISE_ZENITH = 90.833; // degrees: NOAA's refraction-and-disc zenith for rising and setting
+var DEG = Math.PI / 180;
+var COS_RISE = Math.cos(RISE_ZENITH * DEG);
 
-def _cellkey(r, c):
-return "%s|%s" % (r, c)
-
-def load_spec(path):
-with open(path, "r", encoding="utf-8") as fh:
-spec = json.load(fh)
-return validate_spec(spec)
-
-def validate_spec(spec):
-"""Structural validation -- fail closed (raise) on any malformed spec."""
-if not isinstance(spec, dict):
-raise SpecError("spec must be a JSON object")
-for key in ("rows", "cols"):
-if key not in spec or not isinstance(spec[key], list) or not spec[key]:
-raise SpecError("spec.%s must be a non-empty list" % key)
-rows = [str(r) for r in spec["rows"]]
-cols = [str(c) for c in spec["cols"]]
-if len(set(rows))!= len(rows):
-raise SpecError("duplicate row id")
-if len(set(cols))!= len(cols):
-raise SpecError("duplicate col id")
-cells = spec.get("cells", {})
-if not isinstance(cells, dict):
-raise SpecError("spec.cells must be an object")
-valid_keys = {_cellkey(r, c) for r in rows for c in cols}
-for k in cells:
-if k not in valid_keys:
-raise SpecError("cell key %r is not a row|col of this square" % k)
-ref = spec.get("reference_col")
-if ref is not None and str(ref) not in cols:
-raise SpecError("reference_col %r is not a column" % ref)
-rc = spec.get("row_constraints", {})
-cc = spec.get("col_constraints", {})
-if not isinstance(rc, dict) or not isinstance(cc, dict):
-raise SpecError("row_constraints/col_constraints must be objects")
-for line_id, con in list(rc.items()) + list(cc.items()):
-_validate_constraint(line_id, con)
-spec["rows"], spec["cols"] = rows, cols
-if ref is not None:
-spec["reference_col"] = str(ref)
-return spec
-
-def _validate_constraint(line_id, con):
-if not isinstance(con, dict) or "type" not in con:
-raise SpecError("constraint on %r needs a type" % line_id)
-t = con["type"]
-if t == "equal":
-return
-if t == "wordlist":
-words = con.get("words")
-if not isinstance(words, list) or not words:
-raise SpecError("wordlist on %r needs a non-empty words list" % line_id)
-for w in words:
-if not isinstance(w, list):
-raise SpecError("each word on %r must be a list (a tuple of cell values)" % line_id)
-return
-raise SpecError("unknown constraint type %r on %r" % (t, line_id))
-
-class ChainError(Exception):
-"""The proof-chain artifact could not be read/verified at all (fail-closed, exit 2).
-Distinct from a *detected break* in a readable chain (exit 3) -- 'cannot read' is
-never a pass."""
-pass
-
-class SpecError(Exception):
-pass
-
-# -----------------------------------------------------------------------------
-# domains + lines
-# -----------------------------------------------------------------------------
-
-def init_domains(spec):
-"""cellkey -> sorted list of candidate values.
-fixed cell -> singleton {value}; open cell -> the global/per-axis domain."""
-rows, cols = spec["rows"], spec["cols"]
-cells = spec.get("cells", {})
-gdomain = spec.get("domain") # optional global open-cell domain
-domains = {}
-for r in rows:
-for c in cols:
-k = _cellkey(r, c)
-if k in cells and cells[k] is not None:
-domains[k] = [cells[k]]
-else:
-if gdomain is None:
-# open cell with no domain -> derive domain from the union of
-# values that any wordlist on its lines permits at its slot;
-# if it has only `equal` lines and no global domain, that is a
-# spec gap -> fail closed.
-dom = _derived_open_domain(spec, r, c)
-if dom is None:
-raise SpecError(
-"open cell %s has no domain (no global `domain`, no wordlist on "
-"its row or column)" % k)
-domains[k] = sorted(dom, key=_skey)
-else:
-domains[k] = sorted(list(gdomain), key=_skey)
-return domains
-
-def _derived_open_domain(spec, r, c):
-"""Union of slot-values a wordlist on this cell's row or column allows."""
-vals = set()
-found = False
-rc = spec.get("row_constraints", {}).get(r)
-if rc and rc.get("type") == "wordlist":
-idx = spec["cols"].index(c)
-for w in rc["words"]:
-if idx < len(w):
-vals.add(w[idx]); found = True
-cc = spec.get("col_constraints", {}).get(c)
-if cc and cc.get("type") == "wordlist":
-idx = spec["rows"].index(r)
-for w in cc["words"]:
-if idx < len(w):
-vals.add(w[idx]); found = True
-return vals if found else None
-
-def _skey(v):
-"""Stable sort key across heterogeneous JSON scalars."""
-return (type(v).__name__, v if isinstance(v, (int, float)) else json.dumps(v, sort_keys=True))
-
-def row_cells(spec, r):
-return [_cellkey(r, c) for c in spec["cols"]]
-
-def col_cells(spec, c):
-return [_cellkey(r, c) for r in spec["rows"]]
-
-# -----------------------------------------------------------------------------
-# arc-consistency (AC-3)
-# -----------------------------------------------------------------------------
-
-def _supported_wordlist(value, idx, line_keys, domains, words):
-"""value at position idx is supported iff some allowed word places `value`
-at idx and every other position is still achievable in its cell's domain."""
-for w in words:
-if idx >= len(w) or w[idx]!= value:
-continue
-ok = True
-for j, k in enumerate(line_keys):
-if j == idx:
-continue
-if j >= len(w) or w[j] not in domains[k]:
-ok = False
-break
-if ok:
-return True
-return False
-
-def arc_consistency(spec):
-"""Run AC-3 to a fixpoint. Returns (domains, trace) where trace maps a
-cellkey that emptied -> {'axis','line','reason'} naming the constraint that
-killed it (the localization witness)."""
-domains = init_domains(spec)
-ref = spec.get("reference_col")
-rcons = spec.get("row_constraints", {})
-ccons = spec.get("col_constraints", {})
-trace = {}
-
-# Build the arc worklist: (cell, axis, line_id). A cell is revised against
-# each constraint it participates in.
-def lines_for(k):
-r, c = k.split("|", 1)
-out = []
-if r in rcons:
-out.append(("row", r))
-if c in ccons:
-out.append(("col", c))
-return out
-
-work = []
-for r in spec["rows"]:
-for c in spec["cols"]:
-k = _cellkey(r, c)
-for axis, line in lines_for(k):
-work.append((k, axis, line))
-
-# deterministic order
-work.sort()
-qi = 0
-# use an index-based queue but re-add neighbours on change
-queue = list(work)
-while queue:
-k, axis, line = queue.pop(0)
-if not domains[k]:
-continue # already dead
-changed, killed = _revise(spec, domains, ref, k, axis, line, rcons, ccons)
-if killed and k not in trace:
-trace[k] = killed
-if changed:
-# re-enqueue every other cell that shares a line with k
-r, c = k.split("|", 1)
-neighbours = set()
-if r in rcons or True:
-for cc in spec["cols"]:
-nk = _cellkey(r, cc)
-if nk!= k:
-for ax, ln in lines_for(nk):
-neighbours.add((nk, ax, ln))
-for rr in spec["rows"]:
-nk = _cellkey(rr, c)
-if nk!= k:
-for ax, ln in lines_for(nk):
-neighbours.add((nk, ax, ln))
-for item in sorted(neighbours):
-queue.append(item)
-return domains, trace
-
-def _revise(spec, domains, ref, k, axis, line, rcons, ccons):
-"""Prune domain[k] against one constraint. Returns (changed, killed_info)."""
-r, c = k.split("|", 1)
-con = rcons[line] if axis == "row" else ccons[line]
-before = list(domains[k])
-keep = []
-
-if con["type"] == "equal":
-line_keys = row_cells(spec, line) if axis == "row" else col_cells(spec, line)
-if axis == "row" and ref is not None:
-ref_key = _cellkey(line, ref)
-if k == ref_key:
-keep = list(before) # reference defers to no one
-else:
-ref_dom = domains[ref_key]
-keep = [v for v in before if v in ref_dom]
-else:
-# plain mutual equality: v survives iff every line-mate can still take v
-for v in before:
-ok = True
-for nk in line_keys:
-if nk == k:
-continue
-if v not in domains[nk]:
-ok = False
-break
-if ok:
-keep.append(v)
-elif con["type"] == "wordlist":
-line_keys = row_cells(spec, line) if axis == "row" else col_cells(spec, line)
-idx = line_keys.index(k)
-keep = [v for v in before if _supported_wordlist(v, idx, line_keys, domains, con["words"])]
-
-changed = len(keep)!= len(before)
-domains[k] = keep
-killed = None
-if not keep:
-killed = {
-"axis": axis,
-"line": line,
-"type": con["type"],
-"lost": before,
-"reason": _kill_reason(spec, domains, ref, k, axis, line, con, before),
-}
-return changed, killed
-
-def _kill_reason(spec, domains, ref, k, axis, line, con, before):
-r, c = k.split("|", 1)
-if con["type"] == "equal":
-if axis == "row" and ref is not None and c!= ref:
-ref_key = _cellkey(line, ref)
-rv = domains[ref_key][0] if domains[ref_key] else "<empty>"
-mine = before[0] if len(before) == 1 else before
-return ("row %r requires equality to reference col %r (=%r); this cell holds %r"
-% (line, ref, rv, mine))
-return "%s %r requires all cells equal; this cell could not agree" % (axis, line)
-return "%s %r (wordlist) admits no value for this cell consistent with its crossing word" % (axis, line)
-
-# -----------------------------------------------------------------------------
-# classify + localize
-# -----------------------------------------------------------------------------
-
-def classify(spec, domains):
-rows, cols = spec["rows"], spec["cols"]
-cells = spec.get("cells", {})
-out = {}
-for r in rows:
-for c in cols:
-k = _cellkey(r, c)
-dom = domains[k]
-fixed = k in cells and cells[k] is not None
-if len(dom) == 0:
-out[k] = {"verdict": "CONTRADICTORY"}
-elif len(dom) == 1:
-if fixed:
-out[k] = {"verdict": "CONSISTENT", "value": dom[0]}
-else:
-out[k] = {"verdict": "FORCED", "value": dom[0]}
-else:
-out[k] = {"verdict": "FREE", "domain": sorted(dom, key=_skey)}
-return out
-
-def localize(spec, domains, trace):
-"""For every CONTRADICTORY cell, name the crossing -- (row R x col C) plus
-BOTH failing words (the row-word and the col-word)."""
-rcons = spec.get("row_constraints", {})
-ccons = spec.get("col_constraints", {})
-out = []
-for r in spec["rows"]:
-for c in spec["cols"]:
-k = _cellkey(r, c)
-if domains[k]:
-continue
-killed = trace.get(k, {})
-row_word = _word_render(spec, "row", r, rcons.get(r))
-col_word = _word_render(spec, "col", c, ccons.get(c))
-out.append({
-"cell": k,
-"row": r,
-"col": c,
-"killed_by": {kk: killed[kk] for kk in ("axis", "line", "type") if kk in killed},
-"reason": killed.get("reason", "no support under its crossing words"),
-"row_word": row_word,
-"col_word": col_word,
-})
-out.sort(key=lambda d: (d["row"], d["col"]))
-return out
-
-def _word_render(spec, axis, line, con):
-if con is None:
-return {"line": line, "type": None, "note": "no constraint on this %s (advisory)" % axis}
-if con["type"] == "equal":
-ref = spec.get("reference_col")
-d = {"line": line, "type": "equal"}
-if axis == "row" and ref is not None:
-d["reference_col"] = ref
-return d
-return {"line": line, "type": "wordlist", "n_words": len(con["words"])}
-
-# -----------------------------------------------------------------------------
-# solve + result
-# -----------------------------------------------------------------------------
-
-def solve(spec):
-"""Pure function of the spec. Returns the deterministic result object."""
-domains, trace = arc_consistency(spec)
-cells = classify(spec, domains)
-contradictions = localize(spec, domains, trace)
-counts = {"FORCED": 0, "FREE": 0, "CONTRADICTORY": 0, "CONSISTENT": 0}
-for v in cells.values():
-counts[v["verdict"]] += 1
-held = counts["CONTRADICTORY"] == 0
-result = {
-"name": spec.get("name", "<unnamed>"),
-"rows": spec["rows"],
-"cols": spec["cols"],
-"reference_col": spec.get("reference_col"),
-"verdict": "HELD" if held else "CONTRADICTORY",
-"counts": counts,
-"cells": cells,
-"contradictions": contradictions,
-"free_picks": sorted(
-[k for k, v in cells.items() if v["verdict"] == "FREE"]),
-"spec_sha256": spec_sha(spec),
-}
-return result
-
-def spec_sha(spec):
-payload = {k: spec[k] for k in spec if not k.startswith("_")}
-return hashlib.sha256(
-json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-).hexdigest()
-
-def result_bytes(result):
-"""Canonical, deterministic serialization of a result (the byte-truth)."""
-return json.dumps(result, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
-
-# -----------------------------------------------------------------------------
-# facet audit -- Test by Removal (A4)
-# -----------------------------------------------------------------------------
-
-def facet_audit(spec):
-"""Test by Removal (A4). Drop each constraint in turn and re-solve; a
-constraint whose removal changes the result is ACTIVE (it does unique work
-in this spec), otherwise REDUNDANT (its work is also done by other
-constraints).
-
-REDUNDANT is NOT a defect: a double word square is over-determined by
-design, and that redundancy IS the error-correction / localization power of
-a product code. The genuine A4 failure -- the false-comfort axis Phase 0
-named -- is a Trellis with NO ACTIVE AXIS: every constraint passes trivially
-and removing any changes nothing, so it can never carry a catch (a
-version-only Trellis reads v36==v36 everywhere and goes blind). That, and
-only that, is REJECTED here.
-
-BOUND (do not oversell): Test-by-Removal sees only the PRESENT constraints.
-It tells you which present facets carry the catch (ACTIVE) vs are redundant
-(REDUNDANT) against a spec that contains a real deviation -- it CANNOT detect
-a *missing* facet (the catch you never modelled). And on a fully-pinned,
-fully-consistent square there is no slack and no break, so every axis is
-trivially redundant -> REJECT fires benignly. Run the audit on a spec with a
-present deviation or open cells for it to mean what it says.
-"""
-base = solve(spec)
-base_sig = _result_sig(base)
-findings = []
-rcons = spec.get("row_constraints", {})
-ccons = spec.get("col_constraints", {})
-for axis, cons in (("row", rcons), ("col", ccons)):
-for line in sorted(cons):
-trial = json.loads(json.dumps({k: spec[k] for k in spec if not k.startswith("_")}))
-key = "row_constraints" if axis == "row" else "col_constraints"
-trial[key] = dict(trial.get(key, {}))
-trial[key].pop(line, None)
-try:
-tspec = validate_spec(trial)
-tres = solve(tspec)
-changed = sorted(_result_diff(base, tres))
-active = base_sig!= _result_sig(tres)
-except SpecError as e:
-# removing it makes the spec ill-formed (an open cell loses its
-# only domain source) -> it WAS doing work.
-changed = ["<spec-gap:%s>" % e]
-active = True
-findings.append({
-"axis": axis,
-"line": line,
-"type": cons[line].get("type"),
-"active": active,
-"changed_if_removed": changed,
-})
-active_axes = [f for f in findings if f["active"]]
-redundant = [f for f in findings if not f["active"]]
-no_active = len(active_axes) == 0 and len(findings) > 0
-return {
-"name": spec.get("name", "<unnamed>"),
-"verdict": "REJECT-NO-ACTIVE-AXIS" if no_active else "OK",
-"active_count": len(active_axes),
-"redundant_count": len(redundant),
-"redundant": [{"axis": f["axis"], "line": f["line"]} for f in redundant],
-"findings": findings,
+function isInt(v) {
+return typeof v === "number" && isFinite(v) && Math.floor(v) === v;
 }
 
-def _result_sig(result):
-"""A hashable signature of the result's solution content (no spec_sha)."""
-return json.dumps(
-{"cells": result["cells"], "contradictions": result["contradictions"]},
-sort_keys=True, ensure_ascii=False)
-
-def _result_diff(a, b):
-"""Cell keys whose verdict/value/domain differs between two results."""
-out = set()
-keys = set(a["cells"]) | set(b["cells"])
-for k in keys:
-if a["cells"].get(k)!= b["cells"].get(k):
-out.add(k)
-return out
-
-# -----------------------------------------------------------------------------
-# proof chain (append-only) -- a side effect, never part of the result bytes
-# -----------------------------------------------------------------------------
-
-def log_run(result, spec_name):
-os.makedirs(RUNS_DIR, exist_ok=True)
-safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in spec_name)[:80] or "run"
-path = os.path.join(RUNS_DIR, safe + ".jsonl")
-prev = "0" * 64
-if os.path.exists(path):
-with open(path, "r", encoding="utf-8") as fh:
-lines = [ln for ln in fh if ln.strip()]
-if lines:
-try:
-prev = json.loads(lines[-1])["sha256"]
-except Exception:
-prev = "0" * 64
-event = {
-"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-"spec_sha256": result["spec_sha256"],
-"verdict": result["verdict"],
-"counts": result["counts"],
-"contradiction_cells": [c["cell"] for c in result["contradictions"]],
-"prev_sha256": prev,
-}
-event["sha256"] = hashlib.sha256(
-(prev + json.dumps(event, sort_keys=True, ensure_ascii=False)).encode("utf-8")
-).hexdigest()
-with open(path, "a", encoding="utf-8") as fh:
-fh.write(json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n")
-return path
-
-# -----------------------------------------------------------------------------
-# CLI
-# -----------------------------------------------------------------------------
-
-def verify_chain(path):
-"""Re-walk an append-only proof chain (as written by `solve --log`) and verify,
-for every record in order: (1) the link is continuous (this record's prev_sha256
-equals the previous record's sha256; genesis prev = 64 zeros), and (2) the record
-is intact (recomputing the hash exactly as log_run wrote it -- sha256 over
-prev_sha256 + the record's other fields, sorted -- reproduces the stored sha256).
-
-Returns (ok: bool, n_records: int, problem: str | None).
-- A clean chain returns (True, n, None) -- silent-ok.
-- A *detected* break returns (False, idx, located-reason) -- the caller exits 3, loud.
-Raises ChainError when the artifact cannot be read at all (missing / empty) -- the
-caller exits 2. 'Cannot verify' is never a pass: a localizer that stays silent on a
-chain it could not read would be the exact A1 oversell the Trellis refuses."""
-if not os.path.exists(path):
-raise ChainError("no such chain file: %s" % path)
-with open(path, "r", encoding="utf-8") as fh:
-raw = [ln for ln in fh if ln.strip()]
-if not raw:
-raise ChainError("empty chain (0 records) at %s -- nothing to verify" % path)
-prev = "0" * 64
-for i, ln in enumerate(raw):
-try:
-ev = json.loads(ln)
-except ValueError as e:
-# a corrupted/truncated record is a *detected* break, not a can't-read:
-# the chain was readable to here and is broken at record i.
-return (False, i, "record %d: malformed JSON (chain corrupt): %s" % (i, e))
-if not isinstance(ev, dict) or "sha256" not in ev or "prev_sha256" not in ev:
-return (False, i, "record %d: missing sha256/prev_sha256 (chain corrupt)" % i)
-if ev["prev_sha256"]!= prev:
-return (False, i, "record %d: BROKEN LINK -- prev_sha256 %s.. does not chain "
-"to the previous record's hash %s.." % (i, ev["prev_sha256"][:12], prev[:12]))
-body = {k: v for k, v in ev.items() if k!= "sha256"}
-recomputed = hashlib.sha256(
-(ev["prev_sha256"] + json.dumps(body, sort_keys=True, ensure_ascii=False)).encode("utf-8")
-).hexdigest()
-if recomputed!= ev["sha256"]:
-return (False, i, "record %d: HASH MISMATCH (record tampered) -- stored %s.. "
-"but its contents hash to %s.." % (i, ev["sha256"][:12], recomputed[:12]))
-prev = ev["sha256"]
-return (True, len(raw), None)
-
-def _render_human(result):
-lines = []
-v = result["verdict"]
-mark = "HELD" if v == "HELD" else ">>> CONTRADICTORY <<<"
-lines.append("Trellis: %s [%s]" % (result["name"], mark))
-cnt = result["counts"]
-lines.append(" cells: FORCED=%d FREE=%d CONTRADICTORY=%d CONSISTENT=%d"
-% (cnt["FORCED"], cnt["FREE"], cnt["CONTRADICTORY"], cnt["CONSISTENT"]))
-for fk in result["free_picks"]:
-dom = result["cells"][fk]["domain"]
-lines.append(" FREE %s -> {%s}" % (fk, ", ".join(str(x) for x in dom)))
-for c in result["contradictions"]:
-lines.append(" >>> CONTRADICTORY at cell (%s x %s):" % (c["row"], c["col"]))
-lines.append(" %s" % c["reason"])
-lines.append(" failing row-word: %s | failing col-word: %s"
-% (json.dumps(c["row_word"], sort_keys=True),
-json.dumps(c["col_word"], sort_keys=True)))
-return "\n".join(lines)
-
-def main(argv=None):
-ap = argparse.ArgumentParser(prog="trellis.py", description="The Trellis -- 2-D consistency localizer + generator")
-sub = ap.add_subparsers(dest="cmd")
-ps = sub.add_parser("solve", help="solve/check a square")
-ps.add_argument("spec")
-ps.add_argument("--log", action="store_true", help="append to the proof chain")
-ps.add_argument("--json", action="store_true", help="emit the raw result JSON")
-pa = sub.add_parser("audit", help="Test-by-Removal on every constraint (A4)")
-pa.add_argument("spec")
-pa.add_argument("--json", action="store_true")
-pv = sub.add_parser("verify-chain", help="re-walk a --log proof chain; loud + located on a break (Pull R5)")
-pv.add_argument("chain", help="path to the proof chain.jsonl (as written by `solve --log` under _runs/)")
-args = ap.parse_args(argv)
-
-if args.cmd == "solve":
-try:
-spec = load_spec(args.spec)
-except SpecError as e:
-sys.stderr.write("SPEC ERROR (fail-closed): %s\n" % e)
-return 2
-except (OSError, ValueError) as e:
-sys.stderr.write("SPEC ERROR (fail-closed): %s\n" % e)
-return 2
-result = solve(spec)
-if args.log:
-log_run(result, result["name"])
-if args.json:
-sys.stdout.buffer.write(result_bytes(result) + b"\n")
-else:
-print(_render_human(result))
-return 3 if result["verdict"] == "CONTRADICTORY" else 0
-
-if args.cmd == "audit":
-try:
-spec = load_spec(args.spec)
-except SpecError as e:
-sys.stderr.write("SPEC ERROR (fail-closed): %s\n" % e)
-return 2
-audit = facet_audit(spec)
-if args.json:
-sys.stdout.buffer.write(
-json.dumps(audit, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
-else:
-ok = audit["verdict"] == "OK"
-head = ("OK -- %d active / %d redundant" % (audit["active_count"], audit["redundant_count"])
-if ok else ">>> REJECT: no active axis (carries no catch -- A4) <<<")
-print("Facet audit: %s [%s]" % (audit["name"], head))
-for f in audit["findings"]:
-tag = "ACTIVE" if f["active"] else "redundant"
-print(" %-4s %-24s %-9s %s" % (f["axis"], f["line"], f["type"], tag))
-if audit["redundant_count"] and ok:
-print(" (redundant!= defect: in a product code the overlap IS the error-correction power)")
-return 0 if audit["verdict"] == "OK" else 3
-
-if args.cmd == "verify-chain":
-try:
-ok, n, problem = verify_chain(args.chain)
-except ChainError as e:
-sys.stderr.write("CHAIN ERROR (fail-closed): %s\n" % e)
-return 2
-except (OSError, ValueError) as e:
-sys.stderr.write("CHAIN ERROR (fail-closed): %s\n" % e)
-return 2
-if ok:
-print("Proof chain OK: %s [%d record%s -- links + hashes verified]"
-% (args.chain, n, "" if n == 1 else "s"))
-return 0
-sys.stderr.write(">>> PROOF CHAIN BROKEN <<<\n %s\n" % problem)
-return 3
-
-ap.print_help()
-return 2
-
-if __name__ == "__main__":
-sys.exit(main())
-
-smoke_test.py 163 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""smoke_test.py — hermetic proof that trellis.py holds the line. No network, no
-state outside a tmpdir. Each scenario writes a spec, runs trellis.py as a
-subprocess, and checks the exit code and verdict text — the real CLI contract:
-
-1 a solvable square renders and reports FORCED/FREE cells (exit 0)
-2 a genuine double word square holds with the expected FORCED/FREE split
-3 an over-constrained square localizes the clash to CONTRADICTORY cells
-4 --json emits parseable result JSON with the cell verdicts
-5 a malformed spec is rejected loud, not silently passed (nonzero exit)
-6 --help exits 0 (the gift contract: a stranger can discover the tool)
-
-Run: python3 smoke_test.py (expect: 6/6 passed)
-"""
-import json
-import os
-import subprocess
-import sys
-import tempfile
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-TRELLIS = os.path.join(HERE, "trellis.py")
-PASS = 0
-FAIL = 0
-
-def ok(msg):
-global PASS
-PASS += 1
-print(f"ok {msg}")
-
-def bad(msg):
-global FAIL
-FAIL += 1
-print(f"FAIL {msg}")
-
-def run(args, **kw):
-return subprocess.run([sys.executable, TRELLIS] + args,
-capture_output=True, text=True, **kw)
-
-def write(d, name, obj):
-p = os.path.join(d, name)
-with open(p, "w") as fh:
-json.dump(obj, fh)
-return p
-
-# A small solvable 2x2 square: rows and columns are two-letter wordlists that
-# share letters at the crossings.
-SOLVABLE = {
-"rows": ["r0", "r1"], "cols": ["c0", "c1"],
-"cells": {"r0|c0": "A"},
-"row_constraints": {
-"r0": {"type": "wordlist", "words": [["A", "T"], ["A", "N"]]},
-"r1": {"type": "wordlist", "words": [["T", "O"], ["N", "O"]]},
-},
-"col_constraints": {
-"c0": {"type": "wordlist", "words": [["A", "T"], ["A", "N"]]},
-"c1": {"type": "wordlist", "words": [["T", "O"], ["N", "O"]]},
-},
+function q(x) { // the one quantizer: floor(x + 0.5), the same in every language
+return Math.floor(x + 0.5);
 }
 
-# The literal double word square seed, top row fixed.
-WORD_SQUARE = {
-"rows": ["r0", "r1", "r2", "r3"], "cols": ["c0", "c1", "c2", "c3"],
-"cells": {"r0|c0": "S", "r0|c1": "T", "r0|c2": "A", "r0|c3": "R"},
-"row_constraints": {
-"r0": {"type": "wordlist", "words": [["S", "T", "A", "R"], ["S", "T", "A", "B"], ["S", "C", "A", "R"]]},
-"r1": {"type": "wordlist", "words": [["P", "A", "G", "E"], ["P", "A", "V", "E"], ["P", "A", "C", "E"]]},
-"r2": {"type": "wordlist", "words": [["O", "P", "E", "N"], ["O", "V", "E", "N"]]},
-"r3": {"type": "wordlist", "words": [["T", "E", "S", "T"], ["T", "E", "N", "T"], ["T", "E", "X", "T"]]},
-},
-"col_constraints": {
-"c0": {"type": "wordlist", "words": [["S", "P", "O", "T"], ["S", "P", "A", "T"]]},
-"c1": {"type": "wordlist", "words": [["T", "A", "P", "E"], ["C", "A", "P", "E"]]},
-"c2": {"type": "wordlist", "words": [["A", "G", "E", "S"], ["A", "V", "E", "S"], ["A", "C", "E", "S"]]},
-"c3": {"type": "wordlist", "words": [["R", "E", "N", "T"], ["R", "U", "N", "T"]]},
-},
+/* checkInputs({lat, grain, band}) -> { ok: true, lat, grain, band} | { ok: false, reason}
+lat: integer centidegrees in [-8900, 8900]. grain: integer minutes in [1, 1440] dividing 1440 (default 10).
+band: null or [lo, hi] integer centidegrees, lo <= hi, both within the limit; a latitude outside it is refused. */
+function checkInputs(o) {
+if (o === null || typeof o!== "object" || Array.isArray(o)) return { ok: false, reason: "inputs-not-object"};
+var lat = o.lat, grain = o.grain === undefined? 10: o.grain, band = o.band === undefined? null: o.band;
+if (!isInt(lat)) return { ok: false, reason: "lat-not-int"};
+if (lat < -LAT_LIMIT || lat > LAT_LIMIT) return { ok: false, reason: "lat-beyond-limit"};
+if (!isInt(grain) || grain < 1 || grain > DAY_MINUTES) return { ok: false, reason: "grain-not-int-in-range"};
+if (DAY_MINUTES % grain!== 0) return { ok: false, reason: "grain-not-divisor-of-1440"};
+if (band!== null) {
+if (!Array.isArray(band) || band.length!== 2 ||!isInt(band[0]) ||!isInt(band[1])) {
+return { ok: false, reason: "band-not-int-pair"};
+}
+if (band[0] > band[1] || band[0] < -LAT_LIMIT || band[1] > LAT_LIMIT) return { ok: false, reason: "band-malformed"};
+if (lat < band[0] || lat > band[1]) return { ok: false, reason: "lat-out-of-band"};
+}
+return { ok: true, lat: lat, grain: grain, band: band};
 }
 
-# Over-constrained: a fixed cell that no row/column word allows.
-CLASH = {
-"rows": ["r0"], "cols": ["c0", "c1"],
-"cells": {"r0|c0": "Z"},
-"row_constraints": {"r0": {"type": "wordlist", "words": [["A", "T"], ["A", "N"]]}},
-"col_constraints": {
-"c0": {"type": "wordlist", "words": [["A"], ["B"]]},
-"c1": {"type": "wordlist", "words": [["T"], ["N"]]},
-},
+function gammaAt(day, minute) {
+return 2 * Math.PI / YEAR_DAYS * (day - 1 + (minute / 60 - 12) / 24);
 }
 
-def t1(d):
-r = run(["solve", write(d, "s.json", SOLVABLE)])
-if r.returncode == 0 and "FORCED" in r.stdout:
-ok("1 solvable square renders with FORCED cells")
-else:
-bad(f"1 solvable square: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+function eqtimeOf(g) {
+return 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g)
+- 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+}
 
-def t2(d):
-r = run(["solve", write(d, "w.json", WORD_SQUARE)])
-if r.returncode == 0 and "FORCED=11" in r.stdout and "FREE=1" in r.stdout:
-ok("2 word square holds with FORCED=11 FREE=1")
-else:
-bad(f"2 word square: rc={r.returncode} out={r.stdout!r}")
+function declOf(g) {
+return 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g)
++ 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+}
 
-def t3(d):
-r = run(["solve", write(d, "c.json", CLASH)])
-if "CONTRADICTORY" in r.stdout and "CONTRADICTORY=0" not in r.stdout:
-ok("3 over-constrained square localizes to CONTRADICTORY")
-else:
-bad(f"3 clash not localized: out={r.stdout!r}")
+/* sky(latC, day, minute) -> { cz, ha, decl, phi}: THE ONE TIME MODEL (v2, D9). Every reading of the sun goes through
+here with gamma at its own minute: a slot's height and bearing, and whether a minute is lit. cz is cos(zenith). */
+function sky(latC, day, minute) {
+var g = gammaAt(day, minute), decl = declOf(g), eq = eqtimeOf(g);
+var phi = latC / 100 * DEG;
+var ha = ((minute + eq) / 4 - 180) * DEG;
+var cz = Math.sin(phi) * Math.sin(decl) + Math.cos(phi) * Math.cos(decl) * Math.cos(ha);
+return { cz: cz, ha: ha, decl: decl, phi: phi};
+}
 
-def t4(d):
-r = run(["solve", write(d, "j.json", SOLVABLE), "--json"])
-try:
-obj = json.loads(r.stdout)
-if r.returncode == 0 and isinstance(obj, dict):
-ok("4 --json emits parseable result JSON")
-return
-except Exception:
-pass
-bad(f"4 --json not parseable: out={r.stdout!r}")
+/* position(latC, day, minute) -> { alt, az} in float degrees, at a local mean minute of a day. */
+function position(latC, day, minute) {
+var s = sky(latC, day, minute), cz = s.cz, ha = s.ha, phi = s.phi;
+if (cz > 1) cz = 1;
+if (cz < -1) cz = -1;
+var alt = 90 - Math.acos(cz) / DEG;
+var az = 180 + Math.atan2(Math.sin(ha), Math.cos(ha) * Math.sin(phi) - Math.tan(s.decl) * Math.cos(phi)) / DEG;
+return { alt: alt, az: az};
+}
 
-def t5(d):
-p = os.path.join(d, "bad.json")
-with open(p, "w") as fh:
-fh.write("{ this is not json ")
-r = run(["solve", p])
-if r.returncode!= 0:
-ok("5 malformed spec rejected loud (nonzero exit)")
-else:
-bad(f"5 malformed spec silently passed: rc={r.returncode}")
+/* isUp(latC, day, minute) -> boolean: the sun's centre is at or above the rising zenith (90.833 deg) at that minute. */
+function isUp(latC, day, minute) {
+return sky(latC, day, minute).cz >= COS_RISE;
+}
 
-def t6(_d):
-r = run(["--help"])
-if r.returncode == 0 and "Trellis" in r.stdout:
-ok("6 --help exits 0 (discoverable)")
-else:
-bad(f"6 --help: rc={r.returncode}")
+/* edges(light) -> { sunrise, sunset, dayLength, polar}: what a day's light runs say, in the words a tenant reads.
+light is the day's up minutes as half-open runs [start, end) on the day's own clock, 0 <= start < end <= 1440,
+in order, at most two. dayLength is the minutes up. sunrise is the minute the sun rises inside this day (the first
+run that starts after minute 0), sunset the minute it sets inside this day (the last run that ends before 1440);
+either is null when the day holds no such event (the sun was already up at minute 0, or is still up at the day's
+end). No run is polar "night", one run [0, 1440) polar "day". daylight writes these from light, and daylightOk
+re-derives them from light, so a stored field can never say something its runs do not. */
+function edges(light) {
+var n = 0, rise = null, set = null, k;
+for (k = 0; k < light.length; k++) n += light[k][1] - light[k][0];
+for (k = 0; k < light.length; k++) if (light[k][0] > 0) { rise = light[k][0]; break;}
+for (k = light.length - 1; k >= 0; k--) if (light[k][1] < DAY_MINUTES) { set = light[k][1]; break;}
+var polar = n === 0? "night": n === DAY_MINUTES? "day": null;
+return { sunrise: rise, sunset: set, dayLength: n, polar: polar};
+}
 
-def main():
-for t in (t1, t2, t3, t4, t5):
-with tempfile.TemporaryDirectory() as d:
-t(d)
-t6(None)
-print()
-print(f"{PASS}/{PASS + FAIL} passed")
-return 0 if FAIL == 0 else 1
+/* daylight(latC, day) -> { sunrise, sunset, dayLength, polar, light} | null
+The minutes of the day the sun is up (isUp: the same time model as every slot), as runs on the day's own clock.
+Time runs straight: minute 1439 of a day is followed by minute 0 of the next, never of the same day. So near a
+polar edge a day can open with the last of yesterday's midnight sun, set, and rise again (70.11 S, day 26: up 0-3,
+down 4-21, up 22-1413); two runs hold it, a single window cannot. null when the day has more than two runs (none
+on the scans; build refuses it by name rather than write light that lies). */
+function daylight(latC, day) {
+var light = [], start = -1;
+for (var m = 0; m <= DAY_MINUTES; m++) {
+var up = m < DAY_MINUTES && isUp(latC, day, m);
+if (up && start < 0) start = m;
+if (!up && start >= 0) { light.push([start, m]); start = -1;}
+}
+if (light.length > 2) return null;
+var e = edges(light);
+return { sunrise: e.sunrise, sunset: e.sunset, dayLength: e.dayLength, polar: e.polar, light: light};
+}
 
-if __name__ == "__main__":
-sys.exit(main())
+/* build({lat, grain, band}) -> { ok: true, table} | { ok: false, reason}
+table = { v, lat, grain, yearDays, days: [ { d, sunrise, sunset, dayLength, polar, rows: [[alt, az],...]}]}
+rows[i] is the sun at minute i*grain; alt and az are integer centidegrees. */
+function build(o) {
+var c = checkInputs(o);
+if (!c.ok) return c;
+var days = [], slots = DAY_MINUTES / c.grain;
+for (var d = 1; d <= YEAR_DAYS; d++) {
+var dl = daylight(c.lat, d), rows = [];
+if (dl === null) return { ok: false, reason: "daylight-more-than-two-runs"};
+for (var i = 0; i < slots; i++) {
+var p = position(c.lat, d, i * c.grain), az = q(p.az * 100);
+rows.push([q(p.alt * 100), az >= 36000? az - 36000: az]); // a bearing is in [0, 36000): north has one name
+}
+days.push({ d: d, sunrise: dl.sunrise, sunset: dl.sunset, dayLength: dl.dayLength, polar: dl.polar, light: dl.light,
+rows: rows});
+}
+return { ok: true, table: { v: VERSION, lat: c.lat, grain: c.grain, yearDays: YEAR_DAYS, days: days}};
+}
+
+/* canonical(table) -> one string: keys in a fixed order, no spaces, one line. The bytes a tenant pins. */
+function canonical(t) {
+var parts = [];
+for (var k = 0; k < t.days.length; k++) {
+var x = t.days[k];
+parts.push('{"d":' + x.d + ',"sunrise":' + x.sunrise + ',"sunset":' + x.sunset + ',"dayLength":' + x.dayLength +
+',"polar":' + (x.polar === null? "null": '"' + x.polar + '"') + ',"light":' + JSON.stringify(x.light) +
+',"rows":' + JSON.stringify(x.rows) + "}");
+}
+return '{"v":' + t.v + ',"lat":' + t.lat + ',"grain":' + t.grain + ',"yearDays":' + t.yearDays +
+',"days":[' + parts.join(",") + "]}";
+}
+
+/* cellOk(r) -> boolean: one row, [alt, az], integer centidegrees, alt in [-9000, 9000], az in [0, 36000). */
+function cellOk(r) {
+return Array.isArray(r) && r.length === 2 && isInt(r[0]) && isInt(r[1]) && r[0] >= -9000 && r[0] <= 9000 &&
+r[1] >= 0 && r[1] < 36000;
+}
+
+/* daylightOk(x) -> boolean: one day's daylight in the form build writes it, in O(1). light is at most two runs of
+integers, 0 <= start < end <= 1440, in order with a dark gap between; and sunrise, sunset, dayLength and polar are
+exactly what edges() derives from light. One predicate: checkTable runs it on every day, the readers on the day they
+read, so the two can never disagree about what a day is. */
+function daylightOk(x) {
+var L = x.light;
+if (!Array.isArray(L) || L.length > 2) return false;
+for (var k = 0; k < L.length; k++) {
+var r = L[k];
+if (!Array.isArray(r) || r.length!== 2 ||!isInt(r[0]) ||!isInt(r[1]) || r[0] < 0 || r[0] >= r[1] ||
+r[1] > DAY_MINUTES) return false;
+if (k > 0 && r[0] <= L[k - 1][1]) return false;
+}
+var e = edges(L);
+return x.sunrise === e.sunrise && x.sunset === e.sunset && x.dayLength === e.dayLength && x.polar === e.polar;
+}
+
+/* checkTable(table) -> { ok: true} | { ok: false, reason}: the shape a reader may trust. */
+function checkTable(t) {
+if (t === null || typeof t!== "object" || Array.isArray(t)) return { ok: false, reason: "table-not-object"};
+if (t.v!== VERSION) return { ok: false, reason: "table-version"};
+var c = checkInputs({ lat: t.lat, grain: t.grain});
+if (!c.ok) return { ok: false, reason: "table-" + c.reason};
+if (t.yearDays!== YEAR_DAYS ||!Array.isArray(t.days) || t.days.length!== YEAR_DAYS) {
+return { ok: false, reason: "table-days"};
+}
+var slots = DAY_MINUTES / t.grain;
+for (var k = 0; k < YEAR_DAYS; k++) {
+var x = t.days[k];
+if (x === null || typeof x!== "object" || x.d!== k + 1) return { ok: false, reason: "table-day-order"};
+if (!Array.isArray(x.rows) || x.rows.length!== slots) return { ok: false, reason: "table-rows"};
+for (var i = 0; i < slots; i++) {
+if (!cellOk(x.rows[i])) return { ok: false, reason: "table-cell"};
+}
+if (!daylightOk(x)) return { ok: false, reason: "table-daylight"};
+}
+return { ok: true};
+}
+
+/* dayOf(table, day) -> { ok: true, x} | { ok: false, reason}: the O(1) shape a reader needs before it reads one day.
+It refuses by name what would otherwise throw; it is not checkTable (a whole table is checked once, where pinned). */
+function dayOf(t, day) {
+if (t === null || typeof t!== "object" || Array.isArray(t)) return { ok: false, reason: "table-not-object"};
+if (!Array.isArray(t.days) || t.days.length!== YEAR_DAYS) return { ok: false, reason: "table-days"};
+if (!isInt(day) || day < 1 || day > YEAR_DAYS) return { ok: false, reason: "day-out-of-range"};
+var x = t.days[day - 1];
+if (x === null || typeof x!== "object" || Array.isArray(x)) return { ok: false, reason: "table-days"};
+// The header and the record's identity, as checkTable reads them (F2, read 3): a wrong version or year, or a record
+// that is not the day asked for, is refused by checkTable's own reason, never read as that day.
+if (t.v!== VERSION) return { ok: false, reason: "table-version"};
+if (t.yearDays!== YEAR_DAYS) return { ok: false, reason: "table-days"};
+if (x.d!== day) return { ok: false, reason: "table-day-order"};
+if (!daylightOk(x)) return { ok: false, reason: "table-daylight"}; // the same predicate checkTable runs (F2, read 2)
+return { ok: true, x: x};
+}
+
+/* isLit(x, minute) -> boolean: is the minute in one of the day's light runs. Time runs straight (D9): no wrap, at most
+two runs to look at. At grain 1 the stored slot and the light are the sun at the same minute, so a lit minute's
+height is never below -0.83 deg and a dark one's never above it. */
+function isLit(x, minute) {
+for (var k = 0; k < x.light.length; k++) if (x.light[k][0] <= minute && minute < x.light[k][1]) return true;
+return false;
+}
+
+/* lookup(table, day, minute) -> { ok: true, alt, az, lit} | { ok: false, reason}
+Integers only: the slot at or before the minute (floor), and whether the minute is in daylight (isLit). The sim's
+one door into the table; O(1), and every shape it cannot read is refused by name. */
+function lookup(t, day, minute) {
+var o = dayOf(t, day);
+if (!o.ok) return o;
+if (!isInt(minute) || minute < 0 || minute >= DAY_MINUTES) return { ok: false, reason: "minute-out-of-range"};
+if (!isInt(t.grain) || t.grain < 1 || DAY_MINUTES % t.grain!== 0) return { ok: false, reason: "table-grain"};
+var x = o.x;
+if (!Array.isArray(x.rows) || x.rows.length!== DAY_MINUTES / t.grain) return { ok: false, reason: "table-rows"};
+var r = x.rows[Math.floor(minute / t.grain)]; // the day's row count, as checkTable (F2, read 3)
+if (!Array.isArray(r) || r.length!== 2) return { ok: false, reason: "table-rows"};
+if (!cellOk(r)) return { ok: false, reason: "table-cell"}; // the same predicate checkTable runs (F2, read 2)
+return { ok: true, alt: r[0], az: r[1], lit: isLit(x, minute)};
+}
+
+/* photoperiod(table, day) -> { ok: true, sunrise, sunset, dayLength, polar, light} | { ok: false, reason} */
+function photoperiod(t, day) {
+var o = dayOf(t, day);
+if (!o.ok) return o;
+var x = o.x;
+return { ok: true, sunrise: x.sunrise, sunset: x.sunset, dayLength: x.dayLength, polar: x.polar,
+light: x.light.map(function (r) { return [r[0], r[1]];})};
+}
+
+/* dark(table, day) -> { ok: true, dark: [[start, end),...]} | { ok: false, reason}
+The day's dark minutes as half-open runs on the same straight clock: the complement of light in [0, 1440), in order,
+at most three (Outside Read the-plat-sun-table/3, finding 1). A night is never read off the edges: near a polar edge
+[sunset, next sunrise) misses real dark (70.11 S, day 26: dark 4-21 and 1414 onward, sunrise 22, sunset 1414). A night
+that crosses midnight is one day's last dark run ending at 1440 and the next day's first starting at 0; a caller that
+wants it whole joins the two, and nothing else joins. Every minute is lit (isLit) or dark, never both. */
+function dark(t, day) {
+var o = dayOf(t, day);
+if (!o.ok) return o;
+var L = o.x.light, out = [], at = 0;
+for (var k = 0; k < L.length; k++) { if (L[k][0] > at) out.push([at, L[k][0]]); at = L[k][1];}
+if (at < DAY_MINUTES) out.push([at, DAY_MINUTES]);
+return { ok: true, dark: out};
+}
+
+/* split(dayMinutes) -> { ok: true, sunrise, sunset, dayLength} | { ok: false, reason}
+A declared day/night split (a "12/12" preset) as a window centred on minute 720: no sun position, just the window. */
+function split(dayMinutes) {
+if (!isInt(dayMinutes) || dayMinutes < 0 || dayMinutes > DAY_MINUTES) return { ok: false, reason: "split-not-int-in-range"};
+var rise = 720 - Math.floor(dayMinutes / 2);
+return { ok: true, sunrise: rise, sunset: rise + dayMinutes, dayLength: dayMinutes};
+}
+
+/* check(table) -> { ok: true, drift: []} | { ok: true, drift: [{ d, field, pinned, here}...]} | { ok: false, reason}
+Re-derives the table on this engine and names every value that differs from the pinned one. Empty drift means
+this engine agrees with the pin byte for byte. */
+function check(t) {
+var c = checkTable(t);
+if (!c.ok) return c;
+var b = build({ lat: t.lat, grain: t.grain}).table, drift = [];
+for (var k = 0; k < YEAR_DAYS; k++) {
+var x = t.days[k], y = b.days[k];
+["sunrise", "sunset", "dayLength", "polar"].forEach(function (f) {
+if (x[f]!== y[f]) drift.push({ d: k + 1, field: f, pinned: x[f], here: y[f]});
+});
+if (JSON.stringify(x.light)!== JSON.stringify(y.light)) {
+drift.push({ d: k + 1, field: "light", pinned: x.light, here: y.light});
+}
+for (var i = 0; i < x.rows.length; i++) {
+if (x.rows[i][0]!== y.rows[i][0]) drift.push({ d: k + 1, field: "alt@" + i, pinned: x.rows[i][0], here: y.rows[i][0]});
+if (x.rows[i][1]!== y.rows[i][1]) drift.push({ d: k + 1, field: "az@" + i, pinned: x.rows[i][1], here: y.rows[i][1]});
+}
+}
+return { ok: true, drift: drift};
+}
+
+var api = {
+EDGE: EDGE, VERSION: VERSION, YEAR_DAYS: YEAR_DAYS, LAT_LIMIT: LAT_LIMIT, RISE_ZENITH: RISE_ZENITH,
+q: q, checkInputs: checkInputs, position: position, isUp: isUp, daylight: daylight, build: build, canonical: canonical,
+checkTable: checkTable, lookup: lookup, photoperiod: photoperiod, dark: dark, split: split, check: check
+};
+
+if (typeof module!== "undefined" && module.exports) module.exports = api;
+if (typeof window!== "undefined") { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts["sun-table"] = api;}
+
+var HELP = "sun-table — a year of integer sunlight for a latitude.\n\n" +
+" node sun-table.js --lat C [--grain M] [--band LO:HI] print the canonical table\n" +
+" node sun-table.js --lat C [--grain M] --at DAY:MINUTE one reading: alt az lit + the day's photoperiod\n" +
+" node sun-table.js --split DAYMINUTES a declared day window centred on minute 720\n" +
+" node sun-table.js --check FILE re-derive a pinned table; list any drift\n\n" +
+" C: latitude in integer centidegrees, -8900..8900 (Portland, Maine is 4366). M: minutes per slot, dividing 1440\n" +
+" (default 10). DAY 1..365. MINUTE 0..1439 on the lot's mean solar clock.\n\n" +
+"Exit: 0 ok · 3 refused (inputs, table) or drift found · 2 usage.\n\nEdge: " + EDGE + "\n";
+
+function cli(argv, out, err) {
+var o = {}, at = null, splitArg = null, checkFile = null;
+for (var i = 0; i < argv.length; i++) {
+var a = argv[i], v = argv[i + 1];
+if (a === "--help" || a === "-h") { out(HELP); return 0;}
+if (a === "--lat" || a === "--grain" || a === "--split") {
+if (v === undefined ||!/^-?\d+$/.test(v)) { err("usage: " + a + " needs an integer\n"); return 2;}
+if (a === "--lat") o.lat = Number(v); else if (a === "--grain") o.grain = Number(v); else splitArg = Number(v);
+i++;
+} else if (a === "--band") {
+var m = /^(-?\d+):(-?\d+)$/.exec(v || "");
+if (!m) { err("usage: --band LO:HI\n"); return 2;}
+o.band = [Number(m[1]), Number(m[2])]; i++;
+} else if (a === "--at") {
+var n = /^(\d+):(\d+)$/.exec(v || "");
+if (!n) { err("usage: --at DAY:MINUTE\n"); return 2;}
+at = [Number(n[1]), Number(n[2])]; i++;
+} else if (a === "--check") {
+if (v === undefined) { err("usage: --check FILE\n"); return 2;}
+checkFile = v; i++;
+} else { err("usage: unknown argument " + a + "\n" + HELP); return 2;}
+}
+if (splitArg!== null) {
+var s = split(splitArg);
+if (!s.ok) { err("REFUSED " + s.reason + "\n"); return 3;}
+out(JSON.stringify(s) + "\n"); return 0;
+}
+if (checkFile!== null) {
+var t;
+try { t = JSON.parse(require("fs").readFileSync(checkFile, "utf8"));} catch (e) { err("REFUSED table-unreadable\n"); return 3;}
+var c = check(t);
+if (!c.ok) { err("REFUSED " + c.reason + "\n"); return 3;}
+if (c.drift.length) {
+out("DRIFT " + c.drift.length + " value(s) differ on this engine\n");
+c.drift.slice(0, 20).forEach(function (x) { out(JSON.stringify(x) + "\n");});
+return 3;
+}
+out("SAME the pinned table re-derives byte for byte on this engine\n"); return 0;
+}
+if (o.lat === undefined) { err("usage: --lat is required\n" + HELP); return 2;}
+var b = build(o);
+if (!b.ok) { err("REFUSED " + b.reason + "\n"); return 3;}
+if (at!== null) {
+var r = lookup(b.table, at[0], at[1]);
+if (!r.ok) { err("REFUSED " + r.reason + "\n"); return 3;}
+out(JSON.stringify({ alt: r.alt, az: r.az, lit: r.lit, day: photoperiod(b.table, at[0])}) + "\n"); return 0;
+}
+out(canonical(b.table) + "\n"); return 0;
+}
+
+if (typeof require!== "undefined" && typeof module!== "undefined" && require.main === module) {
+process.exitCode = cli(process.argv.slice(2), function (s) { process.stdout.write(s);},
+function (s) { process.stderr.write(s);});
+}
+
+test_sun-table.js 390 lines on GitHub →
+#!/usr/bin/env node
+/* test_sun-table.js — the battery for the sun-table gift. stdlib only (node:assert).
+Every expectation below is written BY HAND from physics, a published almanac, or the gift's declared contract,
+never by asking the gift. The byte-for-byte check against an independent implementation lives in the Plumb
+(plumb/sun_oracle.py, conform_sun-table.cjs); this battery is the hand-written half.
+Run: node test_sun-table.js (from the Gift's directory; exit 0 all pass · 1 a failure)
+One test by name: node --test --test-name-pattern='^<name>$' test_sun-table.js */
+"use strict";
+var assert = require("node:assert");
+var path = require("node:path");
+var fs = require("node:fs");
+var os = require("node:os");
+var child = require("node:child_process");
+// SUN_TABLE_UNDER_TEST: the known-bad seam. An Outside Read's code proof plants one fault in a copy and points here.
+var GIFT = process.env.SUN_TABLE_UNDER_TEST || path.join(__dirname, "sun-table.js");
+var S = require(GIFT);
+
+// Two ways to run, one set of tests. Plain `node test_sun-table.js` counts and exits (the kill sheet's way). Under
+// `node --test` each test registers with node:test, so one test can be run by name (an Outside Read's code proof).
+var NT = process.env.NODE_TEST_CONTEXT? require("node:test"): null;
+var passed = 0, failed = 0;
+function test(name, fn) {
+if (NT) { NT.test(name, fn); return;}
+try { fn(); passed++;} catch (e) { failed++; process.stdout.write("FAIL " + name + "\n " + e.message + "\n");}
+}
+function table(lat, grain) { var b = S.build({ lat: lat, grain: grain}); assert.ok(b.ok, b.reason); return b.table;}
+function day(t, d) { return t.days[d - 1];}
+function maxAlt(x) { return Math.max.apply(null, x.rows.map(function (r) { return r[0];}));}
+function bearingGap(a, b) { var g = Math.abs(a - b) % 36000; return Math.min(g, 36000 - g);}
+
+var PORTLAND = 4366; // Portland, Maine: 43.66 N
+var P = table(PORTLAND, 10), P1 = table(PORTLAND, 1);
+
+// ---- 1. the quantizer, by hand ----------------------------------------------------------------------------------
+test("q is floor(x + 0.5): halves go up, negatives too", function () {
+assert.deepStrictEqual([S.q(2.5), S.q(-2.5), S.q(-0.5), S.q(0.49), S.q(-2.51), S.q(7)], [3, -2, 0, 0, -3, 7]);
+// Outside Read the-plat-sun-table/2, finding 4: the largest double below 0.5 adds to exactly 1.0 in IEEE double, so the
+// written expression gives 1 where Math.round gives 0 (D4).
+assert.strictEqual(S.q(0.49999999999999994), 1);
+});
+
+// ---- 2. a published almanac (sunrise-sunset.org and sunrisesunset.io, Portland ME, 2026) --------------------------
+// Published day lengths: 15h26m-15h30m at the June solstice, 8h56m-8h59m at the December one, 14h29m-14h32m on
+// Aug 3. NOAA's short series on a year-free day count is good to a few minutes; the band is the spread +-4 min.
+test("Portland's June solstice is 15h22m-15h34m long", function () {
+var x = day(P, 172); assert.ok(x.dayLength >= 922 && x.dayLength <= 934, x.dayLength);
+});
+test("Portland's December solstice is 8h52m-9h03m long", function () {
+var x = day(P, 355); assert.ok(x.dayLength >= 532 && x.dayLength <= 543, x.dayLength);
+});
+test("Portland on Aug 3 is 14h25m-14h36m long", function () {
+var x = day(P, 215); assert.ok(x.dayLength >= 865 && x.dayLength <= 876, x.dayLength);
+});
+
+// ---- 3. physics, by hand ----------------------------------------------------------------------------------------
+test("the noon sun at Portland stands 90 - 43.66 +- 23.44 deg at the solstices (within 0.15 deg)", function () {
+assert.ok(Math.abs(maxAlt(day(P1, 172)) - 6978) <= 15, maxAlt(day(P1, 172))); // 69.78
+assert.ok(Math.abs(maxAlt(day(P1, 355)) - 2290) <= 15, maxAlt(day(P1, 355))); // 22.90
+});
+test("an equinox day is a little over 12 hours: refraction and the disc add minutes, never take them", function () {
+[79, 266].forEach(function (d) { var x = day(P, d); assert.ok(x.dayLength > 720 && x.dayLength < 735, d + ":" + x.dayLength);});
+[1, 80, 172, 266, 355].forEach(function (d) {
+var x = table(0, 60).days[d - 1]; assert.ok(x.dayLength > 720 && x.dayLength < 735, "equator " + d + ":" + x.dayLength);
+});
+});
+test("in Maine the sun bears due north at solar midnight and due south at solar noon (within 1 deg)", function () {
+var x = day(P1, 100), noonSlot = 0, midSlot = 0;
+x.rows.forEach(function (r, i) { if (r[0] > x.rows[noonSlot][0]) noonSlot = i; if (r[0] < x.rows[midSlot][0]) midSlot = i;});
+assert.ok(bearingGap(x.rows[noonSlot][1], 18000) <= 100, x.rows[noonSlot][1]);
+assert.ok(bearingGap(x.rows[midSlot][1], 0) <= 100, x.rows[midSlot][1]);
+});
+test("the morning sun is east of the meridian and the evening sun west (Portland, day 100)", function () {
+var x = day(P, 100);
+assert.ok(x.rows[48][1] > 0 && x.rows[48][1] < 18000, "8:00 bears east: " + x.rows[48][1]);
+assert.ok(x.rows[96][1] > 18000 && x.rows[96][1] < 36000, "16:00 bears west: " + x.rows[96][1]);
+});
+test("in Sydney (33.86 S) the noon sun bears north", function () {
+var x = table(-3386, 1).days[171], noon = 0;
+x.rows.forEach(function (r, i) { if (r[0] > x.rows[noon][0]) noon = i;});
+assert.ok(bearingGap(x.rows[noon][1], 0) <= 100, x.rows[noon][1]);
+});
+test("70 N: midnight sun at the June solstice, polar night at the December one; never at the equator", function () {
+var t = table(7000, 60);
+assert.deepStrictEqual([day(t, 172).polar, day(t, 172).dayLength, day(t, 172).sunrise, day(t, 172).sunset], ["day", 1440, null, null]);
+assert.deepStrictEqual([day(t, 355).polar, day(t, 355).dayLength, day(t, 355).sunrise, day(t, 355).sunset], ["night", 0, null, null]);
+assert.ok(day(t, 172).rows.every(function (r) { return r[0] > 0;}), "the midnight sun stays up");
+assert.ok(table(0, 60).days.every(function (x) { return x.polar === null;}));
+});
+test("solar noon wanders with the equation of time: sunrise + sunset straddle 720 by up to ~16 min each way", function () {
+var mids = P.days.map(function (x) { return (x.sunrise + x.sunset) / 2;});
+var lo = Math.min.apply(null, mids), hi = Math.max.apply(null, mids);
+assert.ok(lo >= 702 && lo <= 712 && hi >= 727 && hi <= 737, lo + ".." + hi); // noon ~706 (Nov).. ~734 (Feb)
+});
+
+// ---- 4. the contract's shape, by hand ---------------------------------------------------------------------------
+test("a table holds 365 days of 1440/grain rows, each two integers in range", function () {
+[[1, 1440], [10, 144], [15, 96], [60, 24], [1440, 1]].forEach(function (g) {
+var t = table(PORTLAND, g[0]);
+assert.strictEqual(t.days.length, 365);
+assert.ok(t.days.every(function (x) { return x.rows.length === g[1];}), "grain " + g[0]);
+});
+assert.ok(P.days.every(function (x) {
+return x.rows.every(function (r) { return r[0] >= -9000 && r[0] <= 9000 && r[1] >= 0 && r[1] < 36000;});
+}));
+});
+test("day length is the runs' sum on every day, and sunset - sunrise only on a one-run day with both events", function () {
+assert.ok(P.days.every(function (x) { return x.dayLength === x.sunset - x.sunrise && x.light.length === 1;}));
+[-7011, 8900, 7000].forEach(function (lat) {
+assert.ok(table(lat, 60).days.every(function (x) {
+return x.dayLength === x.light.reduce(function (s, r) { return s + r[1] - r[0];}, 0);
+}), "lat " + lat);
+});
+// Outside Read the-plat-sun-table/3, finding 4: a one-run day can lack an event. 70.11 S, day 322: the sun rises at 12
+// and is still up at the day's end, so sunset is null and sunset - sunrise is no day length; the runs' sum is.
+var y = day(table(-7011, 1), 322);
+assert.deepStrictEqual([y.light, y.sunrise, y.sunset, y.dayLength], [[[12, 1440]], 12, null, 1428]);
+});
+test("lookup: the slot at or before the minute, lit on [sunrise, sunset)", function () {
+var x = day(P, 172);
+var r = S.lookup(P, 172, 725);
+assert.deepStrictEqual(r, { ok: true, alt: x.rows[72][0], az: x.rows[72][1], lit: true});
+assert.strictEqual(S.lookup(P, 172, x.sunrise).lit, true);
+assert.strictEqual(S.lookup(P, 172, x.sunrise - 1).lit, false);
+assert.strictEqual(S.lookup(P, 172, x.sunset).lit, false);
+assert.strictEqual(S.lookup(P, 172, x.sunset - 1).lit, true);
+assert.strictEqual(S.lookup(table(7000, 60), 172, 0).lit, true);
+assert.strictEqual(S.lookup(table(7000, 60), 355, 720).lit, false);
+});
+// Outside Read the-plat-sun-table/1, finding 1 (the wrapped sunrise) and the-plat-sun-table/2, finding 1 (the light
+// disagreed with the height): one time model, and time runs straight. Near a polar edge a day can open with yesterday's
+// midnight sun, set, and rise again, so its light is two runs. Every minute counted by light is a minute lit.
+test("light runs straight on the day's own clock and every lit minute counts toward dayLength", function () {
+// 70.11 S, day 26 (late January): yesterday's midnight sun is still up at minute 0, sets at 4, rises at 22.
+var t = table(-7011, 1), x = day(t, 26);
+assert.strictEqual(x.light.length, 2, JSON.stringify(x.light));
+assert.strictEqual(x.light[0][0], 0, "the day opens lit: the sun set yesterday after midnight");
+assert.ok(x.light[1][0] > x.light[0][1] && x.light[1][1] < 1440, "a dark gap, then a day that sets before 1440");
+assert.strictEqual(x.sunrise, x.light[1][0], "the one rise inside the day");
+assert.strictEqual(x.sunset, x.light[1][1], "the last set inside the day");
+assert.strictEqual(S.lookup(t, 26, x.light[0][1]).lit, false);
+assert.strictEqual(S.lookup(t, 26, x.light[0][1] - 1).lit, true);
+// 89 N, day 266 (the reviewer's case): v1 called it polar day; the sun sets before midnight, so this day has a sunset
+// and no sunrise, and minute 1430 is dark.
+var u = table(8900, 1), y = day(u, 266);
+assert.deepStrictEqual([y.polar, y.sunrise, y.light.length, y.light[0][0]], [null, null, 1, 0]);
+assert.ok(y.sunset < 1430, y.sunset);
+assert.strictEqual(S.lookup(u, 266, 1430).lit, false);
+[[t, 26], [t, 322], [u, 266], [table(-8831, 1), 78], [P1, 172], [P1, 355]].forEach(function (c) {
+var n = 0, dd = day(c[0], c[1]); for (var m = 0; m < 1440; m++) if (S.lookup(c[0], c[1], m).lit) n++;
+assert.strictEqual(n, dd.dayLength, "lit minutes = dayLength on day " + c[1]);
+assert.strictEqual(dd.light.reduce(function (s, r) { return s + r[1] - r[0];}, 0), dd.dayLength, "runs sum");
+});
+});
+// Outside Read the-plat-sun-table/2, finding 1: the light never disagrees with the height. At grain 1 the stored row
+// is the sun at that very minute, and up means the centre at or above -0.833 deg, which is -83.3 centidegrees: a lit
+// minute's stored altitude is never below -83 and a dark minute's never above it (both round to -83 at the line).
+test("the light agrees with the height at every minute, polar edges included", function () {
+[[8900, [265, 266, 267, 80, 81]], [-8831, [77, 78, 79]], [-7011, [25, 26, 27, 321, 322]], [6656, [172, 355]],
+[4366, [1, 172, 355]], [-8900, [80, 266]]].forEach(function (c) {
+var t = table(c[0], 1);
+c[1].forEach(function (d) {
+for (var m = 0; m < 1440; m++) {
+var r = S.lookup(t, d, m);
+if (r.lit) assert.ok(r.alt >= -83, c[0] + "/" + d + "/" + m + " lit at " + r.alt);
+else assert.ok(r.alt <= -83, c[0] + "/" + d + "/" + m + " dark at " + r.alt);
+}
+var x = day(t, d);
+if (x.polar === "day") assert.ok(x.rows.every(function (rw) { return rw[0] >= -83;}), "a polar day never dips");
+if (x.polar === "night") assert.ok(x.rows.every(function (rw) { return rw[0] <= -83;}), "a polar night never peeps");
+});
+});
+});
+// Outside Read the-plat-sun-table/3, finding 1: a rain window read off the edges ([sunset, next sunrise)) misses real
+// darkness. 70.11 S, day 26 is dark at 4-21 and from 1414 to the day's end, but sunrise is 22 and sunset 1414. The dark is
+// the complement of light on the same straight clock; a night that crosses midnight is the day's last dark run
+// followed by the next day's first, and nothing else.
+test("dark is the complement of light, every minute lit or dark and never both, midnight included", function () {
+var t = table(-7011, 1);
+assert.deepStrictEqual(S.dark(t, 26), { ok: true, dark: [[4, 22], [1414, 1440]]});
+assert.deepStrictEqual(S.dark(t, 322), { ok: true, dark: [[0, 12]]});
+var x = day(P, 172);
+assert.deepStrictEqual(S.dark(P, 172).dark, [[0, x.sunrise], [x.sunset, 1440]]);
+assert.deepStrictEqual(S.dark(table(7000, 60), 172).dark, [], "polar day: no dark");
+assert.deepStrictEqual(S.dark(table(7000, 60), 355).dark, [[0, 1440]], "polar night: all dark");
+[[t, 26], [t, 322], [P1, 1], [P1, 172], [table(8900, 1), 266]].forEach(function (c) {
+var dk = S.dark(c[0], c[1]).dark;
+for (var m = 0; m < 1440; m++) {
+var inDark = dk.some(function (r) { return r[0] <= m && m < r[1];});
+assert.strictEqual(inDark,!S.lookup(c[0], c[1], m).lit, "day " + c[1] + " minute " + m);
+}
+});
+// midnight: Portland's night of day 172 is its last dark run and day 173's first, meeting at the day boundary
+var a = S.dark(P1, 172).dark, b = S.dark(P1, 173).dark;
+assert.deepStrictEqual([a[a.length - 1][1], b[0][0]], [1440, 0]);
+assert.strictEqual(S.dark(null, 1).reason, "table-not-object");
+assert.strictEqual(S.dark(P, 366).reason, "day-out-of-range");
+});
+test("photoperiod returns the day's integers", function () {
+var x = day(P, 1);
+assert.deepStrictEqual(S.photoperiod(P, 1), { ok: true, sunrise: x.sunrise, sunset: x.sunset, dayLength: x.dayLength,
+polar: null, light: [[x.sunrise, x.sunset]]});
+});
+test("split: a declared window centred on 720", function () {
+assert.deepStrictEqual(S.split(720), { ok: true, sunrise: 360, sunset: 1080, dayLength: 720});
+assert.deepStrictEqual(S.split(0), { ok: true, sunrise: 720, sunset: 720, dayLength: 0});
+assert.deepStrictEqual(S.split(1440), { ok: true, sunrise: 0, sunset: 1440, dayLength: 1440});
+assert.deepStrictEqual(S.split(1439), { ok: true, sunrise: 1, sunset: 1440, dayLength: 1439});
+});
+
+// ---- 5. refusals, each by name, nothing coerced -----------------------------------------------------------------
+test("inputs are refused by name", function () {
+var cases = [
+[null, "inputs-not-object"], [[], "inputs-not-object"], [4366, "inputs-not-object"],
+[{}, "lat-not-int"], [{ lat: 43.66}, "lat-not-int"], [{ lat: "4366"}, "lat-not-int"], [{ lat: NaN}, "lat-not-int"],
+[{ lat: Infinity}, "lat-not-int"], [{ lat: 8901}, "lat-beyond-limit"], [{ lat: -9000}, "lat-beyond-limit"],
+[{ lat: 0, grain: 7}, "grain-not-divisor-of-1440"], [{ lat: 0, grain: 0}, "grain-not-int-in-range"],
+[{ lat: 0, grain: 1441}, "grain-not-int-in-range"], [{ lat: 0, grain: "10"}, "grain-not-int-in-range"],
+[{ lat: 0, grain: 2.5}, "grain-not-int-in-range"],
+[{ lat: 0, band: [1]}, "band-not-int-pair"], [{ lat: 0, band: "0:1"}, "band-not-int-pair"],
+[{ lat: 0, band: [10, -10]}, "band-malformed"], [{ lat: 0, band: [-9000, 0]}, "band-malformed"],
+[{ lat: 4100, band: [4300, 4750]}, "lat-out-of-band"]];
+cases.forEach(function (c) { assert.deepStrictEqual(S.build(c[0]), { ok: false, reason: c[1]}, JSON.stringify(c[0]));});
+assert.ok(S.build({ lat: 4366, band: [4300, 4750]}).ok);
+assert.ok(S.build({ lat: 4300, band: [4300, 4750]}).ok && S.build({ lat: 4750, band: [4300, 4750]}).ok);
+});
+test("lookup and photoperiod refuse a day or minute out of range", function () {
+[[0, 0], [366, 0], [1.5, 0]].forEach(function (a) { assert.strictEqual(S.lookup(P, a[0], a[1]).reason, "day-out-of-range");});
+[[1, -1], [1, 1440], [1, 0.5]].forEach(function (a) { assert.strictEqual(S.lookup(P, a[0], a[1]).reason, "minute-out-of-range");});
+assert.strictEqual(S.photoperiod(P, 366).reason, "day-out-of-range");
+[-1, 1441, 1.5, "720"].forEach(function (v) { assert.strictEqual(S.split(v).reason, "split-not-int-in-range");});
+});
+// Outside Read the-plat-sun-table/1, finding 3: the readers refuse a table they cannot read, by name, in O(1).
+test("lookup and photoperiod refuse a malformed table by name instead of throwing", function () {
+[null, undefined, 7, [], "t"].forEach(function (t) {
+assert.deepStrictEqual(S.lookup(t, 1, 0), { ok: false, reason: "table-not-object"});
+assert.deepStrictEqual(S.photoperiod(t, 1), { ok: false, reason: "table-not-object"});
+});
+assert.strictEqual(S.lookup({ grain: 10}, 1, 0).reason, "table-days");
+assert.strictEqual(S.photoperiod({ grain: 10, days: []}, 1).reason, "table-days");
+function bad(mut, reason) {
+var t = JSON.parse(S.canonical(P)); mut(t);
+assert.strictEqual(S.lookup(t, 4, 0).reason, reason, reason);
+}
+bad(function (t) { t.grain = 7;}, "table-grain");
+bad(function (t) { t.days[3] = null;}, "table-days");
+bad(function (t) { t.days[3].rows = {};}, "table-rows");
+bad(function (t) { t.days[3].rows[0] = null;}, "table-rows");
+bad(function (t) { t.days[3].sunrise = "6";}, "table-daylight");
+assert.strictEqual(S.photoperiod({ grain: 10, days: new Array(365).fill(null)}, 4).reason, "table-days");
+});
+// Outside Read the-plat-sun-table/2, finding 2: the readers check the one day and the one cell they read, with the same
+// predicates checkTable runs on every day and cell, so a corrupt record is refused, never returned as ok.
+test("the readers refuse a corrupt day record or cell with checkTable's own predicates", function () {
+var Q = table(0, 10);
+function corrupt(mut) { var t = JSON.parse(S.canonical(Q)); mut(t); return t;}
+var a = corrupt(function (t) { t.days[0] = { d: 1};}); // the reviewer's empty day record
+assert.deepStrictEqual(S.photoperiod(a, 1), { ok: false, reason: "table-daylight"});
+assert.deepStrictEqual(S.lookup(a, 1, 0), { ok: false, reason: "table-daylight"});
+var b = corrupt(function (t) { t.days[0].rows[0] = ["bad", null];}); // the reviewer's bad cell
+assert.deepStrictEqual(S.lookup(b, 1, 0), { ok: false, reason: "table-cell"});
+assert.deepStrictEqual(S.lookup(corrupt(function (t) { t.days[0].rows[0] = [0, -1];}), 1, 0), { ok: false, reason: "table-cell"});
+var c = corrupt(function (t) { t.days[0].dayLength = 1e9;}); // the reviewer's billion-minute day
+assert.deepStrictEqual(S.photoperiod(c, 1), { ok: false, reason: "table-daylight"});
+assert.deepStrictEqual(S.lookup(c, 1, 0), { ok: false, reason: "table-daylight"});
+var e = corrupt(function (t) { t.days[0].light = [[0, 1e9]]; t.days[0].dayLength = 1e9; t.days[0].sunset = null; t.days[0].sunrise = null;});
+assert.deepStrictEqual(S.photoperiod(e, 1), { ok: false, reason: "table-daylight"}, "a consistent but unbounded run");
+[[1, 0], [1, 720]].forEach(function (a2) { assert.strictEqual(S.lookup(Q, a2[0], a2[1]).ok, true);});
+});
+// Outside Read the-plat-sun-table/3, finding 2: checkTable refused a table whose days were swapped, but the readers
+// returned summer for winter, and passed a wrong version or year. The readers now check, in O(1), the header, that the
+// record is the day asked for, and that the day holds the rows its grain promises.
+test("the readers refuse a misplaced day, a wrong version or year, and a short day, as checkTable does", function () {
+function corrupt(mut) { var t = JSON.parse(S.canonical(P)); mut(t); return t;}
+var sw = corrupt(function (t) { var a = t.days[0]; t.days[0] = t.days[171]; t.days[171] = a;});
+assert.strictEqual(S.checkTable(sw).reason, "table-day-order");
+[S.lookup(sw, 1, 720), S.photoperiod(sw, 1), S.dark(sw, 1), S.lookup(sw, 172, 720)].forEach(function (r) {
+assert.deepStrictEqual(r, { ok: false, reason: "table-day-order"});
+});
+var v = corrupt(function (t) { t.v = 99;});
+assert.deepStrictEqual([S.lookup(v, 1, 0).reason, S.photoperiod(v, 1).reason], ["table-version", "table-version"]);
+var yr = corrupt(function (t) { t.yearDays = 400;});
+assert.deepStrictEqual([S.lookup(yr, 1, 0).reason, S.photoperiod(yr, 1).reason], ["table-days", "table-days"]);
+var short = corrupt(function (t) { t.days[0].rows.pop();});
+assert.strictEqual(S.lookup(short, 1, 0).reason, "table-rows");
+});
+// Outside Read the-plat-sun-table/3, finding 3: two runs that touch are one run told twice. With consistent summary
+// fields they must still be refused, by checkTable and by both readers (kill-sheet ST28: the gap test made strict).
+test("two light runs that touch are refused, with consistent summary fields", function () {
+var t = JSON.parse(S.canonical(P)), x = t.days[0];
+x.light = [[100, 200], [200, 300]]; x.sunrise = 100; x.sunset = 300; x.dayLength = 200; x.polar = null;
+assert.strictEqual(S.checkTable(t).reason, "table-daylight");
+assert.deepStrictEqual(S.photoperiod(t, 1), { ok: false, reason: "table-daylight"});
+assert.deepStrictEqual(S.lookup(t, 1, 0), { ok: false, reason: "table-daylight"});
+});
+// Outside Read the-plat-sun-table/1, finding 5: a band's ends sit inside the latitude limit, as B3.1 now says.
+test("a band's ends must lie within -8900..8900", function () {
+assert.strictEqual(S.build({ lat: 0, band: [-9000, 9000]}).reason, "band-malformed");
+assert.strictEqual(S.build({ lat: 0, band: [-8900, 8901]}).reason, "band-malformed");
+assert.ok(S.build({ lat: 0, band: [-8900, 8900], grain: 1440}).ok);
+});
+test("a corrupted table is refused by checkTable, by name", function () {
+function bad(mut, reason) { var t = JSON.parse(S.canonical(P)); mut(t); assert.strictEqual(S.checkTable(t).reason, reason);}
+bad(function (t) { t.v = 1;}, "table-version"); // a v1 pin (circular light)
+bad(function (t) { t.days.pop();}, "table-days");
+bad(function (t) { t.days[3].d = 5;}, "table-day-order");
+bad(function (t) { t.days[3].rows.pop();}, "table-rows");
+bad(function (t) { t.days[3].rows[2][0] = 1.5;}, "table-cell");
+bad(function (t) { t.days[3].rows[2][1] = 36000;}, "table-cell");
+bad(function (t) { t.days[3].rows[2][0] = 9001;}, "table-cell");
+bad(function (t) { t.days[3].dayLength += 1;}, "table-daylight");
+bad(function (t) { t.days[3].polar = "day";}, "table-daylight");
+bad(function (t) { t.grain = 7;}, "table-grain-not-divisor-of-1440");
+// Outside Read the-plat-sun-table/1, finding 2: daylight fields are bounded, finite integers.
+bad(function (t) { t.days[3].sunrise = -1e308; t.days[3].sunset = 1e308; t.days[3].dayLength = 1e309;}, "table-daylight");
+bad(function (t) { t.days[3].sunrise = -1e300; t.days[3].sunset = 1e300; t.days[3].dayLength = 2e300;}, "table-daylight");
+bad(function (t) { var s = t.days[3].sunrise; t.days[3].sunrise = t.days[3].sunset; t.days[3].sunset = s;
+t.days[3].dayLength = s - t.days[3].sunrise;}, "table-daylight"); // a negative day
+bad(function (t) { t.days[3].sunrise = -720; t.days[3].sunset = 722; t.days[3].dayLength = 1442;}, "table-daylight");
+bad(function (t) { t.days[3].sunrise = -800; t.days[3].sunset = 200; t.days[3].dayLength = 1000;}, "table-daylight");
+bad(function (t) { t.days[3].sunrise = 1500; t.days[3].sunset = 2200; t.days[3].dayLength = 700;}, "table-daylight");
+// Outside Read the-plat-sun-table/2, finding 4: a bearing of -1 is out of range (the negative-bearing guard).
+bad(function (t) { t.days[3].rows[2][1] = -1;}, "table-cell");
+// v2's light runs: in range, in order, at most two, and the fields are what the runs say.
+bad(function (t) { t.days[3].light = "x";}, "table-daylight");
+bad(function (t) { t.days[3].light[0][0] = -5;}, "table-daylight");
+bad(function (t) { t.days[3].light[0][1] = 1441;}, "table-daylight");
+bad(function (t) { t.days[3].light = [[0, 1e9]]; t.days[3].dayLength = 1e9; // unbounded, and every field
+t.days[3].sunrise = null; t.days[3].sunset = null;}, "table-daylight"); // agrees with it: the bound alone
+bad(function (t) { var r = t.days[3].light[0]; t.days[3].light = [[r[0], 500], [400, r[1]]];}, "table-daylight");
+bad(function (t) { t.days[3].light = [[0, 10], [20, 30], [40, 50]]; t.days[3].dayLength = 30;
+t.days[3].sunrise = 20; t.days[3].sunset = 50;}, "table-daylight");
+bad(function (t) { t.days[3].light[0][0] += 1;}, "table-daylight"); // runs and fields disagree
+bad(function (t) { t.days[3].light = [[600, 700], [100, 200]]; t.days[3].dayLength = 200; // out of order, and every
+t.days[3].sunrise = 600; t.days[3].sunset = 200;}, "table-daylight"); // field agrees with it
+assert.strictEqual(S.checkTable(null).reason, "table-not-object");
+assert.deepStrictEqual(S.checkTable(P), { ok: true});
+});
+
+// ---- 6. determinism and the drift witness -----------------------------------------------------------------------
+test("two builds are byte-identical, and canonical survives a parse", function () {
+var a = S.canonical(table(PORTLAND, 10)), b = S.canonical(table(PORTLAND, 10));
+assert.strictEqual(a, b);
+assert.strictEqual(S.canonical(JSON.parse(a)), a);
+});
+test("check: a faithful pin has no drift; a moved cell is named", function () {
+assert.deepStrictEqual(S.check(P), { ok: true, drift: []});
+// A pin whose sunrise moved a minute, written consistently (its run, its sunrise and its length all moved): check
+// names the three fields; a moved cell is named by its slot.
+var t = JSON.parse(S.canonical(P)); t.days[99].rows[50][0] += 1;
+t.days[9].light[0][0] -= 1; t.days[9].sunrise -= 1; t.days[9].dayLength += 1;
+var c = S.check(t);
+assert.deepStrictEqual(c.drift.map(function (x) { return [x.d, x.field];}),
+[[10, "sunrise"], [10, "dayLength"], [10, "light"], [100, "alt@50"]]);
+});
+// Outside Read the-plat-sun-table/1, finding 4: check refuses what checkTable refuses, and names a polar change.
+test("check refuses an untrusted pin by name and names every field of a polar change", function () {
+var t = JSON.parse(S.canonical(P)); t.v = 1;
+assert.deepStrictEqual(S.check(t), { ok: false, reason: "table-version"});
+var n = JSON.parse(S.canonical(P)); n.days[3].rows.pop();
+assert.deepStrictEqual(S.check(n), { ok: false, reason: "table-rows"});
+var a = JSON.parse(S.canonical(table(7000, 60))); // day 172 is polar day; pin it as a (valid) polar night
+a.days[171].polar = "night"; a.days[171].dayLength = 0; a.days[171].light = [];
+assert.deepStrictEqual(S.check(a).drift.map(function (x) { return [x.d, x.field, x.pinned, x.here];}),
+[[172, "dayLength", 0, 1440], [172, "polar", "night", "day"], [172, "light", [], [[0, 1440]]]]);
+});
+
+// ---- 7. the CLI and its exits -----------------------------------------------------------------------------------
+function run(args) { return child.spawnSync(process.execPath, [GIFT].concat(args), { encoding: "utf8"});}
+test("the CLI: help, table, reading, split, refusals and the check", function () {
+var h = run(["--help"]); assert.strictEqual(h.status, 0); assert.ok(h.stdout.indexOf(S.EDGE) >= 0);
+assert.strictEqual(run([]).status, 2);
+assert.strictEqual(run(["--lat", "43.66"]).status, 2);
+assert.strictEqual(run(["--bogus"]).status, 2);
+var r = run(["--lat", "9000"]); assert.strictEqual(r.status, 3); assert.ok(/lat-beyond-limit/.test(r.stderr));
+var t = run(["--lat", String(PORTLAND)]); assert.strictEqual(t.status, 0); assert.strictEqual(t.stdout, S.canonical(P) + "\n");
+var a = run(["--lat", String(PORTLAND), "--at", "172:725"]); assert.strictEqual(a.status, 0);
+assert.deepStrictEqual(JSON.parse(a.stdout).alt, day(P, 172).rows[72][0]);
+assert.strictEqual(run(["--split", "720"]).stdout, '{"ok":true,"sunrise":360,"sunset":1080,"dayLength":720}\n');
+var dir = fs.mkdtempSync(path.join(os.tmpdir(), "sun-")), f = path.join(dir, "t.json");
+fs.writeFileSync(f, S.canonical(P));
+assert.strictEqual(run(["--check", f]).status, 0);
+var moved = JSON.parse(S.canonical(P)); moved.days[0].rows[0][1] += 1; fs.writeFileSync(f, JSON.stringify(moved));
+var d = run(["--check", f]); assert.strictEqual(d.status, 3); assert.ok(/DRIFT 1/.test(d.stdout));
+fs.writeFileSync(f, "{not json"); assert.strictEqual(run(["--check", f]).status, 3);
+});
+
+if (!NT) {
+process.stdout.write("sun-table battery: " + passed + " passed, " + failed + " failed\n");
+process.exit(failed? 1: 0);
+}
 
 Take the whole folder →
 MIT
-Python stdlib only
+JavaScript, zero dependencies, deterministic
+
+---
+
+# Sunward — a Loop MMT gift
+https://loopmmt.com/gifts/sunward/
+[coverage: optional · branch: gifts]
+
+The Windowsill the Cat Picked. ← all gifts
+
+Sunward
+
+How much sun each side gets. Give it the sun's places through a day and the way each face looks, and it counts each face's minutes of full sun: in winter the south wall gets the most and the north wall none. Give it the ground and what stands on it and it finds the skyline round every spot, so the shade of a hill, a house or a pine counts too. For snow, gardens, roofs, panels and moss. Zero dependencies, JavaScript, browser or Node.
+
+The honest edge
+
+sunward counts the direct sun a face gets in a day, in minutes of full sun, from the way the face looks, the sun\'s own places and the skyline round it; it does NOT know cloud, the light of the open sky, light thrown back off the ground, or which way the trees have leaves, and its air is one clear day\'s.
+
+Run it
+
+node sunward.js sun case.json # minutes of full sun, a face and a day at a time
+test_sunward.js (24/24: winter and summer walls, the clear air, every place against sines and powers, night, shade and the ridge's very edge, skylines from posts, pits and trees, every refusal, the caller's code never runs, the CLI, the browser attach)
+JavaScript, zero dependencies, deterministic, whole numbers
+
+The code — every file that ships
+
+sunward.js 299 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// sunward — how much sun each side gets. A south wall and a north wall stand in the same air on the same day, and one is warm to the hand. Give sunward
+// the sun's places through a day and the way each face looks, and it counts each face's minutes of full sun. Give it the ground and what stands on it,
+// and it finds the skyline round every spot, so the shade of a hill, a house or a pine counts too.
+//
+// node sunward.js sun CASE.json CASE {"grain": 10, "days": [[[alt, az],...]], "faces": [[east, north, up, line]], "lines": [[36 rises],...]}
+// node sunward.js skyline CASE.json CASE {"heights": [[...]], "eyes": [[...]], "units": 8}
+//
+// A minute of full sun is a minute of the sun square on to the face with no air in the way. The clear air takes its share by the sun's height, three
+// quarters let through when it stands straight overhead (0.75 to the power 1 / sin of its height; Hock 1999, Journal of Glaciology 45, 101-111).
+// sunward counts the direct sun a face gets in a day, in minutes of full sun, from the way the face looks, the sun's own places and the skyline round it; it does NOT know cloud, the light of the open sky, light thrown back off the ground, or which way the trees have leaves, and its air is one clear day's.
+//
+// MIT License. No dependencies. No network, no clock, no randomness, no file written.
+'use strict';
+
+const VERSION = 'v1';
+const EDGE = 'sunward counts the direct sun a face gets in a day, in minutes of full sun, from the way the face looks, the sun\'s own places and the skyline round it; it does NOT know cloud, the light of the open sky, light thrown back off the ground, or which way the trees have leaves, and its air is one clear day\'s.';
+// minutes: a day's rows times the grain, at most a day; with a face 10,010 long the largest sum is 1440 x 1.002e8 x 1000, well under 2^53
+const LIMITS = Object.freeze({ days: 366, faces: 1048576, lines: 409600, side: 640, height: 1000000, units: 100000, rise: 1000000, work: 100000000});
+const BEARINGS = 36;
+function no(law) { return { ok: false, law, at: null};}
+
+// ---- reading the caller's values: the house's caller-reader, stamped from its one source ----
+/* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
+its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
+asked for, enumerable or not, and a symbol key is no key; keys come back in UTF-16 code-unit order; a list's length
+must be a safe whole number and the list is read index by index (a hole is no list). A Proxy is outside the promise:
+its traps are the caller's own code and reflection must call them, so whatever they answer is judged like any value,
+and a trap that throws (or a revoked Proxy) is no value, refused at its place by the caller, never thrown.
+Callers walk a map key by key: keys(o), then own(o, k) for each key after its key law holds, so an earlier broken
+law always wins over a later value. Joins: palette-binding (where it was first written, after that Gift's first
+outside read), style-check (whose first outside read hardened it), lattice-lookup. */
+const isList = (v) => { try { return Array.isArray(v);} catch (e) { return null;}}; // a revoked Proxy throws: neither
+const isObj = (v) => v!== null && typeof v === 'object' && isList(v) === false;
+const ABSENT = Symbol('absent');
+// A Proxy's traps are the caller's own code, and reflection must call them, so a Proxy is outside the promise that no
+// caller code runs: whatever its traps answer is judged like any value, and a trap that throws (or a revoked Proxy)
+// is no value, refused at its place, never thrown. For plain objects and arrays no caller code ever runs.
+function own(o, k) { // kills: reader-getter (the descriptor, never o[k])
+let d;
+try { d = Reflect.getOwnPropertyDescriptor(o, k);} catch (e) { return ABSENT;}
+return d!== undefined && 'value' in d? d.value: ABSENT;
+}
+// the own string keys of o, enumerable or not, in UTF-16 code-unit order; null when o has a symbol key or cannot be read
+function keys(o) {
+let k;
+try { k = Reflect.ownKeys(o);} catch (e) { return null;} // kills: reader-own-keys (every own key, not Object.keys)
+if (k.some((x) => typeof x!== 'string')) return null;
+return k.slice().sort();
+}
+// a record: own keys exactly ks, each a plain value; else null
+function record(o, ks) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null || k.length!== ks.length ||!k.every((x, i) => x === ks[i])) return null;
+const out = {};
+for (const x of ks) { const v = own(o, x); if (v === ABSENT) return null; out[x] = v;}
+return out;
+}
+// a list of lo..hi entries, its length a safe whole number, read by index; a hole or a getter at an index is no list;
+// other own keys are never read
+function list(a, lo, hi) {
+if (!isList(a)) return null;
+const n = own(a, 'length');
+if (!Number.isSafeInteger(n) || n < lo || n > hi) return null; // kills: reader-length (NaN passes both bounds)
+const out = [];
+for (let i = 0; i < n; i++) { const v = own(a, String(i)); if (v === ABSENT) return null; out.push(v);}
+return out;
+}
+/* <<< gift-block caller-reader <<< */
+
+// ---- canonical JSON of a plain value: the house's plain-canonical, stamped from its one source ----
+/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
+block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
+record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
+index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
+hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
+null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
+roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
+map method and species). */
+function canonical(v) { return plainCanon(v, 0);}
+function plainCanon(v, depth) {
+if (depth > 256) return null;
+if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+if (typeof v === 'number') return Number.isFinite(v)? JSON.stringify(v): null;
+if (isList(v) === true) {
+const n = own(v, 'length');
+if (!Number.isSafeInteger(n) || n < 0) return null;
+const parts = [];
+for (let i = 0; i < n; i++) {
+const x = own(v, String(i));
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(s);
+}
+return '[' + parts.join(',') + ']';
+}
+if (isObj(v)) {
+const k = keys(v);
+if (k === null) return null;
+const parts = [];
+for (const key of k) {
+const x = own(v, key);
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(JSON.stringify(key) + ':' + s);
+}
+return '{' + parts.join(',') + '}';
+}
+return null;
+}
+/* <<< gift-block plain-canonical <<< */
+
+// ---- writing the answer: the house's full-write, stamped from its one source ----
+/* >>> gift-block full-write · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* full-write: write a whole answer to stdout, all of it or none of it. Node reports a write to a regular file that
+only partly fit (a full disk, a file-size limit, a quota) as a success and drops the count, so into a regular file
+the bytes are counted here, and an answer that did not all fit is taken back out, but only when the file grew by
+exactly what this run wrote: then nothing that was there before and nothing another writer added is removed.
+Into a pipe or a terminal the answer is one write. A reader that has gone away (EPIPE) is not an error. Any other
+failure to write sets process.exitCode to failCode and says so in one line on stderr, prefixed with name.
+Never throws. The shape is cosine-fold's emit() (the cosine-fold Gift, Plumb v2).
+Joins: cosine-fold's emit() (the same logic, left in place: its bytes are the blessed ones). */
+function fullWrite(text, failCode, name) {
+var fs = require("fs"), st = null, said = false;
+function failed(e, kept) {
+if (said || (e && e.code === "EPIPE")) return;
+said = true;
+var what = kept === 0? ": nothing was kept": (kept > 0? ": a partial file may remain": "");
+try { process.stderr.write(name + ": cannot write the whole output (" + ((e && e.code) || "error") + ")" + what + "\n");} catch (x) {}
+process.exitCode = failCode;
+}
+try { st = fs.fstatSync(1);} catch (x) {}
+if (st && st.isFile()) {
+var buf = Buffer.from(String(text), "utf8"), off = 0;
+try {
+while (off < buf.length) {
+var n = fs.writeSync(1, buf, off, buf.length - off);
+if (!(n > 0)) { var short = new Error("short write"); short.code = "EIO"; throw short;}
+off += n;
+}
+} catch (e) {
+var kept = off;
+try { if (off > 0 && fs.fstatSync(1).size === st.size + off) { fs.ftruncateSync(1, st.size); kept = 0;}} catch (x) {}
+failed(e, kept);
+}
+return;
+}
+process.stdout.on("error", function (e) { failed(e);});
+process.stdout.write(String(text), function (e) { if (e) failed(e);});
+}
+/* <<< gift-block full-write <<< */
+
+const whole = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
+
+// sin of whole degrees x 10,000, and what the clear air lets through at a height of whole degrees x 1,000: literals, so every engine reads the same
+const SIN = [0, 175, 349, 523, 698, 872, 1045, 1219, 1392, 1564, 1736, 1908, 2079, 2250, 2419, 2588, 2756, 2924, 3090, 3256, 3420, 3584, 3746, 3907,
+4067, 4226, 4384, 4540, 4695, 4848, 5000, 5150, 5299, 5446, 5592, 5736, 5878, 6018, 6157, 6293, 6428, 6561, 6691, 6820, 6947, 7071, 7193, 7314,
+7431, 7547, 7660, 7771, 7880, 7986, 8090, 8192, 8290, 8387, 8480, 8572, 8660, 8746, 8829, 8910, 8988, 9063, 9135, 9205, 9272, 9336, 9397, 9455,
+9511, 9563, 9613, 9659, 9703, 9744, 9781, 9816, 9848, 9877, 9903, 9925, 9945, 9962, 9976, 9986, 9994, 9998, 10000];
+const AIR = [0, 0, 0, 4, 16, 37, 64, 94, 127, 159, 191, 221, 251, 278, 304, 329, 352, 374, 394, 413, 431, 448, 464, 479, 493, 506, 519, 531, 542,
+552, 562, 572, 581, 590, 598, 606, 613, 620, 627, 633, 639, 645, 651, 656, 661, 666, 670, 675, 679, 683, 687, 691, 694, 698, 701, 704, 707, 710,
+712, 715, 717, 720, 722, 724, 726, 728, 730, 732, 733, 735, 736, 738, 739, 740, 741, 742, 743, 744, 745, 746, 747, 747, 748, 748, 749, 749, 749,
+750, 750, 750, 750];
+// between two whole degrees, in a straight line, down to the whole number; `cd` hundredths of a degree from 0 to 9,000
+const between = (T, cd) => { const d = Math.floor(cd / 100); return d >= 90? T[90]: T[d] + Math.floor((T[d + 1] - T[d]) * (cd - d * 100) / 100);};
+function sinC(cd) {
+let a = ((cd % 36000) + 36000) % 36000, down = false;
+if (a >= 18000) { a -= 18000; down = true;}
+const v = between(SIN, a > 9000? 18000 - a: a);
+return down && v!== 0? -v: v;
+}
+const cosC = (cd) => sinC(cd + 9000);
+const near = (v) => Math.sign(v) * Math.floor((Math.abs(v) + 5000) / 10000); // ten-thousandths to the nearest whole, a half away from nought: no compass side is favoured
+
+// skyline({heights, eyes, units}) -> {ok: true, lines} or {ok: false, law}: for every spot, row by row, how high the world rises round it at 36
+// bearings, north first and ten degrees apart, clockwise: rise over run, in thousandths. `heights` what stands on each square and `eyes` where the
+// looking is done from, both in the caller's own units, `units` of them to the side of a square. Rows run north to south, columns west to east.
+// Each bearing is walked in steps one square long, and each step reads the square it lands on, until it leaves the ground given or is so far off
+// that the highest thing there is could not stand above what has been seen. That stops most walks in a few steps and changes no answer
+// steps(long) -> [{dx, dy}] by bearing: how far east and south of a square each of the first `long` steps of that walk lands, step 0 the square itself. For a caller who has a skyline, has changed a square, and wants
+// to know who can see it
+function steps(long) {
+if (!whole(long, 1, 4 * LIMITS.side)) return no('long');
+return { ok: true, ways: Array.from({ length: BEARINGS}, (_, b) => { const e = sinC(b * 1000), s = -cosC(b * 1000); return { dx: Int32Array.from({ length: long}, (_, k) => near(k * e)), dy: Int32Array.from({ length: long}, (_, k) => near(k * s))};})};
+}
+
+function skyline(c0) {
+const o = record(c0, ['eyes', 'heights', 'units']);
+if (o === null) return no('shape');
+const grid = (v, wide, high) => {
+const rows = list(v, high || 1, high || LIMITS.side); if (rows === null) return null;
+const out = [];
+for (const r of rows) { const row = list(r, wide || 1, wide || LIMITS.side); if (row === null ||!row.every((h) => whole(h, -LIMITS.height, LIMITS.height))) return null; wide = row.length; out.push(row);}
+return out;
+};
+const H = grid(o.heights, 0, 0); if (H === null) return no('heights');
+const rows = H.length, cols = H[0].length, E = grid(o.eyes, cols, rows); if (E === null) return no('eyes');
+if (!whole(o.units, 1, LIMITS.units)) return no('units');
+const lines = [], flat = new Float64Array(rows * cols); let top = -Infinity;
+for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) { const h = H[r][c]; flat[r * cols + c] = h; if (h > top) top = h;}
+const long = Math.ceil(Math.max(rows, cols) * 1.5) + 2, walks = steps(long).ways;
+for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+const line = new Array(BEARINGS), eye = E[r][c], tallest = (top - eye) * 1000;
+for (let b = 0; b < BEARINGS; b++) {
+const X = walks[b].dx, Y = walks[b].dy; let most = 0;
+for (let k = 1; k < long && Math.floor(tallest / (o.units * k)) > most; k++) {
+const x = c + X[k], y = r + Y[k];
+if (x < 0 || y < 0 || x >= cols || y >= rows) break;
+const rise = Math.floor((flat[y * cols + x] - eye) * 1000 / (o.units * k));
+if (rise > most) most = rise;
+}
+line[b] = Math.min(most, LIMITS.rise);
+}
+lines.push(line);
+}
+return { ok: true, lines};
+}
+
+// sun({grain, days, faces, lines}) -> {ok: true, minutes} or {ok: false, law}: minutes[face][day], whole minutes of full sun. A day is a list of the
+// sun's places [height, bearing], hundredths of a degree, bearing clockwise from north, `grain` minutes apart. A face is [east, north, up, line]: which
+// way it looks, 10,000 long, and the place in `lines` of the skyline it stands under, or -1 under an open sky
+function sun(c0) {
+const o = record(c0, ['days', 'faces', 'grain', 'lines']);
+if (o === null) return no('shape');
+if (!whole(o.grain, 1, 60)) return no('grain');
+const days = list(o.days, 0, LIMITS.days), up = []; let lit = 0;
+if (days === null) return no('days');
+for (const d of days) {
+const rows = list(d, 0, Math.floor(1440 / o.grain)), day = [];
+if (rows === null) return no('days');
+for (const q of rows) {
+const p = list(q, 2, 2);
+if (p === null ||!whole(p[0], -9000, 9000) ||!whole(p[1], 0, 35999)) return no('days');
+const [alt, az] = p, air = alt > 0? between(AIR, alt): 0;
+if (air === 0) continue; // down, or so low the air takes it all
+const ca = cosC(alt), sa = sinC(alt);
+day.push({ e: Math.trunc(ca * sinC(az) / 10000), n: Math.trunc(ca * cosC(az) / 10000), u: sa, air, high: sa * 1000, ca, b: Math.floor((az + 500) / 1000) % BEARINGS});
+}
+up.push(day); lit += day.length;
+}
+const given = list(o.lines, 0, LIMITS.lines), lines = [];
+if (given === null) return no('lines');
+for (const l of given) { const line = list(l, BEARINGS, BEARINGS); if (line === null ||!line.every((v) => whole(v, 0, LIMITS.rise))) return no('lines'); lines.push(line);}
+const faces = list(o.faces, 0, LIMITS.faces), minutes = [], read = [];
+if (faces === null) return no('faces');
+for (const f of faces) {
+const v = list(f, 4, 4);
+if (v === null ||!v.slice(0, 3).every((x) => whole(x, -10010, 10010)) ||!whole(v[3], -1, lines.length - 1)) return no('faces');
+const long = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+if (long < 9990 * 9990 || long > 10010 * 10010) return no('faces');
+read.push(v);
+}
+if (read.length * lit > LIMITS.work) return no('work');
+for (const [e, n, u, at] of read) {
+const line = at < 0? null: lines[at];
+minutes.push(up.map((day) => {
+let sum = 0;
+for (const s of day) {
+const on = e * s.e + n * s.n + u * s.u;
+if (on > 0 && (line === null || s.high > line[s.b] * s.ca)) sum += on * s.air; // past the skyline, and on the face's own side
+}
+return Math.floor(sum * o.grain / 100000000000);
+}));
+}
+return { ok: true, minutes};
+}
+
+const api = { sun, skyline, steps, canonical, BEARINGS, LIMITS, VERSION, EDGE};
+Object.freeze(api);
+if (typeof module!== 'undefined' && module.exports) module.exports = api;
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['sunward'] = api;}
+
+function cli() {
+const HELP = [
+'sunward ' + VERSION + ' — how much sun each side gets (MIT, zero dependencies)',
+' node sunward.js sun CASE.json {"grain": minutes, "days": [[[alt, az],...],...], "faces": [[east, north, up, line],...], "lines": [[36 rises],...]}',
+' answers {"minutes": [[a face\'s minutes of full sun, a day each],...]}; line -1 is an open sky',
+' node sunward.js skyline CASE.json {"heights": [[...],...], "eyes": [[...],...], "units": height units to a square\'s side}',
+' answers {"lines": [[36 rises in thousandths, north first, clockwise],...]}, row by row',
+' exit 0 answered · 3 refused (one JSON line on stderr) · 2 usage',
+' ' + EDGE,
+].join('\n');
+const argv = process.argv.slice(2), verbs = { sun, skyline};
+if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') {
+if (argv[0]) fullWrite(HELP + '\n', 1, 'sunward'); else process.stderr.write(HELP + '\n');
+process.exitCode = argv[0]? 0: 2; return;
+}
+if (!Object.prototype.hasOwnProperty.call(verbs, argv[0]) || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
+let r;
+try { r = verbs[argv[0]](JSON.parse(require('fs').readFileSync(argv[1], 'utf8')));} catch (e) { r = no('unreadable');}
+if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
+process.exitCode = 0;
+fullWrite(canonical(r) + '\n', 1, 'sunward');
+}
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
+
+test_sunward.js 67 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// test_sunward.js — sunward's battery: node test_sunward.js
+'use strict';
+const assert = require('assert'), path = require('path'), fs = require('fs'), os = require('os'), cp = require('child_process');
+const FILE = path.join(__dirname, 'sunward.js'), W = require(FILE), TOTAL = 25;
+let n = 0; const t = (name, f) => { try { f(); n++;} catch (e) { console.log('FAIL ' + name + ': ' + e.message); process.exitCode = 1;}};
+const UP = [0, 0, 10000, -1], S = [0, -10000, 0, -1], N = [0, 10000, 0, -1], E = [10000, 0, 0, -1], WEST = [-10000, 0, 0, -1];
+const tilt = (deg, az, line) => { const a = deg * Math.PI / 180, b = az * Math.PI / 180; return [Math.sin(a) * Math.sin(b), Math.sin(a) * Math.cos(b), Math.cos(a)].map((x) => Math.round(x * 10000)).concat(line === undefined? -1: line);};
+const sun = (faces, days, lines, grain) => { const r = W.sun({ grain: grain || 60, days, faces, lines: lines || []}); assert(r.ok, r.law); return r.minutes;};
+const WINTER = [[700, 13000], [1500, 14500], [2000, 16200], [2200, 18000], [2000, 19800], [1500, 21500], [700, 23000]], ring = (v, at) => Array.from({ length: 36}, (_, b) => (!at || at.includes(b)? v: 0));
+
+t('in winter the south wall gets the most, the flat ground less, the north wall none', () => { const [[s], [u], [x]] = sun([S, UP, N], [WINTER]); assert(s > 2 * u && u > 0 && x === 0);});
+t('east and west share a day whose halves are the same', () => { const [[e], [w]] = sun([E, WEST], [WINTER]); assert(e === w && e > 0);});
+t('an hour of the sun straight overhead comes through the air as 45 minutes', () => assert.deepStrictEqual(sun([UP], [[[9000, 0]]]), [[45]]));
+t('every place agrees with sines and powers to a minute in an hour', () => {
+for (let alt = 100; alt <= 9000; alt += 137) for (let az = 0; az < 36000; az += 3777) for (const f of [UP, S, E, tilt(30, 140), tilt(75, 250)]) {
+const a = alt * Math.PI / 18000, z = az * Math.PI / 18000, dot = (f[0] * Math.cos(a) * Math.sin(z) + f[1] * Math.cos(a) * Math.cos(z) + f[2] * Math.sin(a)) / 10000;
+const want = 60 * Math.max(0, dot) * Math.pow(0.75, 1 / Math.sin(a)), got = sun([f], [[[alt, az]]])[0][0]; assert(got <= want + 0.2 && got > want - 1.2, [alt, az, f, want, got].join(' '));
+}
+});
+t('the sun down, or lying on the edge of the world, gives nothing', () => assert.deepStrictEqual(sun([UP, S], [[[0, 18000], [-5, 18000], [-9000, 0]]]), [[0], [0]]));
+t('a face with its back to the sun gets nothing', () => assert.deepStrictEqual(sun([N, [0, 0, -10000, -1]], [[[4500, 18000]]]), [[0], [0]]));
+t('minutes add up before they are cut to whole ones', () => assert.strictEqual(sun([UP], [Array(6).fill([3000, 9000])], [], 1)[0][0], Math.floor(6 * 0.5 * 0.563)));
+t('the grain is minutes: sixty places a minute apart are one an hour apart', () => assert.strictEqual(sun([UP], [Array(60).fill([5000, 9000])], [], 1)[0][0], sun([UP], [[[5000, 9000]]])[0][0]));
+t('shade to the south takes the winter, and shade to the north takes nothing', () => { const south = [...Array(19)].map((_, i) => i + 9), [[a], [b], [c]] = sun([UP, [0, 0, 10000, 0], [0, 0, 10000, 1]], [WINTER], [ring(5000, south), ring(5000, [34, 35, 0, 1, 2])]); assert(a > 0 && b === 0 && c === a);});
+t('at the skyline it is behind, a hundredth of a degree over it is out', () => assert.deepStrictEqual(sun([[0, 0, 10000, 0]], [[[4500, 0]], [[4501, 0]]], [ring(1000)])[0].map((x) => x > 0), [false, true]));
+t('the sun is judged by the nearest bearing, 355 degrees by north', () => { const at = (az) => sun([[0, 0, 10000, 0]], [[[4500, az]]], [ring(9000, [0])])[0][0] > 0; assert.deepStrictEqual([35499, 35500, 0, 499, 500].map(at), [true, false, false, false, true]);});
+t('two days are two numbers, each its own', () => { const [[a, b]] = sun([UP], [WINTER, [[9000, 0]]]); assert(b === 45 && a === sun([UP], [WINTER])[0][0]);});
+t('a post is seen from all round it, by how far off it stands', () => {
+const H = Array.from({ length: 5}, (_, r) => Array.from({ length: 5}, (_, c) => (r === 2 && c === 2? 24: 0))), L = W.skyline({ heights: H, eyes: H.map((r) => r.map(() => 0)), units: 8}).lines, at = (r, c, b) => L[r * 5 + c][b];
+assert.deepStrictEqual([at(0, 2, 18), at(1, 2, 18), at(2, 0, 9), at(4, 2, 0), at(2, 4, 27), at(0, 2, 0)], [1500, 3000, 1500, 1500, 1500, 0]); assert(L[12].every((v) => v === 0));
+});
+t('the bottom of a pit has the ground for its skyline, and its rim has none', () => { const g = [[0, 0, 0], [0, -8, 0], [0, 0, 0]], L = W.skyline({ heights: g, eyes: g, units: 8}).lines; assert(L[4].every((v) => v === 1000) && L[0].every((v) => v === 0));});
+t('rows run north to south and columns west to east', () => { const L = W.skyline({ heights: [[0, 0], [0, 8]], eyes: [[0, 0], [0, 0]], units: 8}).lines; assert(L[1][18] === 1000 && L[2][9] === 1000 && L[1][0] === 0 && L[2][27] === 0);});
+t('skyline and sun together: the pine keeps the sun off the ground north of it', () => {
+const H = Array.from({ length: 9}, (_, r) => Array.from({ length: 9}, (_, c) => (r === 4 && c === 4? 60: 0))), L = W.skyline({ heights: H, eyes: H.map((r) => r.map(() => 0)), units: 8}).lines, m = sun(L.map((_, i) => [0, 0, 10000, i]), [WINTER], L).map((x) => x[0]);
+assert(m[3 * 9 + 4] < m[5 * 9 + 4] && m[5 * 9 + 4] === sun([UP], [WINTER])[0][0]);
+});
+t('no ground, no rows, no faces, no days', () => { assert.deepStrictEqual(sun([], [WINTER]), []); assert.deepStrictEqual(sun([UP], []), [[]]); assert.strictEqual(W.skyline({ heights: [], eyes: [], units: 1}).law, 'heights');});
+t('each broken law by its name', () => {
+const c = { grain: 10, days: [], faces: [], lines: []}, law = (more) => W.sun(Object.assign({}, c, more)).law, k = { heights: [[0]], eyes: [[0]], units: 8}, sky = (more) => W.skyline(Object.assign({}, k, more)).law;
+for (const v of [null, [], {}, { grain: 10}]) { assert.strictEqual(W.sun(v).law, 'shape'); assert.strictEqual(W.skyline(v).law, 'shape');}
+assert.deepStrictEqual([law({ grain: 0}), law({ grain: 61}), law({ grain: '10'})], ['grain', 'grain', 'grain']);
+for (const d of [1, [1], [[[0]]], [[[9001, 0]]], [[[0, 36000]]], [[[0, -1]]], [Array(145).fill([0, 0])], Array(367).fill([])]) assert.strictEqual(law({ days: d}), 'days', JSON.stringify(d).slice(0, 40));
+for (const l of [1, [ring(0).slice(1)], [ring(-1)], [ring(1000001)], [ring(0.5)]]) assert.strictEqual(law({ lines: l}), 'lines');
+for (const f of [1, [[0, 0, 10000]], [[0, 0, 9989, -1]], [[0, 0, 10011, -1]], [[0, 0, 10000, 0]], [[0, 0, 10000, -2]], [[6000, 6000, 10000, -1]]]) assert.strictEqual(law({ faces: f}), 'faces', JSON.stringify(f));
+for (const h of [1, [[]], [[0], [0, 0]], [[1000001]], [Array(641).fill(0)], Array(641).fill([0])]) assert.strictEqual(sky({ heights: h}), 'heights'); assert.strictEqual(sky({ eyes: [[0, 0]]}), 'eyes'); assert.strictEqual(sky({ units: 0}), 'units'); assert.strictEqual(W.skyline({ heights: [[0, 1000000]], eyes: [[0, 0]], units: 1}).lines[0][9], W.LIMITS.rise);
+assert.deepStrictEqual(W.sun({}), { ok: false, law: 'shape', at: null});
+});
+t('too much to add up is refused, never guessed at', () => { const day = Array(1440).fill([4500, 0]), r = W.sun({ grain: 1, days: Array(366).fill(day), faces: Array(190).fill(UP), lines: []}); assert.strictEqual(r.law, 'work');});
+t('the lists it was handed are not changed', () => { const c = { grain: 60, days: [WINTER], faces: [S], lines: [ring(3)]}, k = { heights: [[0, 9]], eyes: [[0, 0]], units: 8}, was = JSON.stringify([c, k]); W.sun(c); W.skyline(k); assert.strictEqual(JSON.stringify([c, k]), was);});
+t('the caller\'s code never runs', () => { let ran = 0; const o = { days: [], faces: [], lines: []}; Object.defineProperty(o, 'grain', { get() { ran++; return 10;}, enumerable: true}); assert(W.sun(o).law === 'shape' && ran === 0);});
+t('steps are the very ones the skyline walks', () => { const S = W.steps(40), n = 23, H = Array.from({ length: n}, () => Array(n).fill(0)); assert(S.ok && S.ways.length === W.BEARINGS); for (let b = 0; b < W.BEARINGS; b++) { const { dx, dy} = S.ways[b]; assert(dx[0] === 0 && dy[0] === 0); const y = 11 + dy[9], x = 11 + dx[9], G = H.map((r) => r.slice()); G[y][x] = 90; const line = W.skyline({ heights: G, eyes: H, units: 1}).lines[11 * n + 11]; assert(line[b] >= 10000, 'bearing ' + b);} assert.strictEqual(W.steps(0).law, 'long'); assert.strictEqual(W.steps(2561).law, 'long');});
+t('the exports are frozen, the answer is canonical, the README prints the edge and its example is true', () => {
+assert(Object.isFrozen(W) && Object.isFrozen(W.LIMITS) && W.canonical(W.sun({ grain: 60, days: [WINTER], faces: [N], lines: []})) === '{"minutes":[[0]],"ok":true}');
+const doc = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8'), ask = JSON.parse(/echo '([^']+)'/.exec(doc)[1]), say = /# (\{"minutes".*?\}) /.exec(doc)[1]; assert(doc.replace(/\s+/g, ' ').includes(W.EDGE)); assert.strictEqual(W.canonical(W.sun(ask)), say);
+});
+t('the command line: an answer from each verb, a refusal, a usage line', () => {
+const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sunward-')), f = path.join(d, 'c.json'), run = (...a) => cp.spawnSync('node', [FILE,...a], { encoding: 'utf8'});
+fs.writeFileSync(f, JSON.stringify({ grain: 60, days: [[[9000, 0]]], faces: [UP], lines: []})); let r = run('sun', f); assert(r.status === 0 && r.stdout === '{"minutes":[[45]],"ok":true}\n' && r.stderr === ''); r = run('skyline', f); assert(r.status === 3 && r.stdout === '' && JSON.parse(r.stderr).law === 'shape');
+fs.writeFileSync(f, JSON.stringify({ heights: [[0, 8]], eyes: [[0, 0]], units: 8})); r = run('skyline', f); assert(r.status === 0 && JSON.parse(r.stdout).lines[0][9] === 1000); fs.writeFileSync(f, 'x'); assert(JSON.parse(run('sun', f).stderr).law === 'unreadable');
+assert(run().status === 2 && run('sun').status === 2 && run('toString', f).status === 2); r = run('--help'); assert(r.status === 0 && r.stdout.includes(W.EDGE)); fs.rmSync(d, { recursive: true});
+});
+t('in a browser it joins window.ForestGifts', () => { const w = {}; new Function('window', 'module', 'require', fs.readFileSync(FILE, 'utf8').replace(/^#!.*/, ''))(w, undefined, undefined); assert(w.ForestGifts.sunward.sun({ grain: 1, days: [], faces: [], lines: []}).ok);});
+console.log(n + '/' + TOTAL + (process.exitCode? '': ' ok'));
+if (n!== TOTAL) process.exitCode = 1;
+
+Take the whole folder →
+MIT
+JavaScript, zero dependencies, deterministic, whole numbers
 
 ---

@@ -118,7 +118,9 @@ t('the frame law: nothing but the picture grammar, so no prompt, badge, counter,
     refused(P.frame(inject(bad), lot(2, [0, 2]), 's'), 'not-a-picture');
   refused(P.frame(PIC.slice(0, -1), lot(2, [0, 2]), 's'), 'not-a-picture');                     // no final newline
   refused(P.frame(PIC.replace('viewBox="-18 -18 36 34"', 'viewBox="-18 -18 36.5 34"'), lot(2, [0, 2]), 's'), 'not-a-picture');
-  refused(P.frame(PIC.replace('0,-16 8', '0.5,-16 8'), lot(2, [0, 2]), 's'), 'not-a-picture');
+  refused(P.frame(PIC.replace('0,-16 8', '0.505,-16 8'), lot(2, [0, 2]), 's'), 'not-a-picture');
+  refused(P.frame(PIC.replace('0,-16 8', '0.50,-16 8'), lot(2, [0, 2]), 's'), 'not-a-picture');
+  const between = P.frame(PIC.replace('0,-16 8', '0.25,-16 8'), lot(2, [0, 2]), 's'); assert.ok(between.ok && between.svg.includes('0.25,-16 8'));      // a point between two whole ones is kept as it's written
   refused(P.frame(42, lot(2, [0, 2]), 's'), 'not-a-picture');
 });
 t('a picture that does not fit the eye is not this lot\'s: picture-outside-eye, naming the first point', () => {

@@ -3,7 +3,7 @@
 // test_sunward.js — sunward's battery: node test_sunward.js
 'use strict';
 const assert = require('assert'), path = require('path'), fs = require('fs'), os = require('os'), cp = require('child_process');
-const FILE = path.join(__dirname, 'sunward.js'), W = require(FILE), TOTAL = 24;
+const FILE = path.join(__dirname, 'sunward.js'), W = require(FILE), TOTAL = 25;
 let n = 0; const t = (name, f) => { try { f(); n++; } catch (e) { console.log('FAIL ' + name + ': ' + e.message); process.exitCode = 1; } };
 const UP = [0, 0, 10000, -1], S = [0, -10000, 0, -1], N = [0, 10000, 0, -1], E = [10000, 0, 0, -1], WEST = [-10000, 0, 0, -1];
 const tilt = (deg, az, line) => { const a = deg * Math.PI / 180, b = az * Math.PI / 180; return [Math.sin(a) * Math.sin(b), Math.sin(a) * Math.cos(b), Math.cos(a)].map((x) => Math.round(x * 10000)).concat(line === undefined ? -1 : line); };
@@ -45,12 +45,13 @@ t('each broken law by its name', () => {
   for (const d of [1, [1], [[[0]]], [[[9001, 0]]], [[[0, 36000]]], [[[0, -1]]], [Array(145).fill([0, 0])], Array(367).fill([])]) assert.strictEqual(law({ days: d }), 'days', JSON.stringify(d).slice(0, 40));
   for (const l of [1, [ring(0).slice(1)], [ring(-1)], [ring(1000001)], [ring(0.5)]]) assert.strictEqual(law({ lines: l }), 'lines');
   for (const f of [1, [[0, 0, 10000]], [[0, 0, 9989, -1]], [[0, 0, 10011, -1]], [[0, 0, 10000, 0]], [[0, 0, 10000, -2]], [[6000, 6000, 10000, -1]]]) assert.strictEqual(law({ faces: f }), 'faces', JSON.stringify(f));
-  for (const h of [1, [[]], [[0], [0, 0]], [[1000001]], [Array(129).fill(0)], Array(129).fill([0])]) assert.strictEqual(sky({ heights: h }), 'heights'); assert.strictEqual(sky({ eyes: [[0, 0]] }), 'eyes'); assert.strictEqual(sky({ units: 0 }), 'units'); assert.strictEqual(W.skyline({ heights: [[0, 1000000]], eyes: [[0, 0]], units: 1 }).lines[0][9], W.LIMITS.rise);
+  for (const h of [1, [[]], [[0], [0, 0]], [[1000001]], [Array(641).fill(0)], Array(641).fill([0])]) assert.strictEqual(sky({ heights: h }), 'heights'); assert.strictEqual(sky({ eyes: [[0, 0]] }), 'eyes'); assert.strictEqual(sky({ units: 0 }), 'units'); assert.strictEqual(W.skyline({ heights: [[0, 1000000]], eyes: [[0, 0]], units: 1 }).lines[0][9], W.LIMITS.rise);
   assert.deepStrictEqual(W.sun({}), { ok: false, law: 'shape', at: null });
 });
 t('too much to add up is refused, never guessed at', () => { const day = Array(1440).fill([4500, 0]), r = W.sun({ grain: 1, days: Array(366).fill(day), faces: Array(190).fill(UP), lines: [] }); assert.strictEqual(r.law, 'work'); });
 t('the lists it was handed are not changed', () => { const c = { grain: 60, days: [WINTER], faces: [S], lines: [ring(3)] }, k = { heights: [[0, 9]], eyes: [[0, 0]], units: 8 }, was = JSON.stringify([c, k]); W.sun(c); W.skyline(k); assert.strictEqual(JSON.stringify([c, k]), was); });
 t('the caller\'s code never runs', () => { let ran = 0; const o = { days: [], faces: [], lines: [] }; Object.defineProperty(o, 'grain', { get() { ran++; return 10; }, enumerable: true }); assert(W.sun(o).law === 'shape' && ran === 0); });
+t('steps are the very ones the skyline walks', () => { const S = W.steps(40), n = 23, H = Array.from({ length: n }, () => Array(n).fill(0)); assert(S.ok && S.ways.length === W.BEARINGS); for (let b = 0; b < W.BEARINGS; b++) { const { dx, dy } = S.ways[b]; assert(dx[0] === 0 && dy[0] === 0); const y = 11 + dy[9], x = 11 + dx[9], G = H.map((r) => r.slice()); G[y][x] = 90; const line = W.skyline({ heights: G, eyes: H, units: 1 }).lines[11 * n + 11]; assert(line[b] >= 10000, 'bearing ' + b); } assert.strictEqual(W.steps(0).law, 'long'); assert.strictEqual(W.steps(2561).law, 'long'); });
 t('the exports are frozen, the answer is canonical, the README prints the edge and its example is true', () => {
   assert(Object.isFrozen(W) && Object.isFrozen(W.LIMITS) && W.canonical(W.sun({ grain: 60, days: [WINTER], faces: [N], lines: [] })) === '{"minutes":[[0]],"ok":true}');
   const doc = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8'), ask = JSON.parse(/echo '([^']+)'/.exec(doc)[1]), say = /# (\{"minutes".*?\}) /.exec(doc)[1]; assert(doc.replace(/\s+/g, ' ').includes(W.EDGE)); assert.strictEqual(W.canonical(W.sun(ask)), say);

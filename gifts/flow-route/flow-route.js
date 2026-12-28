@@ -304,7 +304,7 @@ class Router {
     this.rotor = new Rotor();
     this.out = 0; this.keep = keepTrace; this.ticks = 0; this.trace = []; this.merges = [];
     this.arrivals = []; this.emitted = []; this.crossed = new Map();
-    this.replaying = false; this.start = new Map();
+    this.replaying = false; this.start = new Map(); this.plain = false; this.ticksTold = true;
     this.endsMemo = new Map(); this.nextMemo = new Map(); this.spillMemo = new Map();
   }
 
@@ -471,7 +471,45 @@ class Router {
     };
   }
 
+  // the same pour with nobody asking where each drop set out from. A tie deals out whole units round and round from its pointer, so all of a square's water dealt at once lands where it does origin by origin: only the trace and
+  // the count of transfers can tell. One number waits at a square in place of a list of every square above it, which is most of a big pour's time
+  // The highest thing waiting goes first, square or lake (a lake stands at its rim), in the settle and the replay alike: so a lake has all its water before it spills, and isn't filled and spilled again for each stream that finds it. Any order
+  // gives the same answer (AGENTS.md, 3 and 5); a caller's own `order` is still kept to. On 320 by 320 squares of hills that's 0.75 million turns in place of 5.3
+  runPlain(water) {
+    if (!this.replaying) this.rotor = this.carriedIn();
+    const land = this.land, owner = this.owner, C = land.cols, n = land.n, waits = new Float64Array(n), deps = new Map(), ran = new Float64Array(n), into = new Map(), at = this.order, up = !!at, zs = land.zs;
+    const first = at ? (a, b) => (at.get(a) || 0) - (at.get(b) || 0) || (up ? zs[a] - zs[b] : zs[b] - zs[a]) || a - b : up ? (a, b) => zs[a] - zs[b] || a - b : (a, b) => zs[b] - zs[a] || a - b, cells = new Heap(first), lakes = new Heap((a, b) => b[0] - a[0] || a[1] - b[1]);
+    const rim = (x) => { const d = up ? null : this.dep.get(x); return d ? d.spillZ : 0; };
+    const cell = (x, v) => { if (v > 0) { if (waits[x] === 0) cells.push(x); waits[x] += v; } }, dep = (x, v) => { if (v > 0) { if (!deps.has(x)) lakes.push([rim(x), x]); deps.set(x, (deps.get(x) || 0) + v); } };
+    const comes = (did, x, v) => { let m = into.get(did); if (!m) into.set(did, m = new Map()); m.set(x, (m.get(x) || 0) + v); dep(did, v); };
+    for (let c = 0; c < n; c++) cell(c, water[Math.floor(c / C)][c % C]);
+    while (cells.size || lakes.size) {
+      if (cells.size && (up || !lakes.size || zs[cells.top()] >= lakes.top()[0])) {
+        const x = cells.pop(), v = waits[x]; waits[x] = 0;
+        if (land.onEdge(x)) { ran[x] += v; this.out += v; }
+        else if (owner.has(x)) comes(this.live(owner.get(x)), x, v);
+        else { const ws = ways(land, x); ran[x] += v; if (ws.length === 1) cell(ws[0], v); else for (const [w, k] of deal(this.rotor, cellKey(x, ws), { c: x, ws }, ws, v)) cell(w, k); }
+        continue;
+      }
+      const x = lakes.pop()[1], v = deps.get(x); deps.delete(x);
+      if (!this.dep.has(x)) { dep(this.live(x), v); continue; }
+      const d = this.dep.get(x); d.stock += v; if (d.stock <= d.cap) continue;
+      const excess = d.stock - d.cap; d.stock = d.cap; const ring = this.trapped(x); if (ring && this.replaying) fail('water trapped on the replay through the settled network');
+      if (ring) { dep(this.merge(ring), excess); continue; }
+      d.passed += excess;
+      for (const [s, k] of deal(this.rotor, depKey(x), { dep: x }, d.spills, excess)) {
+        this.emitted.push([x, s, k]);
+        if (land.onEdge(s)) { ran[s] += k; this.out += k; }
+        else if (owner.has(s)) comes(this.live(owner.get(s)), s, k);
+        else { const ws = this.spillWays(d, s); ran[s] += k; if (ws.length === 1) cell(ws[0], k); else for (const [w, m] of deal(this.rotor, cellKey(s, ws), { c: s, ws }, ws, k)) cell(w, m); }
+      }
+    }
+    for (let c = 0; c < n; c++) if (ran[c]) this.crossed.set(c, ran[c]);
+    for (const [did, m] of into) for (const [x, v] of m) this.arrivals.push([did, x, v]);
+  }
+
   run(water) {
+    if (this.plain) return this.runPlain(water);
     if (!this.replaying) this.rotor = this.carriedIn();
     const pending = new Map(), heap = new Heap(this.nodeCmp());
     const land = this.land, owner = this.owner, crossed = this.crossed, C = land.cols;
@@ -666,6 +704,7 @@ class Router {
       if (fill - spill !== held || gone !== this.out) fail('the trace does not balance');
     }
     const res = { router: 'flow-route', version: VERSION, water_in: total, out: this.out, lakes, depth, ticks: this.ticks };
+    if (!this.ticksTold) delete res.ticks;
     if (passing) res.passing = this.passing(levelAt);
     if (this.keep) {
       res.trace = this.trace;
@@ -683,10 +722,14 @@ function settle(heights, water, opts) {
   validate(heights, water);
   const passing = opts.passing === undefined ? true : opts.passing;
   if (typeof passing !== 'boolean') throw new CaseError('passing is True or False, not ' + JSON.stringify(passing));
+  const ticks = opts.ticks === undefined ? true : opts.ticks;      // false: the count of transfers is left out, and nobody follows each drop from where it fell
+  if (typeof ticks !== 'boolean') throw new CaseError('ticks is True or False, not ' + JSON.stringify(ticks));
   const outlets = outletsOf(heights, opts.outlets), nb = neighboursOf(opts.neighbours);
   const C = heights[0].length;
   const order = opts.order ? opts.order.map((c) => c[0] * C + c[1]) : null;
   const r = new Router(heights, !!opts.trace, order, outlets, nb);
+  r.plain = !ticks && !passing && !opts.trace;             // the passing water crosses a flat lake arrival by arrival, from one pointer, so it needs them in their order
+  r.ticksTold = ticks;
   const pointers = opts.pointers;
   if (pointers !== undefined && pointers !== null) {
     for (const [name, p] of Object.entries(pointers)) {
@@ -721,6 +764,7 @@ function reading(heights, storm, covers, opts) {
   const pour = isArr(storm) ? storm : heights.map((row) => row.map(() => storm));
   validate(heights, pour);                               // v8: one depth or a grid, it is water like any other
   const r = new Router(heights, false, null, outletsOf(heights, opts.outlets), 4);
+  r.plain = true;                                        // the reading never says how many transfers there were
   r.run(pour.map((row) => row.slice()));
   for (;;) {                                             // exactly-full rings the settle left apart: merge them
     let ring = null;

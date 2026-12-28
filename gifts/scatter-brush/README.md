@@ -13,6 +13,10 @@ On the Plat the land arrives with a history, and you can add to it. scatter-brus
 Every random choice is the cell's own draw: FNV-1a 32 of `"<salt>:<seed>:<row>:<column>"`. Two lots that share a cell
 agree about it.
 
+**Picking, not placing.** `draw` is good for choosing: this kind or that, yes or no. Two cells side by side come out with nearly
+the same big number, though, so if you turn it into a position your things stand in rows. Stir it first (two rounds of
+`h = imul(h ^ h >>> 16, 0x45d9f3b)`, then `h ^ h >>> 16`), or place with `keyed-stream`.
+
 ```
 node scatter-brush.js brush case.json      # {"seed": 42, "side": 64, "stroke": [[r, c], ...], "density": 300, "avoid": [...]}
 node scatter-brush.js erratics case.json   # {"seed": 42, "side": 64, "count": 5}

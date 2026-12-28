@@ -124,14 +124,16 @@ function levelOf(n, unit, alt, az) {
 /* >>> gift-block iso-picture · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* iso-picture: the grammar of iso-sink's picture, read strictly (lifted from plat-camera's readSvg, S01.1135, owed
    plat-camera-adopts-iso-picture). A picture is one header line with a whole-number viewBox whose width and height
-   equal the header's own, then <g data-cell="r,c"> groups holding <polygon points="x,y ..." fill="#rrggbb"/> lines
-   with whole-number points, then </svg> and one newline. Nothing else is a picture: no text, image, script, link,
+   equal the header's own, then <g data-cell="r,c"> groups holding <polygon points="x,y ..." fill="#rrggbb"/> lines,
+   each point a whole number or one with a hundredth at most and no zero on its end (27 Dec 2026: what lies on a slope
+   meets its neighbour between two whole ones), then </svg> and one newline. Nothing else is a picture: no text, image, script, link,
    sound, animation or foreign object can be carried by one, so a frame that reads here carries no prompt, badge,
    counter, modal or sound cue. ipRead(text) -> {vx, vy, vw, vh, polys: [{pts, rgb}], body: [lines after the header]}
    or null; ipHead(vx, vy, vw, vh) -> the one header line for that viewBox. Every identifier is prefixed (IP_, ip).
    Tenants: porch (the first), plat-camera (S01.1135, its own reader stamped back). */
 const IP_HEAD = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="(-?\d+) (-?\d+) (\d+) (\d+)" width="(\d+)" height="(\d+)" shape-rendering="crispEdges">$/;
 const IP_POLY = /^<polygon points="([^"]+)" fill="#([0-9a-f]{6})"\/>$/;
+const IP_POINT = /^-?\d+(?:\.\d?[1-9])?$/;
 const IP_GROUP = /^<g data-cell="\d+,\d+">$/;
 function ipRead(text) {
   if (typeof text !== 'string' || !text.endsWith('</svg>\n')) return null;
@@ -149,9 +151,9 @@ function ipRead(text) {
     const m = IP_POLY.exec(line);
     if (!m || !open) return null;
     const pts = m[1].split(' ').map((p) => p.split(','));
-    if (pts.length < 3 || pts.some((p) => p.length !== 2 || !p.every((x) => /^-?\d+$/.test(x)))) return null;
+    if (pts.length < 3 || pts.some((p) => p.length !== 2 || !p.every((x) => IP_POINT.test(x)))) return null;
     const P = pts.map((p) => [Number(p[0]), Number(p[1])]);
-    if (P.some((p) => !p.every(Number.isSafeInteger))) return null;
+    if (P.some((p) => !p.every((v) => Number.isSafeInteger(Number.isInteger(v) ? v : Math.round(v * 100))))) return null;
     polys.push({ pts: P, rgb: [0, 2, 4].map((i) => parseInt(m[2].slice(i, i + 2), 16)) });
   }
   if (open) return null;

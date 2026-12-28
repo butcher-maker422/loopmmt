@@ -535,6 +535,29 @@ class PassingLeftOut(unittest.TestCase):
                 R.settle([[1, 1], [1, 1]], [[0, 0], [0, 0]], passing=bad)
 
 
+class TicksLeftOut(unittest.TestCase):
+    """`ticks=False`: a caller that doesn't read the count of transfers says so. Left out, every other field is the
+    same bytes, and with `passing=False` the JavaScript twin takes its plain pour (held to this file by plumb/conform_js.py)."""
+
+    def test_without_ticks_every_other_field_is_the_same_bytes_over_seeded_grids(self):
+        rng = random.Random(2027)
+        for _ in range(200):
+            rows, cols = rng.randint(2, 7), rng.randint(2, 7)
+            h = [[rng.randint(0, 9) for _ in range(cols)] for _ in range(rows)]
+            w = [[rng.choice((0, 0, 1, 3, 12)) for _ in range(cols)] for _ in range(rows)]
+            for kw in ({}, {"trace": True}, {"passing": False, "pointers": {}}):
+                full, lean = R.settle(h, w, **kw), R.settle(h, w, ticks=False, **kw)
+                self.assertIn("ticks", full)
+                self.assertNotIn("ticks", lean)
+                full.pop("ticks")
+                self.assertEqual(R.canonical(lean), R.canonical(full), (h, w, kw))
+
+    def test_ticks_is_true_or_false(self):
+        for bad in (0, 1, None, "no"):
+            with self.assertRaises(R.CaseError, msg=repr(bad)):
+                R.settle([[1, 1], [1, 1]], [[0, 0], [0, 0]], ticks=bad)
+
+
 class SpeedPath(unittest.TestCase):
     """S18.0926 (owed dikw-drainage-fast-path): the settle takes its cells high to low, keeps its depressions in id
     order, and remembers a cell's ways, a spill cell's ways out of its depression, and trapped()'s reach between

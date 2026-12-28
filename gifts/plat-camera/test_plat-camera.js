@@ -118,7 +118,8 @@ t('refused: a coordinate pair inside the weather words', () => {
 t('refused: bg not lowercase #rrggbb', () => { assert.deepStrictEqual(C.shoot(SVG, STAMP, { bg: '#FFFFFF' }), { ok: false, reason: 'bg-bad' }); });
 for (const [name, svg] of [
   ['an attribute iso-sink never writes', SVG.replace('<polygon', '<polygon class="x"')],
-  ['a fractional point', SVG.replace('points="0,0', 'points="0.5,0')],
+  ['a point past a hundredth', SVG.replace('points="0,0', 'points="0.505,0')],
+  ['a hundredth with a zero on its end', SVG.replace('points="0,0', 'points="0.50,0')],
   ['an uppercase colour', SVG.replace('#6f9a4f', '#6F9A4F')],
   ['a polygon outside a group', SVG.replace('<g data-cell="0,0">\n', '')],
   ['a truncated file', SVG.slice(0, -7)],
@@ -280,6 +281,18 @@ t('read 1 #5: every shape rule before the content rule', () => {
   assert.strictEqual(C.checkStamp(Object.assign(clone(S1), { eye: null, weather: 'at 45.0,-69.0' })), 'stamp-bad');
 });
 
+t('a shape whose points lie between whole ones covers exactly the pixels whose middles are inside it, at any scale', () => {
+  // the same shape a hundred times as big in whole points, read at every hundredth pixel's middle by the old rule: counted here by hand in BigInt
+  const P = [[-2.25, 0.5], [9.07, 4.31], [9.07, 5.44], [-2.25, 1.75]], svg = (pts) => SVG.split('\n')[0].replace('viewBox="-10 -2 20 20"', 'viewBox="-3 -2 14 11"').replace('width="20" height="20"', 'width="14" height="11"') + '\n<g data-cell="0,0">\n<polygon points="' + pts + '" fill="#ff0000"/>\n</g>\n</svg>\n';
+  for (const scale of [1, 2, 5]) {
+    const st = clone(STAMP); st.eye.scale = scale; const d = C.develop(svg(P.map((p) => p.join(',')).join(' ')), st); assert.ok(d.ok, d.reason); let reds = 0;
+    const Q = P.map(([x, y]) => [BigInt(Math.round((x + 3) * 200)) * BigInt(scale), BigInt(Math.round((y + 2) * 200)) * BigInt(scale)]);
+    for (let j = 0; j < d.H; j++) for (let i = 0; i < d.W; i++) { const cx = BigInt(2 * i + 1) * 100n, cy = BigInt(2 * j + 1) * 100n; let n = 0;
+      for (let k = 0; k < 4; k++) { const [x1, y1] = Q[k], [x2, y2] = Q[(k + 1) % 4]; if ((y1 <= cy) === (y2 <= cy)) continue; const num = x1 * (y2 - y1) + (cy - y1) * (x2 - x1), den = y2 - y1; if (den > 0n ? num > cx * den : num < cx * den) n++; }
+      const at = (j * d.W + i) * 3; assert.strictEqual(d.px[at + 1], n % 2 ? 0 : 255, scale + ' ' + i + ',' + j); reds += n % 2; }
+    assert.ok(reds > 5, 'nothing painted');
+  }
+});
 fs.rmSync(tmp, { recursive: true, force: true });
 process.stdout.write(`${pass}/${pass + fail} passed\n`);
 process.exitCode = fail ? 1 : 0;

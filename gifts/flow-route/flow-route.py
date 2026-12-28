@@ -796,7 +796,7 @@ def _neighbours(neighbours):
     return neighbours
 
 
-def settle(heights, water, trace=False, order=None, pointers=None, outlets=None, passing=True, neighbours=None):
+def settle(heights, water, trace=False, order=None, pointers=None, outlets=None, passing=True, neighbours=None, ticks=True):
     """-> the settled state (plain JSON types). With trace=True, also every transfer in order and every merge.
     `order` (depression ids) is for the battery's order-independence check; the answer must not depend on it.
     `pointers` (v3) carries the tie pointers in from the last lot-day; the answer then carries them out (`pointers`),
@@ -805,10 +805,14 @@ def settle(heights, water, trace=False, order=None, pointers=None, outlets=None,
     with []) the answer is v3's.
     `neighbours` (v5) is 4 or 8, as water-oracle Plumb v6; without it (or with 4) the answer is v4's.
     `passing=False` leaves the passing water out of the answer and never computes it, for a caller that reads only
-    the lakes, the trace or `out` (it is most of a big pour's time); every other field is the same bytes."""
+    the lakes, the trace or `out` (it is most of a big pour's time); every other field is the same bytes.
+    `ticks=False` leaves out the count of transfers, and every other field is the same bytes. With `passing=False` and no
+    trace, the JavaScript twin then never follows each drop from where it fell, which is most of what's left."""
     validate(heights, water)
     if type(passing) is not bool:                     # 0 and 1 compare equal to False and True: the type decides
         raise CaseError(f"passing is True or False, not {passing!r}")
+    if type(ticks) is not bool:
+        raise CaseError(f"ticks is True or False, not {ticks!r}")
     r = Router(heights, trace, order, _outlets(heights, outlets), _neighbours(neighbours))
     if pointers is not None:
         for name, p in pointers.items():
@@ -818,6 +822,8 @@ def settle(heights, water, trace=False, order=None, pointers=None, outlets=None,
     r.run(water)
     r.replay(water)
     res = r.answer(sum(map(sum, water)), passing)
+    if not ticks:
+        del res["ticks"]
     if pointers is not None:
         res["pointers"] = r.carried_out()
     return res

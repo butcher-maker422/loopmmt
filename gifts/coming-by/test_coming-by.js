@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_coming-by.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./coming-by.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok    ' + s); } catch (e) { bad++; console.log('FAIL  ' + s + '\n      ' + String(e.message).slice(0, 300)); } };
+
+const moose = { range: 10, density: 0.8, together: 1 }, base = { side: 8, km2: 0.01, one: moose, boost: 20, stay: 600, key: 7, visits: 400 };
+t('somebody passes through only when they roam farther than the map', () => { assert.strictEqual(G.passes(moose, 0.01), true); assert.strictEqual(G.passes(moose, 40), false); assert.deepStrictEqual(G.at(Object.assign({}, base, { km2: 40, boost: 1 })).visits, []); });
+t('over a long time they’re here as often as there are of them', () => { const r = G.at(base), last = r.visits[r.visits.length - 1].until, here = r.visits.reduce((n, v) => n + v.until - v.from, 0); near(r.share, 0.16); near(here / last, 0.16, 0.01); });
+t('there’s never more than one all of the time', () => { assert.strictEqual(G.share(moose, 5, 1), 1); assert.strictEqual(G.away(1, 600), 1); });
+t('one there’s none of never comes', () => { const r = G.at(Object.assign({}, base, { boost: 0 })); assert.strictEqual(r.gap, null); assert.deepStrictEqual(r.visits, []); });
+t('no two visits have to be alike, and each is within three in ten', () => { const long = G.at(base).visits.map((v) => v.until - v.from); assert(new Set(long).size > 40); assert(Math.min(...long) >= 420 && Math.max(...long) <= 780); });
+t('the same key gives the same visits and another key gives others', () => { assert.deepStrictEqual(G.at(base), G.at(base)); assert.notDeepStrictEqual(G.at(base).visits[0], G.at(Object.assign({}, base, { key: 8 })).visits[0]); });
+t('nobody comes in over a shut side or through a wall, and they go out across from where they came', () => { const closed = [0, 1, 2, 3, 15, 23], r = G.at(Object.assign({}, base, { closed, shut: 's' })), ok = { n: (c) => c < 8, e: (c) => c % 8 === 7, w: (c) => c % 8 === 0 }; for (const v of r.visits) { for (const d of [v.in, v.out]) { assert(ok[d.side](d.cell)); assert(!closed.includes(d.cell)); } assert.notStrictEqual(v.in.side, v.out.side); if (v.in.side !== 'n') assert.strictEqual(v.out.side, v.in.side === 'e' ? 'w' : 'e'); } assert(new Set(r.visits.map((v) => v.in.side)).size === 3); });
+t('a map with one way in is the way out too, and one with none has no visitors', () => { const v = G.at({ side: 3, closed: [0, 1, 2, 3, 5, 6, 8], shut: 'n', km2: 0.01, one: moose, boost: 20, stay: 5, key: 1, visits: 2 }).visits; assert.deepStrictEqual(v.map((x) => [x.in, x.out]), [[{ side: 's', cell: 7 }, { side: 's', cell: 7 }], [{ side: 's', cell: 7 }, { side: 's', cell: 7 }]]); assert.deepStrictEqual(G.at(Object.assign({}, base, { side: 1, closed: [0] })).visits, []); });
+t('a case is refused by name', () => { for (const [c, law] of [[null, 'case'], [{}, 'map'], [Object.assign({}, base, { shut: 'up' }), 'map'], [Object.assign({}, base, { km2: 0 }), 'land'], [Object.assign({}, base, { one: { range: 1 } }), 'one'], [Object.assign({}, base, { boost: -1 }), 'boost'], [Object.assign({}, base, { stay: 0 }), 'visits'], [Object.assign({}, base, { visits: 100001 }), 'too-many']]) assert.strictEqual(G.at(c).law, law); });
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'coming-by')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'coming-by.js'), ...a], { encoding: 'utf8' });
+  const good = {"side": 8, "closed": [0, 1, 2], "shut": "s", "km2": 0.01, "one": {"range": 10, "density": 0.8, "together": 1}, "boost": 20, "stay": 600, "key": 7, "visits": 3}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+  fs.writeFileSync(f, '{"side": 8, "km2": 0, "one": {"range": 10, "density": 1, "together": 1}, "stay": 600, "key": 7, "visits": 1}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'land']);
+  fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader', () => { const w = {}; require('vm').runInNewContext(require('fs').readFileSync(require('path').join(__dirname, 'coming-by.js'), 'utf8').replace(/^#!.*/, ''), { window: w }); assert.strictEqual(typeof w.ForestGifts['coming-by'].passes, typeof G.passes); });
+console.log(bad ? bad + ' failed' : 'coming-by: all hold'); process.exit(bad ? 1 : 0);
