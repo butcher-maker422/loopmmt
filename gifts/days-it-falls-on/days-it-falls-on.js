@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'days-it-falls-on reads repeats by the day, week, month and year; it does NOT do ones by the hour, by the week of the year or by the day of the year, and it says so instead of guessing.';
 const HELP = 'days-it-falls-on' + ' ' + VERSION + ' — every day a repeating event falls on, and the exact moment each one starts, right through the clocks changing.' + '\n\n  node days-it-falls-on.js at CASE.json\n\nCASE   ' + '{"starts": "2026-01-13T09:00", "rule": "FREQ=MONTHLY;BYDAY=2TU", "zone": "America/New_York" or left out, "most": 1 to 1000}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -87,3 +88,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, ruleOf, daysOf, moment, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['days-it-falls-on'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

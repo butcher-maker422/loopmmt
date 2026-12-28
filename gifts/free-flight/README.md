@@ -21,6 +21,9 @@ ill.
 
 It works in meters, seconds and radians. A key can be true, or a share from 0 to 1 for a stick pushed part way.
 
+To zoom, `closer(eye, spot, by)`, where `by` is **how much of the distance is left**: 0.8 is nearer, 1 stays put and 1.25 is
+farther. It isn't a step toward the spot, so nought lands on it and anything under nought goes through.
+
 **What it won't do.** Free-flight says where an eye goes; it does NOT read a key, a mouse or a clock, draw anything, or know what it's flying over beyond how high the floor is.
 
 From a terminal: `node free-flight.js --selftest`.

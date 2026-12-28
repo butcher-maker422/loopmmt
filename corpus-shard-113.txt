@@ -1,1511 +1,1389 @@
-# Loop MMT — corpus shard 113/131
+# Loop MMT — corpus shard 113/133
 
-> Bundle 113 of 131 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 113 of 133 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 4 (/gifts/scrub/, /gifts/seance/, /gifts/search/, /gifts/seed-terrain/)
-
----
-
-# Scrub — a Loop MMT gift
-https://loopmmt.com/gifts/scrub/
-[coverage: optional · branch: gifts]
-
-Catch a Secret Before It Ships filter ← all gifts
-
-Scrub
-
-scrub reads text and finds the things that should never have been in it — a GitHub token, an AWS key, a PEM private-key block, a Slack token, a JWT, a password in a URL — by matching them on SHAPE, not luck. It can report them (masked preview, never the value), redact them (a fixed per-kind placeholder, idempotent), or refuse — a non-zero exit the moment a known secret shape appears, so it drops straight into a pre-commit hook or a CI gate. A single line opts out with an explicit, line-scoped scrub-allow marker; you cannot silence it globally. Zero dependencies, deterministic, runs identically in Node or a browser, and never echoes a secret it found.
-
-The honest edge
-
-scrub matches KNOWN secret shapes. A clean result means no known shape was found here — it is NOT proof the text is secret-free: a novel token format, a secret split across lines, or a home-rolled scheme passes clean. It is a smoke alarm, not a vault — a hit is real, a clean scan is the absence of a known shape, never a certificate. Because it matches shapes it also flags EXAMPLE secrets (a documented token, its own fixtures) — the honest ceiling working, not a bug; vouch for a line you know is safe with scrub-allow.
-
-Run it
-
-node scrub.js --check FILE # exit 1 if any known secret shape is present, 0 if clean (the gate)
-test_scrub.js (16 assertions) + --selftest (45 checks: every shape live against its own fixtures, golden known-bad/known-clean corpus (a generated key among the clean), one finding per token, no-echo, scrub idempotence, scrub-allow carve-out, determinism; every declared check proven to have run)
-Node / browser, no dependencies
-
-The code — every file that ships
-
-scrub.js 356 lines on GitHub →
-#!/usr/bin/env node
-/* SPDX-License-Identifier: MIT */
-/* scrub.js — catch a secret before it ships, from SHAPES not luck.
-*
-* A tiny, dependency-free scanner that reads text and finds the things that
-* should never have been in it: a GitHub token, an AWS key, a PEM private-key
-* block, a Slack token, a JWT, a bearer password in a URL. It can REPORT them
-* (scan), REPLACE them with a fixed placeholder (scrub), or REFUSE (check —
-* a non-zero exit if any secret is present, so it drops into a pre-commit hook
-* or a CI gate). Runs identically in Node and in a browser (no DOM, no deps).
-*
-* text ──▶ scan(text) ──▶ [ {kind, line, col, preview},...]
-* text ──▶ scrub(text) ──▶ text with every secret span replaced
-* text ──▶ check(text) ──▶ true iff a secret was found (the gate)
-*
-* WHY SHAPES, AND THE LINE IT WILL NOT CROSS (the honest ceiling — printed).
-* Secrets are matched by SHAPE: a github_pat_ prefix, an AKIA… access-key id,
-* a -----BEGIN … PRIVATE KEY----- header, the three-part dot form of a JWT.
-* A shape catches the known, published forms cheaply and deterministically.
-* It does NOT — and this is stated on the tool itself, every run — prove the
-* text is secret-free. A novel token format, a secret split across lines, a
-* home-rolled scheme, or a value with no distinguishing shape will pass clean.
-* scrub is a SMOKE ALARM, not a vault: a hit is real; a clean scan is the
-* absence of a known shape, never a certificate. (This is the same honesty the
-* `grain` gift prints as "a smell, not a proof" and `plumb` as "evidence
-* exists, not evidence correct".) Treat a clean result as "no KNOWN secret
-* shape found here", and keep your other controls.
-*
-* TWO STRUCTURAL PROMISES (so the tool cannot betray its own purpose):
-* 1. It never echoes a secret. A finding carries the secret's KIND, its line
-* and column, and a masked PREVIEW (first few chars + …) — never the value.
-* scrub() replaces the whole matched span; the redaction cannot leak what
-* it redacted. A secret-scanner that printed the secret to warn you about
-* it would be broken.
-* 2. scrub() is idempotent and pure: scrub(scrub(t)) === scrub(t), and the
-* output of scrub() always passes check() clean (no secret survives).
-* --selftest proves both.
-*
-* THE ALLOW MARKER (the carve-out, kept honest). A single line may opt out by
-* carrying the marker `scrub-allow` (in a comment, anywhere on the line). That
-* line is skipped — for a README that documents a token shape, or a test
-* fixture that must contain a planted example. The carve-out is LINE-scoped and
-* EXPLICIT: you cannot silence the scanner globally, only annotate the one line
-* you vouched for. (Stripped from the band-gate's `band-allow` convention.)
-*/
-
-'use strict';
-
-/* The closed set of secret SHAPES. Each: a stable `kind`, a `re` (global,
-* applied per line), and whether it is `heuristic` (higher false-positive rate —
-* a generic "secret-looking assignment", a bare 40-hex that is as often a git
-* commit id, a URL whose password may be a ${PLACEHOLDER}). The list is
-* documented, not open: a shape a real secret needs and this set lacks is a gap
-* to name in the printed ceiling, not a reason to pretend coverage.
-*
-* The block below is RENDERED from a shape register (one list of what a secret
-* looks like, shared with the scanners that guard Loop's own repository), so the
-* gift and those scanners cannot drift apart. Each kind's `re` is the union of
-* every definition registered for it. FIXTURES are fake examples, kept split
-* into parts so this file's own bytes carry no secret shape. */
-/* >>> SHAPES rendered from the shape register. Do not hand-edit: the register is
-* re-rendered into this block. Each kind's re is the union of every definition registered for it.
-* FIXTURES are fake examples, split into parts and joined at run time. */
-var SHAPES = [
-{ kind: "github-pat", heuristic: false, re: new RegExp("(?:github_pat_[A-Za-z0-9_]{20,})|(?:\\bgithub_pat_[A-Za-z0-9_]{20,}\\b)", "g")},
-{ kind: "github-token", heuristic: false, re: new RegExp("(?:\\bghp_[A-Za-z0-9]{30,})|(?:\\bgh[ous]_[A-Za-z0-9]{30,})|(?:\\bgh[posru]_[A-Za-z0-9]{36,}\\b)|(?:\\bgh[posu]_[A-Za-z0-9]{20,})", "g")},
-{ kind: "gitlab-pat", heuristic: false, re: new RegExp("\\bglpat-[A-Za-z0-9_\\-]{20,}", "g")},
-{ kind: "aws-access-key-id", heuristic: false, re: new RegExp("\\bAKIA[0-9A-Z]{16}\\b", "g")},
-{ kind: "google-api-key", heuristic: false, re: new RegExp("\\bAIza[0-9A-Za-z_\\-]{35}\\b", "g")},
-{ kind: "slack-token", heuristic: false, re: new RegExp("(?:\\bxox[baprs]-[A-Za-z0-9-]{10,})|(?:\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b)", "g")},
-{ kind: "stripe-key", heuristic: false, re: new RegExp("\\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\\b", "g")},
-{ kind: "openai-key", heuristic: false, re: new RegExp("\\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\\b", "g")},
-{ kind: "jwt", heuristic: false, re: new RegExp("\\beyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\b", "g")},
-{ kind: "private-key-block", heuristic: false, re: new RegExp("(?:-----BEGIN [A-Z]*PRIVATE KEY-----)|(?:-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED)?PRIVATE KEY-----)", "g")},
-{ kind: "basic-auth-url", heuristic: true, re: new RegExp("\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s:@]+@", "g")},
-{ kind: "assigned-hex-40", heuristic: false, re: new RegExp("(?:TOKEN|PAT|SECRET)\\s*[:=]\\s*[0-9a-f]{40}\\b", "g")},
-{ kind: "hex-40-token", heuristic: true, re: new RegExp("\\b[0-9a-f]{40}\\b", "g")},
-{ kind: "secret-assignment", heuristic: true, re: new RegExp("\\b(?:secret|token|api[_-]?key|access[_-]?key|password|passwd|pwd|auth)\\b\\s*[:=]\\s*(?:['\\\"][A-Za-z0-9/+_.=-]{16,}|[A-Za-z0-9/+_.=-]{16,}(?![A-Za-z0-9/+_.=-]|\\s*\\())", "gi")},
-{ kind: "basic-auth-url-literal", heuristic: false, re: new RegExp("\\b[a-z][a-z0-9+.-]*://[^/\\s:@$%{}<>\\[\\]()*\\\\'\"`]+:[^/\\s:@$%{}<>\\[\\]()*\\\\'\"`]+@", "g")},
-];
-var FIXTURES = [
-["github-pat", ["github", "_pat_", "AAAAAAAAAAAA", "BBBBBBBBBBBBBB"]],
-["github-token", ["gh", "p_", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAA"]],
-["github-token", ["gh", "s_", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "AAAA"]],
-["gitlab-pat", ["glp", "at-", "AAAAAAAAAAAA", "CCCCCCCC"]],
-["aws-access-key-id", ["AK", "IA", "EXAMPLE", "000000000"]],
-["google-api-key", ["AI", "za", "Sy", "AAAAAAAAAAAA", "AAAAAAAAAAAA", "CCCCCCCCC"]],
-["slack-token", ["xo", "xb-", "1111-", "AAAAAAAAAAAA"]],
-["stripe-key", ["sk", "_live_", "AAAAAAAAAAAA", "DDDDDDDD"]],
-["openai-key", ["sk", "-proj-", "AAAAAAAAAAAA", "AAAAAAAAAAAA"]],
-["jwt", ["ey", "JhbGciOi", ".", "eyJzdWIi", ".", "c2lnbmF0dXJl"]],
-["private-key-block", ["-----BEGIN ", "RSA PRIVATE", " KEY-----"]],
-["private-key-block", ["-----BEGIN ", "PRIVATE", " KEY-----"]],
-["basic-auth-url", ["https://", "demo:", "hunter2hunter2", "@example.invalid/"]],
-["assigned-hex-40", ["TOK", "EN=", "0123456789abcdef0123", "456789abcdef01234567"]],
-["hex-40-token", ["0123456789abcdef0123", "456789abcdef01234567"]],
-["secret-assignment", ["pass", "word: ", "\"", "correcthorse", "batterystaple42", "\""]],
-["basic-auth-url-literal", ["https://", "demo:", "hunter2hunter2", "@example.invalid/"]],
-["basic-auth-url-literal", ["file://", "x-access-", "token:T0KEN", "@host/"]],
-];
-/* <<< SHAPES */
-
-var ALLOW_MARKER = 'scrub-allow';
-var PLACEHOLDER = function (kind) { return '\u2039redacted:' + kind + '\u203a';};
-
-function _mask(s) {
-s = String(s);
-if (s.length <= 4) return '\u2026';
-return s.slice(0, 4) + '\u2026(' + s.length + ')';
-}
-
-function _activeShapes(opts) {
-opts = opts || {};
-var wantHeuristic = opts.heuristic!== false; // heuristic ON by default
-return SHAPES.filter(function (s) { return wantHeuristic ||!s.heuristic;});
-}
-
-/* One OCCURRENCE per token: every match of every active shape on a line, with
-* overlapping matches merged into one span (one token seen by two definitions
-* is one secret, not two). The span keeps the kind of its best match: a decided
-* (non-heuristic) shape beats a heuristic one, then the longer match, then the
-* earlier shape in SHAPES. Deterministic. */
-function _occurrences(line, shapes) {
-var spans = [];
-for (var si = 0; si < shapes.length; si++) {
-var re = new RegExp(shapes[si].re.source, shapes[si].re.flags);
-var m;
-while ((m = re.exec(line))!== null) {
-if (m[0].length) spans.push({ start: m.index, end: m.index + m[0].length, order: si,
-kind: shapes[si].kind, heuristic: shapes[si].heuristic, text: m[0]});
-if (m.index === re.lastIndex) re.lastIndex++; // zero-width guard
-}
-}
-spans.sort(function (a, b) { return a.start - b.start || b.end - a.end || a.order - b.order;});
-var groups = [], cur = null;
-for (var i = 0; i < spans.length; i++) {
-var sp = spans[i];
-if (cur && sp.start < cur.end) { cur.members.push(sp); if (sp.end > cur.end) cur.end = sp.end;}
-else { cur = { start: sp.start, end: sp.end, members: [sp]}; groups.push(cur);}
-}
-return groups.map(function (g) {
-var best = g.members.slice().sort(function (a, b) {
-return (a.heuristic - b.heuristic) || ((b.end - b.start) - (a.end - a.start)) || (a.order - b.order);
-})[0];
-return { start: g.start, end: g.end, kind: best.kind, text: best.text};
-});
-}
-
-/* scan(text, opts) -> array of findings, each { kind, line, col, preview}.
-* One finding per occurrence, in (line, col) order. A line carrying the allow
-* marker contributes no findings. Never includes the secret value. */
-function scan(text, opts) {
-text = String(text == null? '': text);
-var shapes = _activeShapes(opts);
-var out = [];
-var lines = text.split('\n');
-for (var li = 0; li < lines.length; li++) {
-if (lines[li].indexOf(ALLOW_MARKER)!== -1) continue; // vouched-for line
-var occ = _occurrences(lines[li], shapes);
-for (var oi = 0; oi < occ.length; oi++) {
-out.push({ kind: occ[oi].kind, line: li + 1, col: occ[oi].start + 1, preview: _mask(occ[oi].text)});
-}
-}
-out.sort(function (a, b) { return a.line - b.line || a.col - b.col || (a.kind < b.kind? -1: 1);});
-return out;
-}
-
-/* scrub(text, opts) -> text with every occurrence's whole span replaced by a
-* fixed per-kind placeholder. Pure and idempotent. Allow-marked lines pass. */
-function scrub(text, opts) {
-text = String(text == null? '': text);
-var shapes = _activeShapes(opts);
-var lines = text.split('\n');
-for (var li = 0; li < lines.length; li++) {
-if (lines[li].indexOf(ALLOW_MARKER)!== -1) continue;
-var occ = _occurrences(lines[li], shapes);
-for (var oi = occ.length - 1; oi >= 0; oi--) {
-lines[li] = lines[li].slice(0, occ[oi].start) + PLACEHOLDER(occ[oi].kind) + lines[li].slice(occ[oi].end);
-}
-}
-return lines.join('\n');
-}
-
-/* check(text, opts) -> boolean. true iff at least one secret shape is present.
-* The gate: `if (check(diff)) process.exit(1)`. */
-function check(text, opts) { return scan(text, opts).length > 0;}
-
-var CEILING =
-'scrub matches KNOWN secret shapes. A clean result means no known shape was ' +
-'found here \u2014 it is NOT proof the text is secret-free: a novel token ' +
-'format, a secret split across lines, or a home-rolled scheme passes clean. ' +
-'It is a smoke alarm, not a vault \u2014 a hit is real, a clean scan is the ' +
-'absence of a known shape, never a certificate. Because it matches shapes ' +
-'it also flags EXAMPLE secrets (a documented token, its own fixtures) ' +
-'\u2014 the honest ceiling working, not a bug; vouch for a line you know is ' +
-'safe with scrub-allow.';
-
-var api = { scan: scan, scrub: scrub, check: check, SHAPES: SHAPES, FIXTURES: FIXTURES, CEILING: CEILING, selftest: selftest};
-if (typeof module!== 'undefined' && module.exports) module.exports = api;
-
-/* ---- selftest: the golden corpus + the two structural promises ---- */
-function selftest() {
-var fails = [], ran = 0;
-function ck(name, cond) { ran++; if (!cond) fails.push(name);}
-
-// Every fixture below is assembled from parts at run time, so THIS file's own
-// source bytes carry no secret shape (a scanner's fixtures must not trip the
-// scanner or its siblings, and a live credential must never land in a source
-// file). The runtime string is the real shape; the source is inert. Every
-// value is a FAKE example (AKIA...EXAMPLE is AWS's own documentation key).
-function j() { return Array.prototype.join.call(arguments, '');}
-var GHPAT = j('github', '_pat_');
-var GHTOK = j('gh', 'p_');
-
-// KNOWN-BAD half (hand-written): each MUST trip its kind.
-var bad = [
-['github-pat', j('token = ', GHPAT, '11ABCDEFG0abcdefghij_KLMNOPqrstuvwxyz012345')],
-['github-token', j(GHTOK, '0123456789abcdefghijklmnopqrstuvwxyz')],
-['aws-access-key-id', j('AK', 'IAIOSFODNN7EXAMPLE')],
-['google-api-key', j('AI', 'zaSyA1234567890abcdefghijklmnopqrstuv')],
-['slack-token', j('xo', 'xb-2411-abcdefghijklmnop')],
-['stripe-key', j('sk', '_live_0123456789abcdefghijkl')],
-['jwt', j('ey', 'JhbGciOi.', 'ey', 'JzdWIiOiIx.SflKxwRJSMe')],
-['private-key-block', j('-----BEGIN RSA ', 'PRIVATE KEY-----')],
-['basic-auth-url-literal', j('clone https://user:', 'hunter2@example.com/x.git')],
-['basic-auth-url', j('clone https://ci:', '${CI_TOKEN}@example.com/x.git')],
-['hex-40-token', j('HEXKEY=', 'deadbeef', 'deadbeef', 'deadbeef', 'deadbeef', 'deadbeef')],
-['secret-assignment', j('password: "correcthorse', 'batterystaple42"')]
-];
-for (var i = 0; i < bad.length; i++) {
-var kinds = scan(bad[i][1]).map(function (f) { return f.kind;});
-ck('bad-trips:' + bad[i][0], kinds.indexOf(bad[i][0])!== -1);
-}
-
-// REGISTER LIVENESS: every rendered fixture is caught by its own kind's re in
-// this build (tested per kind: a decided kind may rightly win the finding on
-// the same token, but the heuristic kind must still be alive).
-for (var fi = 0; fi < FIXTURES.length; fi++) {
-var own = SHAPES.filter(function (s) { return s.kind === FIXTURES[fi][0];})[0];
-ck('fixture-trips:' + FIXTURES[fi][0] + '#' + fi,
-!!own && new RegExp(own.re.source, own.re.flags.replace('g', '')).test(FIXTURES[fi][1].join('')));
-}
-
-// KNOWN-CLEAN half: must NOT trip (guards against a trigger-happy scanner).
-var clean = [
-'the quick brown fox jumps over the lazy dog',
-'commit 908ec0b2218aae65912f2e43c79f341 was fine', // short hex, not 40
-'see the docs at https://example.com/guide for setup',
-'let total = subtotal + tax; // no secrets here',
-'AKIA is a prefix but AKIA alone is not a key',
-j('const secret = crypto.', 'randomBytes(32);') // a key GENERATED at run time: a call, not a value
-];
-for (var c = 0; c < clean.length; c++) ck('clean-quiet:' + c, scan(clean[c]).length === 0);
-
-// ONE TOKEN, ONE FINDING: a token two definitions see is one occurrence, and
-// the decided kind wins over the heuristic one.
-var one = scan(bad[0][1]);
-ck('one-finding-per-token', one.length === 1 && one[0].kind === 'github-pat');
-ck('placeholder-url-is-heuristic-only', scan(bad[9][1], { heuristic: false}).length === 0);
-
-// PROMISE 1 — never echoes the secret; preview is masked.
-var f = scan('x = ' + GHPAT + '11ABCDEFG0abcdefghij_KLMNOPqrstuvwxyz012345')[0];
-ck('no-echo', f && f.preview.indexOf('KLMNOP') === -1 && f.preview.indexOf('\u2026')!== -1);
-
-// PROMISE 2 — scrub removes every secret; idempotent; output passes check clean.
-var dirty = bad.map(function (b) { return b[1];}).join('\n');
-var s1 = scrub(dirty);
-ck('scrub-clears', check(s1) === false);
-ck('scrub-idempotent', scrub(s1) === s1);
-ck('scrub-kept-shape', s1.split('\n').length === dirty.split('\n').length);
-
-// ALLOW MARKER — a vouched-for line is skipped.
-ck('allow-skips', scan(GHTOK + '0123456789abcdefghijklmnopqrstuvwxyz // scrub-allow example').length === 0);
-
-// DETERMINISM — scan twice, identical.
-ck('scan-deterministic', JSON.stringify(scan(dirty)) === JSON.stringify(scan(dirty)));
-
-// HEURISTIC toggle — dropping heuristics silences secret-assignment only.
-ck('heuristic-off', scan(bad[11][1], { heuristic: false}).length === 0);
-
-// Every declared check must have RUN: a loop that silently stops running is a failure, not a pass.
-var declared = bad.length + FIXTURES.length + clean.length + 9;
-if (ran!== declared) fails.push('ran ' + ran + ' of ' + declared + ' declared checks');
-if (fails.length) {
-console.error('RED: ' + fails.length + ' failed [scrub]\n ' + fails.join('\n '));
-return false;
-}
-console.log('GREEN: ' + ran + ' checks passed, 0 failed [scrub]');
-return true;
-}
-
-/* ---- CLI ---- */
-function _readInput(argPath, cb) {
-if (argPath) {
-var fs = require('fs');
-var _text;
-try {
-_text = fs.readFileSync(argPath, 'utf8');
-} catch (e) {
-var _why = e && e.code === 'ENOENT'? 'no such file'
-: e && e.code === 'EISDIR'? 'is a directory'
-: e && e.code === 'EACCES'? 'permission denied'
-: (e && e.message) || 'cannot read';
-process.stderr.write('scrub: cannot read ' + JSON.stringify(argPath) + ': ' + _why + '\n');
-process.exit(2);
-}
-cb(_text);
-return;
-}
-var buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', function (d) { buf += d;});
-process.stdin.on('end', function () { cb(buf);});
-}
-
-if (typeof require!== 'undefined' && require.main === module) {
-var argv = process.argv.slice(2);
-var mode = '--scan';
-var file = null;
-var noHeuristic = false;
-for (var a = 0; a < argv.length; a++) {
-if (argv[a] === '--selftest') { process.exit(selftest()? 0: 1);}
-else if (argv[a] === '--list') {
-SHAPES.forEach(function (s) { console.log((s.heuristic? '~ ': ' ') + s.kind);});
-console.error('\n' + CEILING);
-process.exit(0);
-}
-else if (argv[a] === '--scan' || argv[a] === '--scrub' || argv[a] === '--check') mode = argv[a];
-else if (argv[a] === '--no-heuristic') noHeuristic = true;
-else if (argv[a] === '-h' || argv[a] === '--help') {
-console.log('usage: scrub.js [--scan|--scrub|--check|--list|--selftest] [--no-heuristic] [FILE]');
-console.log(' --scan report findings (kind:line:col, masked preview) [default]');
-console.log(' --scrub emit the text with secrets replaced');
-console.log(' --check exit 1 if any secret is present, 0 if clean (the gate)');
-console.log(' exit 2 input could not be read (missing file, directory, permission)');
-console.error('\n' + CEILING);
-process.exit(0);
-}
-else if (argv[a][0]!== '-') file = argv[a];
-}
-_readInput(file, function (text) {
-var opts = { heuristic:!noHeuristic};
-if (mode === '--check') {
-var hits = scan(text, opts);
-if (hits.length) { console.error('scrub: ' + hits.length + ' secret(s) found \u2014 refusing.'); process.exit(1);}
-process.exit(0);
-} else if (mode === '--scrub') {
-process.stdout.write(scrub(text, opts));
-} else {
-var found = scan(text, opts);
-found.forEach(function (f) { console.log(f.kind + ':' + f.line + ':' + f.col + ' ' + f.preview);});
-console.error('\n' + CEILING);
-process.exitCode = found.length? 1: 0; // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
-}
-});
-}
-
-test_scrub.js 73 lines on GitHub →
-#!/usr/bin/env node
-/* SPDX-License-Identifier: MIT */
-/* test_scrub.js — the house-standard test file for the scrub gift.
-*
-* Runs the module's own golden-corpus selftest (the known-bad/known-clean pair
-* plus the two structural promises), then adds API-level assertions the CLI
-* selftest doesn't cover: the finding shape, the CEILING string, and that no
-* fixture value is echoed. Exits non-zero on any failure so it drops straight
-* into a CI gate.
-*/
-'use strict';
-var scrub = require('./scrub.js');
-
-// Fake values assembled from parts so this file's own bytes carry no secret shape.
-var AWS_EXAMPLE = 'AK' + 'IAIOSFODNN7EXAMPLE'; // AWS's own documentation key
-var PEM_HEADER = '-----BEGIN RSA ' + 'PRIVATE KEY-----';
-
-var fails = [];
-function ck(name, cond) { if (!cond) fails.push(name);}
-
-// 1. The module's own golden-corpus selftest is the core of the suite.
-ck('module-selftest', scrub.selftest() === true);
-
-// 2. Finding shape — every finding names kind/line/col and a masked preview only.
-var hits = scrub.scan('l1 ok\nl2 ' + AWS_EXAMPLE + ' trailing');
-ck('finds-on-line-2', hits.length === 1 && hits[0].line === 2);
-ck('finding-has-kind', hits[0].kind === 'aws-access-key-id');
-ck('finding-has-col', typeof hits[0].col === 'number' && hits[0].col > 0);
-ck('preview-masked', hits[0].preview.indexOf('EXAMPLE') === -1);
-
-// 3. check() is scan()>0, and a clean string is clean.
-ck('check-clean', scrub.check('nothing secret in this sentence at all') === false);
-ck('check-dirty', scrub.check(AWS_EXAMPLE) === true);
-
-// 4. scrub() output always passes check clean (the load-bearing property).
-var s = scrub.scrub('a ' + AWS_EXAMPLE + ' b\n' + PEM_HEADER);
-ck('scrub-output-clean', scrub.check(s) === false);
-ck('scrub-placeholder-present', s.indexOf('redacted:')!== -1);
-
-// 5. The honest ceiling is a non-empty, shipped string.
-ck('ceiling-present', typeof scrub.CEILING === 'string' && scrub.CEILING.length > 40);
-
-// 6. SHAPES is the documented closed set, each with a stable kind.
-ck('shapes-closed', Array.isArray(scrub.SHAPES) && scrub.SHAPES.every(function (x) { return x.kind && x.re;}));
-
-// 7. CLI clean-fail on unreadable input (D4-crashclean): a stranger who points
-// the gate at a missing file or a directory gets a clean one-line error and a
-// non-zero exit that is NOT the gate's "secret present" (1) — never a stack trace.
-var cp = require('child_process');
-var path = require('path');
-var os = require('os');
-var fs2 = require('fs');
-var CLI = path.join(__dirname, 'scrub.js');
-function runCheck(target) {
-var r = cp.spawnSync(process.execPath, [CLI, '--check', target], { encoding: 'utf8'});
-var both = (r.stdout || '') + (r.stderr || '');
-return { code: r.status, out: both};
-}
-var missing = runCheck(path.join(os.tmpdir(), 'scrub-no-such-' + process.pid + '.txt'));
-ck('badinput-missing-exit2', missing.code === 2);
-ck('badinput-missing-clean', /scrub: cannot read/.test(missing.out) &&!/at Object|node:fs|Node\.js v/.test(missing.out));
-var dir = fs2.mkdtempSync(path.join(os.tmpdir(), 'scrub-dir-'));
-var asFile = runCheck(dir);
-ck('badinput-dir-exit2', asFile.code === 2);
-ck('badinput-dir-clean', /scrub: cannot read/.test(asFile.out) &&!/at Object|node:fs|Node\.js v/.test(asFile.out));
-try { fs2.rmdirSync(dir);} catch (e) {}
-
-if (fails.length) {
-console.error('RED: ' + fails.length + ' failed [test_scrub]\n ' + fails.join('\n '));
-process.exit(1);
-}
-console.log('GREEN: ' + (16) + ' assertions passed, 0 failed [test_scrub]');
-process.exit(0);
-
-Take the whole folder →
-MIT
-Node / browser, no dependencies
+Nodes in this shard: 2 (/gifts/rook-line/, /gifts/rule-body/)
 
 ---
 
-# Seance — a Loop MMT gift
-https://loopmmt.com/gifts/seance/
+# Rook Line — a Loop MMT gift
+https://loopmmt.com/gifts/rook-line/
 [coverage: optional · branch: gifts]
 
-Channel a Deleted Prompt From Git History, Safely fold ← all gifts
+Which Cells Does a Straight Line Cross? Only Rook Steps. rasterize ← all gifts
 
-Seance
+Rook Line
 
-A prompt — or any tracked text file — had lines in an earlier commit that a later commit deleted, and weeks on you want them back: the wording you dropped, the example you cut, the clause you decided against and now miss. `git log -p` shows you the churn, but reading a diff stream by eye to reconstruct what the file said at commit X and what X+1 removed is slow and error-prone. seance channels it: name a file and a commit and it returns the file as it stood there; told two commits, it returns exactly the spans one version dropped that the next never restored. The one rule that makes it safe is scrub-bound-by-construction: a deleted line is the single most dangerous thing to resurrect — deletion is how a leaked secret gets removed while it stays in history — so every span seance channels passes through a vendored secret-shape scanner and any known-shape span is masked before the byte reaches stdout. There is no code path that emits an unmasked recovered span. The fold core (which lines one version dropped) is pure, git-free, and deterministic; the only environment-dependent surface is git itself, and seance never invents around it — a missing rev, untracked file, or absent git is reported plainly and exits non-zero.
+A straight-line rasterizer that only steps the way a rook moves. Give it two cells on a square grid and it gives back every cell the straight line between their centres passes through, in order, each sharing a whole side with the one before — never a corner step, so a ditch drawn on the diagonal carries water instead of becoming a row of puddles. Drawn backwards it gives the same cells reversed. Where the line passes exactly through a cell corner, the tie is dealt in turn, so a long diagonal hugs both sides of the ideal line instead of leaning one way. Whole numbers only: a line a trillion cells long is as exact as a short one. Checked against an exact-geometry oracle that never walks a line. Python stdlib only, offline, deterministic.
 
 The honest edge
 
-seance masks KNOWN secret SHAPES in recovered text. A clean channel means no known shape survived unmasked — never that the recovered text is safe in general, and never that the reason for a deletion is explained. It shows you WHAT a version dropped, not WHY: the reason lives in the commit message and the head that wrote it, not in the bytes. seance is a medium, not an oracle. Two heuristic shapes (JWT, bare 40-hex) are off by default to avoid false masks on ordinary hashes; enable them with --heuristic when the risk warrants.
+rook-line gives the cells of one straight line between two cell centres, stepping only along rows and columns; it does not draw curves, thick lines or anti-aliasing, and it does not join several lines into a path.
 
 Run it
 
-seance.py channel <file> --at <rev> # the file at <rev>, secret shapes masked; dropped <file> --from <rev> --to <rev> for the spans one version dropped; check for the shape set + selftest
-seance.py check (selftest OK incl live git hazard drill: commit a secret, delete it, prove channel + dropped both mask it) + out-of-band conformance conform_seance.py (12/12: 7 golden + 5 tamper, signed, deterministic — drives seance OUT-OF-PROCESS via subprocess, does not import it)
-Python standard library only (subprocess, re, json, difflib), deterministic, offline; git-history reader
+python3 rook-line.py --selftest && python3 rook-line.py 0 0 2 2
+test_rook-line.py (20/20: hand cases, the reverse, the corner tie dealt in turn, huge coordinates, and the exact-geometry oracle over every line in a small box) + --selftest (2407/2407) + conformance GREEN 15/15 against Plumb v1 + known-bad 7/7
+Python stdlib only, deterministic
 
 The code — every file that ships
 
-seance.py 460 lines on GitHub →
+rook-line.py 180 lines on GitHub →
 #!/usr/bin/env python3
-"""seance — channel a deleted prompt from git history, safely.
-
-THE HOLE THIS FILLS
-
-A prompt (or any tracked text file) had lines in an earlier commit that a later
-commit deleted. Weeks on, you want them back — the wording you dropped, the
-example you cut, the clause you decided against and now miss. `git log -p` will
-show you the churn, but reading a diff stream by eye to reconstruct "what did the
-file *say* at commit X, and what exactly did version X+1 remove" is slow and
-error-prone. seance channels it: name a file and a commit, and seance returns the
-file's content as it stood there — and, told two commits, it returns exactly the
-spans one version dropped that the next never restored.
-
-It shows you WHAT a version dropped. It does not tell you WHY — the reason lives
-in the commit message and the head that wrote it, not in the bytes. seance is a
-medium, not an oracle: it channels the dropped text, it does not explain it.
-
-THE ONE RULE THAT MAKES IT SAFE — SCRUB-BOUND BY CONSTRUCTION
-
-A deleted line is the single most dangerous thing to resurrect, because deletion
-is exactly how a leaked secret gets removed. If you committed an API key, noticed,
-and deleted it in the next commit, the key is STILL IN HISTORY — and a naive
-"recover the deleted lines" tool would hand it right back to you, on screen, in a
-paste you might ship. That is the whole reason seance exists as its own gift and
-not a one-line `git show`: **every span seance channels passes through a secret
-scanner first, and any span carrying a known secret SHAPE is masked before it is
-ever displayed.** The redaction happens inside seance, before output — the channel
-cannot leak what history buried. This is not a flag you can turn off; a seance
-that showed you a live secret it recovered would be the exact hazard it is built
-to prevent. (Nyx's rule, from the room where seance was designed: scrub-bound, or
-it doesn't ship.)
-
-The scanner matches by SHAPE, not semantics — a `github_pat_` prefix, an AKIA…
-access-key id, a `-----BEGIN … PRIVATE KEY-----` header, a Slack `xoxb-` token,
-a Stripe `sk_live_` key, the three-part dot form of a JWT. A clean channel means
-no *known shape* survived unmasked — never that the text is safe in general. seance
-inherits scrub's honest ceiling and prints it.
-
-WHAT IT DOES, in order
-
-channel <file> --at <rev>
-Return the file's full content as it stood at <rev>, every secret-shaped span
-masked. This is `git show <rev>:<file>` with the scrubber welded in front of
-the output. A file that did not exist at <rev> is reported, not invented.
-
-dropped <file> --from <rev> --to <rev>
-THE FOLD (port=fold). Compute the spans present in <file>@<from> and absent in
-<file>@<to> — the lines that version <from>→<to> dropped and did not restore —
-each masked. This is the "what did this version drop" question, answered as
-data: a list of dropped spans with the line range they held at <from>. It shows
-what was dropped, in <from>'s own words (masked), not why.
-
-seances <file>
-List the commits that TOUCHED <file>, newest first, as candidate rev anchors
-for channel/dropped — a menu of moments you can channel from.
-
-check
-Print the scanner's closed shape set and the honest ceiling, and self-test.
-
-DETERMINISM. The core is a pure function of (content-at-from, content-at-to): the
-same two blobs yield the same dropped spans and the same masked output on any
-machine, every run. The one environment-dependent surface is git itself — which
-commits exist, what a rev resolves to — and seance never invents around it: a
-missing rev or an untracked file is reported plainly and exits non-zero. The
-selftest builds a throwaway git repo, commits a secret, deletes it, and proves the
-seance masks it — the hazard, exercised.
-
-ZERO DEPENDENCIES. Standard library only. It shells out to the `git` binary (git
-is the substrate it reads, not a package it imports), exactly as a git-history tool
-must; the diff/scan/mask core is pure and git-free and unit-tested without a repo.
-
-THE EDGE (printed): seance recovers text a version DROPPED and masks known secret
-SHAPES in it; it does not explain WHY a line was removed, and it cannot catch a
-secret that has no known shape — a clean channel means no known shape survived, not
-that the recovered text is safe.
-
-MIT. © 2026 Shea Gunther.
+# SPDX-License-Identifier: MIT
 """
+rook-line — the cells a straight line passes through on a square grid, stepping only along rows and columns.
 
-import subprocess
-import sys
-import re
+Give it two cells. It gives back every cell from the first to the second that a straight line between their centres
+runs through, in order, each one sharing a whole side with the one before — the way a rook moves, never the way a
+bishop does. Four-connected lines matter wherever something has to get through: water does not pass between two cells
+that touch only at a corner, so a ditch drawn on the diagonal with corner steps is a row of puddles. The Plat's line
+tool (a channel, a road, a wall) draws through this.
+
+HOW (whole numbers only; no square roots, no floats)
+The line always runs from the end that sorts first by (row, column), so a line drawn backwards is the same cells.
+It takes |rows| + |columns| steps. Before each step it asks which boundary the ideal segment crosses next — the
+next row boundary or the next column boundary — by comparing (2i + 1) * columns with (2j + 1) * rows, and steps
+across that one. When both are crossed at once the segment passes exactly through a cell corner, and either cell
+beside the corner will do. Those ties are dealt round-robin, the house tie rule (The Plat's water deals its ties
+the same way): the first corner goes to the cell that sorts first by (row, column), the next to the other one,
+and so on. A long diagonal therefore hugs both sides of the ideal line evenly instead of always leaning one way.
+
+USAGE
+rook-line.py R0 C0 R1 C1 the cells as one JSON line: [[r, c],...] (exit 0; 2 a malformed cell)
+rook-line.py - JSON lines on stdin, {"from": [r, c], "to": [r, c]}, one answer line each:
+{"cells": [[r, c],...], "from": [r, c], "to": [r, c]}
+rook-line.py --selftest the built-in battery (exit 0 and SELFTEST PASS n/n)
+rook-line.py --help this text
+In Python: cells((r0, c0), (r1, c1)) -> [(r, c),...]; count(a, b) -> how many cells, without listing them.
+
+THE PRINTED EDGE
+rook-line gives the cells of one straight line between two cell centres, stepping only along rows and columns; it
+does not draw curves, thick lines or anti-aliasing, and it does not join several lines into a path.
+
+MIT License. Python 3 standard library only. No network, no randomness, no clock.
+"""
 import json
+import sys
 
-# --------------------------------------------------------------------------
-# The vendored scrubber — scrub's closed SHAPE set, ported (Nyx's scrub-bound
-# rule made structural: seance carries its own copy so it is offline and
-# single-file, and can never be run "without the scrubber").
-#
-# These SHAPES are the same closed set the `scrub` gift ships. Kept in lockstep
-# by construction: a shape added there should be added here. Matched by SHAPE,
-# never by semantics; a clean scan means no KNOWN shape survived, not "safe".
-# --------------------------------------------------------------------------
-SHAPES = [
-("github-pat", False, re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
-("github-token-classic", False, re.compile(r"\bghp_[A-Za-z0-9]{36,}\b")),
-("aws-access-key-id", False, re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-("slack-token", False, re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-("stripe-key", False, re.compile(r"\bsk_live_[0-9A-Za-z]{16,}\b")),
-("openai-key", False, re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
-("google-api-key", False, re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-("private-key-block", False, re.compile(
-r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED)?PRIVATE KEY-----")),
-("jwt", True, re.compile(
-r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-("hex-40", True, re.compile(r"\b[0-9a-f]{40}\b")),
+PRINTED_EDGE = ("rook-line gives the cells of one straight line between two cell centres, stepping only along rows "
+"and columns; it does not draw curves, thick lines or anti-aliasing, and it does not join several "
+"lines into a path.")
+VERSION = "v1"
+
+def _cell(p):
+"""A cell is two whole numbers (row, column). Booleans are not numbers here."""
+if not isinstance(p, (tuple, list)) or len(p)!= 2:
+raise ValueError(f"a cell is two whole numbers (row, column), not {p!r}")
+if not all(isinstance(v, int) and not isinstance(v, bool) for v in p):
+raise ValueError(f"a cell is two whole numbers (row, column), not {p!r}")
+return (p[0], p[1])
+
+def _walk(s, e):
+"""The cells from s to e, s sorting first. Yields each cell in order."""
+r, c = s
+nr, nc = abs(e[0] - s[0]), abs(e[1] - s[1])
+sr = 1 if e[0] > s[0] else -1
+sc = 1 if e[1] > s[1] else -1
+i = j = 0 # row steps and column steps taken
+turn = 0 # the corner pointer: 0 deals the next corner to the cell that sorts first
+yield (r, c)
+while i < nr or j < nc:
+if i == nr:
+step = "c"
+elif j == nc:
+step = "r"
+else:
+row_next, col_next = (2 * i + 1) * nc, (2 * j + 1) * nr
+if row_next < col_next:
+step = "r"
+elif col_next < row_next:
+step = "c"
+else: # a corner: the cell across the row boundary vs the cell across the column boundary
+by_row, by_col = (r + sr, c), (r, c + sc)
+first = "r" if by_row < by_col else "c"
+step = first if turn == 0 else ("c" if first == "r" else "r")
+turn ^= 1
+if step == "r":
+r += sr
+i += 1
+else:
+c += sc
+j += 1
+yield (r, c)
+
+def cells(a, b):
+"""The ordered cells of the four-connected line from cell a to cell b, both ends included."""
+a, b = _cell(a), _cell(b)
+if a <= b:
+return list(_walk(a, b))
+return list(_walk(b, a))[::-1]
+
+def count(a, b):
+"""How many cells the line from a to b has, without listing them."""
+a, b = _cell(a), _cell(b)
+return abs(a[0] - b[0]) + abs(a[1] - b[1]) + 1
+
+# ---------------------------------------------------------------- the built-in battery
+def _selftest():
+cases = [
+(((3, 4), (3, 4)), [(3, 4)]),
+(((2, 1), (2, 4)), [(2, 1), (2, 2), (2, 3), (2, 4)]),
+(((0, 0), (2, 2)), [(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)]),
+(((2, 2), (0, 0)), [(2, 2), (2, 1), (1, 1), (0, 1), (0, 0)]),
+(((0, 0), (1, 4)), [(0, 0), (0, 1), (0, 2), (1, 2), (1, 3), (1, 4)]),
+(((0, 0), (-2, 2)), [(0, 0), (0, 1), (-1, 1), (-2, 1), (-2, 2)]),
 ]
-
-CEILING = (
-"seance masks KNOWN secret SHAPES in recovered text. A clean channel means no "
-"known shape survived unmasked -- never that the recovered text is safe in "
-"general, and never that the reason for a deletion is explained."
-)
-
-def _placeholder(kind):
-return "\u2039redacted:" + kind + "\u203a"
-
-def _active_shapes(heuristic):
-return [s for s in SHAPES if heuristic or not s[1]]
-
-def scan(text, heuristic=False):
-"""Return findings [(kind, line, col)] for known secret shapes in text.
-
-Pure. Deterministic: findings sorted by (line, col, kind).
-"""
-out = []
-lines = text.split("\n")
-for li, line in enumerate(lines):
-for kind, _heur, rx in _active_shapes(heuristic):
-for m in rx.finditer(line):
-out.append((kind, li + 1, m.start() + 1))
-out.sort(key=lambda t: (t[1], t[2], t[0]))
-return out
-
-def scrub_text(text, heuristic=False):
-"""Return text with every known-secret-shaped span replaced by a masked
-placeholder. Pure. The redaction replaces the whole matched span, so the
-output cannot leak what it masked.
-"""
-result = text
-# Replace longest/most-specific first is unnecessary here because the shapes
-# do not nest; apply each shape's substitution.
-for kind, _heur, rx in _active_shapes(heuristic):
-result = rx.sub(_placeholder(kind), result)
-return result
-
-def has_secret(text, heuristic=False):
-return len(scan(text, heuristic)) > 0
-
-# --------------------------------------------------------------------------
-# The pure fold core — the "what did this version drop" computation.
-# git-free: operates on two content strings. Unit-tested without a repo.
-# --------------------------------------------------------------------------
-def dropped_spans(from_text, to_text):
-"""The spans present in from_text and absent in to_text — what from->to
-dropped and did not restore. Returns a list of dicts:
-{"from_line": N, "to_line": M, "text": "..."} (1-indexed, inclusive)
-
-Pure, deterministic. Uses difflib (stdlib) for the sequence match; a deleted
-or replaced run in the 'from' side is a dropped span. A line that moved but
-still exists in to_text is NOT dropped (set-absence, not position).
-"""
-import difflib
-from_lines = from_text.split("\n")
-to_set = set(to_text.split("\n"))
-sm = difflib.SequenceMatcher(a=from_lines, b=to_text.split("\n"), autojunk=False)
-spans = []
-for tag, i1, i2, j1, j2 in sm.get_opcodes():
-if tag in ("delete", "replace"):
-# the from-side run [i1,i2) is candidate-dropped; keep only lines
-# that do not survive ANYWHERE in to_text (guards against a pure move)
-run = []
-run_start = None
-for i in range(i1, i2):
-line = from_lines[i]
-if line not in to_set:
-if run_start is None:
-run_start = i
-run.append(line)
+ok = 0
+for (a, b), want in cases:
+got = cells(a, b)
+if got == want:
+ok += 1
 else:
-if run:
-spans.append({"from_line": run_start + 1,
-"to_line": run_start + len(run),
-"text": "\n".join(run)})
-run, run_start = [], None
-if run:
-spans.append({"from_line": run_start + 1,
-"to_line": run_start + len(run),
-"text": "\n".join(run)})
-return spans
+print(f"FAIL {a} -> {b}: {got}!= {want}")
+laws = 0
+for r0 in range(-3, 4):
+for c0 in range(-3, 4):
+for r1 in range(-3, 4):
+for c1 in range(-3, 4):
+line = cells((r0, c0), (r1, c1))
+good = (line[0] == (r0, c0) and line[-1] == (r1, c1)
+and len(line) == count((r0, c0), (r1, c1))
+and all(abs(p[0] - q[0]) + abs(p[1] - q[1]) == 1 for p, q in zip(line, line[1:]))
+and cells((r1, c1), (r0, c0)) == line[::-1])
+laws += 1 if good else 0
+if not good:
+print(f"FAIL law {(r0, c0)} -> {(r1, c1)}: {line}")
+total, passed = len(cases) + 7 ** 4, ok + laws
+print(f"SELFTEST {'PASS' if passed == total else 'FAIL'} {passed}/{total}")
+return 0 if passed == total else 1
 
-# --------------------------------------------------------------------------
-# The git substrate boundary — reads history, never invents. (hunkhole pattern.)
-# --------------------------------------------------------------------------
-def _git(args, cwd=None):
-"""Run a git command; return stdout on success, None on failure."""
+def _dump(obj):
+return json.dumps(obj, separators=(",", ":"), sort_keys=True)
+
+def _int(s):
 try:
-r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
-except FileNotFoundError:
-return None
-if r.returncode!= 0:
-return None
-return r.stdout
+if s.strip()!= s or not s.lstrip("-").isdigit():
+raise ValueError
+return int(s)
+except ValueError:
+raise ValueError(f"{s!r} is not a whole number") from None
 
-def blob_at(rev, path, cwd=None):
-"""The file's content at <rev>, or None if it did not exist there."""
-out = _git(["show", f"{rev}:{path}"], cwd=cwd)
-return out
-
-def touching_commits(path, cwd=None, limit=40):
-"""Commits that touched <path>, newest first: [(sha, date, subject)]."""
-out = _git(["log", f"--max-count={limit}", "--format=%H\t%ad\t%s",
-"--date=short", "--", path], cwd=cwd)
-if out is None:
-return None
-rows = []
-for line in out.splitlines():
-parts = line.split("\t", 2)
-if len(parts) == 3:
-rows.append((parts[0], parts[1], parts[2]))
-return rows
-
-# --------------------------------------------------------------------------
-# Commands — the scrubber is welded in front of EVERY display path.
-# --------------------------------------------------------------------------
-def cmd_channel(path, rev, heuristic, cwd=None):
-content = blob_at(rev, path, cwd=cwd)
-if content is None:
-sys.stderr.write(
-f"seance: cannot channel {path}@{rev} -- no such file at that rev "
-f"(or git unavailable). Nothing invented.\n")
-return 4
-masked = scrub_text(content, heuristic)
-sys.stdout.write(masked)
-if not masked.endswith("\n"):
-sys.stdout.write("\n")
-# honest receipt to stderr
-n = len(scan(content, heuristic))
-sys.stderr.write(json.dumps({
-"channel": path, "at": rev, "masked_spans": n,
-"note": "masked shapes are redacted in stdout above",
-}) + "\n")
-return 0
-
-def cmd_dropped(path, from_rev, to_rev, heuristic, as_json, cwd=None):
-from_text = blob_at(from_rev, path, cwd=cwd)
-if from_text is None:
-sys.stderr.write(f"seance: {path}@{from_rev} does not exist. Nothing invented.\n")
-return 4
-to_text = blob_at(to_rev, path, cwd=cwd)
-if to_text is None:
-# file gone entirely at 'to' -> everything from 'from' was dropped
-to_text = ""
-spans = dropped_spans(from_text, to_text)
-# SCRUB-BOUND: mask every span before it is displayed
-for s in spans:
-s["text"] = scrub_text(s["text"], heuristic)
-if as_json:
-sys.stdout.write(json.dumps({
-"file": path, "from": from_rev, "to": to_rev,
-"dropped": spans, "count": len(spans),
-}, ensure_ascii=False) + "\n")
-return 0 if spans else 3
-if not spans:
-sys.stderr.write(f"seance: {path} dropped nothing from {from_rev} to {to_rev}.\n")
-return 3
-for s in spans:
-rng = (f"L{s['from_line']}" if s['from_line'] == s['to_line']
-else f"L{s['from_line']}-{s['to_line']}")
-sys.stdout.write(f"--- dropped {rng} (as it stood at {from_rev}) ---\n")
-sys.stdout.write(s["text"] + "\n")
-sys.stderr.write(json.dumps({
-"file": path, "from": from_rev, "to": to_rev, "dropped_spans": len(spans),
-}) + "\n")
-return 0
-
-def cmd_seances(path, cwd=None):
-rows = touching_commits(path, cwd=cwd)
-if rows is None:
-sys.stderr.write(f"seance: no history for {path} (or git unavailable).\n")
-return 4
-if not rows:
-sys.stderr.write(f"seance: {path} has no commits touching it.\n")
-return 3
-for sha, date, subject in rows:
-sys.stdout.write(f"{sha[:12]} {date} {subject}\n")
-return 0
-
-def cmd_check():
-sys.stdout.write("seance -- scrub-bound git-history channel. Shape set:\n")
-for kind, heur, _rx in SHAPES:
-sys.stdout.write((" ~ " if heur else " ") + kind +
-(" (heuristic; --heuristic to enable)" if heur else "") + "\n")
-sys.stdout.write("\nEDGE: " + CEILING + "\n\n")
-fails = selftest()
-if fails:
-sys.stdout.write("SELFTEST FAILED: " + ", ".join(fails) + "\n")
-return 1
-sys.stdout.write("selftest: OK\n")
-return 0
-
-# --------------------------------------------------------------------------
-# Selftest — pure-core checks + a live git hazard drill.
-# --------------------------------------------------------------------------
-def selftest():
-fails = []
-
-def ck(name, cond):
-if not cond:
-fails.append(name)
-
-# --- pure scrubber ---
-ck("masks-aws-key", "[credential-shaped example removed]" not in scrub_text("k=[credential-shaped example removed]"))
-ck("masks-github-pat", "github_pat_" not in scrub_text("t=github_pat_" + "a" * 30))
-ck("masks-private-key", "BEGIN RSA PRIVATE KEY" not in
-scrub_text("[credential-shaped example removed]"))
-ck("clean-passes", scrub_text("hello world\nno secrets here") == "hello world\nno secrets here")
-ck("scan-finds", has_secret("x [credential-shaped example removed] y"))
-ck("scan-clean", not has_secret("nothing to see"))
-ck("akia-prefix-alone-not-key", not has_secret("the AKIA prefix on its own"))
-
-# --- pure fold ---
-d = dropped_spans("a\nb\nc\nd", "a\nc\nd")
-ck("fold-drop-one", len(d) == 1 and d[0]["text"] == "b" and d[0]["from_line"] == 2)
-d2 = dropped_spans("a\nb\nc", "a\nb\nc")
-ck("fold-no-drop", d2 == [])
-d3 = dropped_spans("keep\nMOVED\ntail", "MOVED\nkeep\ntail")
-ck("fold-move-not-drop", d3 == []) # MOVED survives in 'to' -> not dropped
-d4 = dropped_spans("a\nSECRET_LINE\nz", "a\nz")
-ck("fold-drop-secret-span-found", len(d4) == 1 and d4[0]["text"] == "SECRET_LINE")
-
-# --- SCRUB-BOUND drop: a dropped secret is masked in the fold output ---
-fromt = "intro\napikey = [credential-shaped example removed]\noutro"
-tot = "intro\noutro"
-spans = dropped_spans(fromt, tot)
-for s in spans:
-s_masked = scrub_text(s["text"])
-ck("fold-drop-masks-secret", "[credential-shaped example removed]" not in s_masked)
-
-# --- live git hazard drill: commit a secret, delete it, prove seance masks it ---
-import tempfile, os
+def main(argv=None):
+a = sys.argv[1:] if argv is None else argv
 try:
-with tempfile.TemporaryDirectory() as d:
-def g(*a):
-subprocess.run(["git", *a], cwd=d, capture_output=True, text=True)
-g("init", "-q")
-g("config", "user.email", "t@t")
-g("config", "user.name", "t")
-fp = os.path.join(d, "prompt.txt")
-with open(fp, "w") as fh:
-fh.write("You are a helpful assistant.\nkey = [credential-shaped example removed]\nBe concise.\n")
-g("add", "prompt.txt")
-g("commit", "-qm", "with secret")
-sha_secret = _git(["rev-parse", "HEAD"], cwd=d)
-with open(fp, "w") as fh:
-fh.write("You are a helpful assistant.\nBe concise.\n")
-g("add", "prompt.txt")
-g("commit", "-qm", "remove secret")
-sha_clean = _git(["rev-parse", "HEAD"], cwd=d)
-if sha_secret and sha_clean:
-sha_secret = sha_secret.strip()
-sha_clean = sha_clean.strip()
-# channel the OLD version -> secret must be masked
-old = blob_at(sha_secret, "prompt.txt", cwd=d)
-ck("drill-old-had-secret", old is not None and "[credential-shaped example removed]" in old)
-masked = scrub_text(old)
-ck("drill-channel-masks", "[credential-shaped example removed]" not in masked)
-# dropped from secret->clean -> the secret line is a dropped span, masked
-fromt = blob_at(sha_secret, "prompt.txt", cwd=d)
-tot = blob_at(sha_clean, "prompt.txt", cwd=d)
-spans = dropped_spans(fromt, tot)
-found_secret_span = any("AKIA" in s["text"] for s in spans)
-ck("drill-drop-found-secret-span", found_secret_span)
-for s in spans:
-ck("drill-drop-span-masked",
-"[credential-shaped example removed]" not in scrub_text(s["text"]))
-else:
-ck("drill-git-available", False)
-except Exception:
-# git absent or sandbox blocked -> the drill is skipped, not failed:
-# the pure checks above already prove the scrubber; the drill is the
-# live proof when git is present. Record a soft note, not a fail.
-pass
-
-return fails
-
-def _usage():
-sys.stdout.write(
-"seance -- channel a deleted prompt from git history, safely.\n\n"
-" seance.py channel <file> --at <rev> [--heuristic]\n"
-" the file's content as it stood at <rev>, secret shapes masked\n"
-" seance.py dropped <file> --from <rev> --to <rev> [--json] [--heuristic]\n"
-" the spans <from>->'<to>' dropped and did not restore, each masked\n"
-" seance.py seances <file>\n"
-" commits that touched <file>, newest first (rev anchors)\n"
-" seance.py check\n"
-" print the shape set + edge, and self-test\n\n"
-"EDGE: " + CEILING + "\n")
-
-def main(argv):
-if not argv or argv[0] in ("-h", "--help", "help"):
-_usage()
+if a in (["--help"], ["-h"]):
+print(__doc__.strip())
 return 0
-cmd = argv[0]
-rest = argv[1:]
-heuristic = "--heuristic" in rest
-as_json = "--json" in rest
-pos = [a for a in rest if not a.startswith("--")]
-
-def opt(name):
-if name in rest:
-i = rest.index(name)
-if i + 1 < len(rest):
-return rest[i + 1]
-return None
-
-if cmd == "check":
-return cmd_check()
-if cmd == "channel":
-if not pos:
-sys.stderr.write("seance: channel needs a <file>\n"); return 2
-rev = opt("--at")
-if not rev:
-sys.stderr.write("seance: channel needs --at <rev>\n"); return 2
-return cmd_channel(pos[0], rev, heuristic)
-if cmd == "dropped":
-if not pos:
-sys.stderr.write("seance: dropped needs a <file>\n"); return 2
-f = opt("--from"); t = opt("--to")
-if not f or not t:
-sys.stderr.write("seance: dropped needs --from <rev> --to <rev>\n"); return 2
-return cmd_dropped(pos[0], f, t, heuristic, as_json)
-if cmd == "seances":
-if not pos:
-sys.stderr.write("seance: seances needs a <file>\n"); return 2
-return cmd_seances(pos[0])
-sys.stderr.write(f"seance: unknown command '{cmd}'. Try --help.\n")
+if a == ["--selftest"]:
+return _selftest()
+if a == ["-"]:
+for n, line in enumerate(sys.stdin, 1):
+if not line.strip():
+continue
+try:
+req = json.loads(line)
+src, dst = req["from"], req["to"]
+except (ValueError, KeyError, TypeError):
+raise ValueError(f"line {n}: expected {{\"from\": [r, c], \"to\": [r, c]}}") from None
+got = cells(tuple(src) if isinstance(src, list) else src, tuple(dst) if isinstance(dst, list) else dst)
+print(_dump({"cells": [list(p) for p in got], "from": list(src), "to": list(dst)}))
+return 0
+if len(a) == 4:
+r0, c0, r1, c1 = (_int(x) for x in a)
+print(_dump([list(p) for p in cells((r0, c0), (r1, c1))]))
+return 0
+raise ValueError("usage: rook-line.py R0 C0 R1 C1 | - | --selftest | --help")
+except ValueError as err:
+print(f"rook-line: {err}", file=sys.stderr)
 return 2
 
 if __name__ == "__main__":
-sys.exit(main(sys.argv[1:]))
+sys.exit(main())
+
+rook-line.js 203 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+rook-line.js — the JavaScript twin of rook-line.py (v1): the cells a straight line passes through on a square grid,
+stepping only along rows and columns.
+
+Line for line the Python's walk: the line runs from the end that sorts first by (row, column); before each step it
+compares (2i + 1) * columns with (2j + 1) * rows and steps across the boundary crossed first; a corner tie is dealt
+round-robin, the first to the cell that sorts first. Held to the Python byte for byte by plumb/conform_js.py (the
+corpus through both command lines and a seeded fuzz against the live Python).
+
+THE JAVASCRIPT EDGE (where this twin and the Python part, on purpose)
+A cell's row and column must be safe whole numbers here (within -(2^53 - 1).. 2^53 - 1); the Python takes any size.
+A cell outside that range is refused (exit 2), never rounded. Inside it every answer is the Python's: the walk's
+comparisons switch to BigInt when a line is long enough for (2i + 1) * n to pass 2^51.
+The command line's whole numbers are ASCII digits; the Python also reads other Unicode decimal digits.
+
+USAGE (the Python's)
+rook-line.js R0 C0 R1 C1 the cells as one JSON line: [[r, c],...] (exit 0; 2 a malformed cell)
+rook-line.js - JSON lines on stdin, {"from": [r, c], "to": [r, c]}, one answer line each
+rook-line.js --selftest the built-in battery (exit 0 and SELFTEST PASS n/n)
+In JavaScript: cells([r0, c0], [r1, c1]) -> [[r, c],...]; count(a, b).
+
+MIT License. No dependencies, no network, no randomness, no clock.
+*/
+'use strict';
+
+const VERSION = 'v1';
+const PRINTED_EDGE = 'rook-line gives the cells of one straight line between two cell centres, stepping only along rows '
++ 'and columns; it does not draw curves, thick lines or anti-aliasing, and it does not join several lines into a path.';
+const JS_EDGE = 'a cell\'s row and column must be safe whole numbers (|v| <= 2^53 - 1); the Python takes any size';
+const BIG = 2 ** 25; // below this on both axes, (2i + 1) * n stays under 2^51: plain numbers are exact
+
+class CellError extends Error {}
+
+function cell(p) {
+if (!Array.isArray(p) || p.length!== 2) throw new CellError('a cell is two whole numbers (row, column), not ' + show(p));
+if (!p.every((v) => typeof v === 'number' && Number.isInteger(v))) throw new CellError('a cell is two whole numbers (row, column), not ' + show(p));
+if (!p.every((v) => Number.isSafeInteger(v))) throw new CellError('a cell past the JavaScript edge (' + JS_EDGE + '): ' + show(p));
+return [p[0], p[1]];
+}
+function show(p) { try { return JSON.stringify(p);} catch (e) { return String(p);}}
+const before = (p, q) => p[0] < q[0] || (p[0] === q[0] && p[1] < q[1]);
+
+function walk(s, e, forceBig) {
+let r = s[0], c = s[1];
+const nr = Math.abs(e[0] - s[0]), nc = Math.abs(e[1] - s[1]), sr = e[0] > s[0]? 1: -1, sc = e[1] > s[1]? 1: -1;
+const big =!!forceBig || nr >= BIG || nc >= BIG, NR = big? BigInt(nr): 0n, NC = big? BigInt(nc): 0n;
+let i = 0, j = 0, turn = 0;
+const out = [[r, c]];
+while (i < nr || j < nc) {
+let step;
+if (i === nr) step = 'c';
+else if (j === nc) step = 'r';
+else {
+let cmp;
+if (big) { const a = (2n * BigInt(i) + 1n) * NC, b = (2n * BigInt(j) + 1n) * NR; cmp = a < b? -1: a > b? 1: 0;}
+else { const a = (2 * i + 1) * nc, b = (2 * j + 1) * nr; cmp = a < b? -1: a > b? 1: 0;}
+if (cmp < 0) step = 'r';
+else if (cmp > 0) step = 'c';
+else {
+const first = before([r + sr, c], [r, c + sc])? 'r': 'c';
+step = turn === 0? first: (first === 'r'? 'c': 'r');
+turn ^= 1;
+}
+}
+if (step === 'r') { r += sr; i++;} else { c += sc; j++;}
+out.push([r, c]);
+}
+return out;
+}
+
+function cells(a, b) {
+a = cell(a); b = cell(b);
+return before(b, a)? walk(b, a).reverse(): walk(a, b);
+}
+// the test seam: the same walk with its comparisons forced into BigInt, so plumb/conform_js.py can hold the long-line
+// arithmetic to the Python on lines short enough to run (a line past 2^25 cells on an axis takes the BigInt path itself)
+function _cellsBig(a, b) {
+a = cell(a); b = cell(b);
+return before(b, a)? walk(b, a, true).reverse(): walk(a, b, true);
+}
+function count(a, b) {
+a = cell(a); b = cell(b);
+return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + 1;
+}
+
+// ---- the built-in battery (the Python's cases and laws) ---------------------------------------------------------
+function selftest() {
+const cases = [
+[[[3, 4], [3, 4]], [[3, 4]]],
+[[[2, 1], [2, 4]], [[2, 1], [2, 2], [2, 3], [2, 4]]],
+[[[0, 0], [2, 2]], [[0, 0], [0, 1], [1, 1], [2, 1], [2, 2]]],
+[[[2, 2], [0, 0]], [[2, 2], [2, 1], [1, 1], [0, 1], [0, 0]]],
+[[[0, 0], [1, 4]], [[0, 0], [0, 1], [0, 2], [1, 2], [1, 3], [1, 4]]],
+[[[0, 0], [-2, 2]], [[0, 0], [0, 1], [-1, 1], [-2, 1], [-2, 2]]],
+];
+let ok = 0;
+for (const [[a, b], want] of cases) {
+const got = cells(a, b);
+if (JSON.stringify(got) === JSON.stringify(want)) ok++; else process.stdout.write('FAIL ' + show(a) + ' -> ' + show(b) + ': ' + show(got) + '!= ' + show(want) + '\n');
+}
+let laws = 0, lawCases = 0;
+for (let r0 = -3; r0 < 4; r0++) for (let c0 = -3; c0 < 4; c0++) for (let r1 = -3; r1 < 4; r1++) for (let c1 = -3; c1 < 4; c1++) {
+lawCases++;
+const line = cells([r0, c0], [r1, c1]), back = cells([r1, c1], [r0, c0]).reverse();
+const good = line[0][0] === r0 && line[0][1] === c0 && line[line.length - 1][0] === r1 && line[line.length - 1][1] === c1
+&& line.length === count([r0, c0], [r1, c1]) && line.every((p, k) => k === 0 || Math.abs(p[0] - line[k - 1][0]) + Math.abs(p[1] - line[k - 1][1]) === 1)
+&& JSON.stringify(back) === JSON.stringify(line);
+if (good) laws++;
+}
+const total = cases.length + lawCases, pass = ok + laws;
+process.stdout.write((pass === total? 'SELFTEST PASS ': 'SELFTEST FAIL ') + pass + '/' + total + '\n');
+return pass === total? 0: 1;
+}
+
+// ---- the command line -----------------------------------------------------------------------------------------
+// The JSON-lines reader keeps each number's spelling: a number written with a point or an exponent is not a whole
+// number (Python's json reads 1.0 as a float, which a cell refuses), and an integer is read exactly (BigInt) before it
+// is checked against the JavaScript edge, never rounded first.
+const SPELLED = '\u0000n:';
+function parseKeepingNumbers(text) {
+let out = '', i = 0;
+while (i < text.length) {
+const ch = text[i];
+if (ch === '"') {
+let j = i + 1;
+while (j < text.length && text[j]!== '"') j += text[j] === '\\'? 2: 1;
+out += text.slice(i, j + 1); i = j + 1;
+} else if (ch === '-' || (ch >= '0' && ch <= '9')) {
+const m = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/.exec(text.slice(i));
+if (!m) { out += ch; i++; continue;}
+out += JSON.stringify(SPELLED + m[0]); i += m[0].length;
+} else { out += ch; i++;}
+}
+return JSON.parse(out);
+}
+function wholeOf(v) {
+if (typeof v === 'string' && v.startsWith(SPELLED)) {
+const t = v.slice(SPELLED.length);
+if (/[.eE]/.test(t)) return { float: t};
+const b = BigInt(t);
+if (b > BigInt(Number.MAX_SAFE_INTEGER) || b < -BigInt(Number.MAX_SAFE_INTEGER)) return { edge: t};
+return Number(b);
+}
+return v;
+}
+function cellFromJson(p) {
+if (!Array.isArray(p)) return p;
+const q = p.map(wholeOf);
+if (q.some((v) => v && typeof v === 'object' && 'edge' in v)) throw new CellError('a cell past the JavaScript edge (' + JS_EDGE + '): ' + show(q.map((v) => (v && v.edge) || v)));
+if (q.some((v) => v && typeof v === 'object' && 'float' in v)) throw new CellError('a cell is two whole numbers (row, column), not ' + show(q.map((v) => (v && v.float) || v)));
+return q;
+}
+function shownBack(p) { return p.map((v) => (typeof v === 'string' && v.startsWith(SPELLED)? Number(v.slice(SPELLED.length)): v));}
+function intArg(s) {
+if (!/^-?[0-9]+$/.test(s)) throw new CellError(JSON.stringify(s) + ' is not a whole number');
+const b = BigInt(s);
+if (b > BigInt(Number.MAX_SAFE_INTEGER) || b < -BigInt(Number.MAX_SAFE_INTEGER)) throw new CellError(s + ' is past the JavaScript edge (' + JS_EDGE + ')');
+return Number(b);
+}
+const dump = (o) => JSON.stringify(o);
+
+function main(argv) {
+try {
+if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) { process.stdout.write(HELP + '\n'); return 0;}
+if (argv.length === 1 && argv[0] === '--selftest') return selftest();
+if (argv.length === 1 && argv[0] === '-') {
+const lines = require('fs').readFileSync(0, 'utf8').split('\n');
+let n = 0;
+for (const line of lines) {
+n++;
+if (!line.trim()) continue;
+let src, dst;
+try {
+const req = parseKeepingNumbers(line);
+if (!req || typeof req!== 'object' || Array.isArray(req) ||!('from' in req) ||!('to' in req)) throw new Error('shape');
+src = req.from; dst = req.to;
+} catch (e) { throw new CellError('line ' + n + ': expected {"from": [r, c], "to": [r, c]}');}
+const got = cells(cellFromJson(src), cellFromJson(dst));
+process.stdout.write(dump({ cells: got, from: shownBack(src), to: shownBack(dst)}) + '\n');
+}
+return 0;
+}
+if (argv.length === 4) {
+const [r0, c0, r1, c1] = argv.map(intArg);
+process.stdout.write(dump(cells([r0, c0], [r1, c1])) + '\n');
+return 0;
+}
+throw new CellError('usage: rook-line.js R0 C0 R1 C1 | - | --selftest | --help');
+} catch (e) {
+if (e instanceof CellError) { process.stderr.write('rook-line: ' + e.message + '\n'); return 2;}
+throw e;
+}
+}
+const HELP = 'rook-line.js — the JavaScript twin of rook-line.py: the cells of a four-connected straight line.\n'
++ ' rook-line.js R0 C0 R1 C1 | - | --selftest | --help\n ' + PRINTED_EDGE + '\n The JavaScript edge: ' + JS_EDGE + '.';
+
+const api = { VERSION, PRINTED_EDGE, JS_EDGE, CellError, cells, count, selftest, _cellsBig};
+if (typeof module!== 'undefined' && module.exports) module.exports = api;
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['rook-line'] = api;}
+// exitCode, never process.exit(): exit() ends node before a piped stdout drains (lattice D9)
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+
+test_rook-line.js 40 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// test_rook-line.js — the JavaScript twin's own battery, in Node with nothing else: the selftest, every golden answer of
+// Plumb v1 byte for byte, the BigInt path equal to the plain one, and the JavaScript edge refused, never rounded.
+// The full proof against the live Python is plumb/conform_js.py; this battery is what the served home can run alone.
+'use strict';
+const fs = require('fs'), path = require('path');
+// the sibling, by a static path: a computed require reads as a dynamic import in shipped bytes (the Blueprint's crossing note)
+const HERE = __dirname, R = require('./rook-line.js');
+let bad = 0, n = 0;
+const ok = (cond, what) => { n++; if (!cond) { bad++; console.log('FAIL ' + what);}};
+const J = JSON.stringify;
+
+const out = process.stdout.write.bind(process.stdout);
+process.stdout.write = () => true;
+const self = R.selftest();
+process.stdout.write = out;
+ok(self === 0, 'the selftest passes');
+
+const plumb = path.join(HERE, 'plumb');
+if (fs.existsSync(path.join(plumb, 'golden-v1.json'))) {
+const gold = JSON.parse(fs.readFileSync(path.join(plumb, 'golden-v1.json'), 'utf8'));
+for (const name of Object.keys(gold).sort()) {
+const kase = JSON.parse(fs.readFileSync(path.join(plumb, 'corpus', name), 'utf8'));
+ok(J(R.cells(kase.from, kase.to)) === J(gold[name]), 'the golden answer for ' + name + ' comes back byte for byte');
+}
+}
+let same = true;
+for (let r0 = -6; r0 <= 6; r0++) for (let c0 = -6; c0 <= 6; c0 += 3) for (let r1 = -6; r1 <= 6; r1 += 2) for (let c1 = -6; c1 <= 6; c1++) {
+if (J(R.cells([r0, c0], [r1, c1]))!== J(R._cellsBig([r0, c0], [r1, c1]))) same = false;
+}
+ok(same, 'the BigInt path answers every line exactly as the plain path does');
+const E = Number.MAX_SAFE_INTEGER;
+ok(J(R.cells([E, -E], [E - 2, -E + 1])) === '[[9007199254740991,-9007199254740991],[9007199254740990,-9007199254740991],[9007199254740990,-9007199254740990],[9007199254740989,-9007199254740990]]', 'the last safe cells are walked exactly (the Python\'s answer)');
+let refused = 0;
+for (const p of [[E + 1, 0], [2 ** 60, 0], [1.5, 0], [true, 0], ['1', 0], [1, 2, 3]]) { try { R.cells(p, [0, 0]);} catch (e) { if (e instanceof R.CellError) refused++;}}
+ok(refused === 6, 'a cell past the JavaScript edge, a fraction, a boolean, a string and three numbers are refused, never rounded');
+ok(R.count([0, 0], [3, -4]) === 8 && R.cells([0, 0], [3, -4]).length === 8, 'count tells the length without listing the cells');
+console.log(bad? 'test_rook-line.js: ' + bad + ' of ' + n + ' failed': 'test_rook-line.js: ' + n + '/' + n + ' pass');
+process.exitCode = bad? 1: 0;
+
+test_rook-line.py 237 lines on GitHub →
+# SPDX-License-Identifier: MIT
+"""test_rook-line.py — the external battery for the rook-line gift. Each test's name is the behaviour it holds.
+
+python3 -m unittest test_rook-line (from this folder; it tests the rook-line.py beside it)
+
+The oracle below is a second method, not a second copy: it never walks a line. It looks at every cell in the box the
+two ends span and asks, in exact fractions, whether the ideal segment between the two cell centres passes through the
+cell's open square (the cell must be taken), only touches one of its corners (the cell is a corner candidate), or
+misses it. The walk must take every must-cell, never a missed one, and exactly one of the two cells at each corner.
+"""
+import importlib.util
+import os
+import random
+import subprocess
+import sys
+import unittest
+from fractions import Fraction as F
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PATH = os.path.join(HERE, "rook-line.py") # the build beside this file, always: a mutant is planted AS this file in a
+# sandbox folder (known-bad-rook-line.json), so the shipped test loads no
+# path an environment variable chose (the genesis clearance's dynamic-import)
+
+_spec = importlib.util.spec_from_file_location("rook_line", PATH) # a path the clearance folds statically
+R = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(R)
+
+# ---------------------------------------------------------------- the oracle (exact geometry, no walking)
+def _seg_hits_open_square(a, b, cell):
+"""Does the closed segment a->b (cell centres) meet the OPEN unit square centred on cell? Liang-Barsky clip in
+exact fractions against the open box: a positive-length overlap, or the segment's single point strictly inside."""
+(r0, c0), (r1, c1) = a, b
+lo_r, hi_r = F(cell[0]) - F(1, 2), F(cell[0]) + F(1, 2)
+lo_c, hi_c = F(cell[1]) - F(1, 2), F(cell[1]) + F(1, 2)
+t0, t1 = F(0), F(1)
+for p0, d, lo, hi in ((F(r0), F(r1 - r0), lo_r, hi_r), (F(c0), F(c1 - c0), lo_c, hi_c)):
+if d == 0:
+if not (lo < p0 < hi):
+return False
+continue
+ta, tb = (lo - p0) / d, (hi - p0) / d
+if ta > tb:
+ta, tb = tb, ta
+t0, t1 = max(t0, ta), min(t1, tb)
+if t0 < t1:
+return True
+if t0 == t1: # a single parameter: strictly inside only if the point is interior on both axes
+pr, pc = F(r0) + t0 * (r1 - r0), F(c0) + t0 * (c1 - c0)
+return lo_r < pr < hi_r and lo_c < pc < hi_c
+return False
+
+def oracle(a, b):
+"""-> (must, corners): the set of cells the segment passes through the inside of, and the list of corner ties in
+order along the segment from the canonical start, each the two candidate cells in (row, column) order."""
+s, e = (a, b) if a <= b else (b, a)
+rs, re_ = sorted((s[0], e[0]))
+cs, ce = sorted((s[1], e[1]))
+must = {(r, c) for r in range(rs, re_ + 1) for c in range(cs, ce + 1) if _seg_hits_open_square(s, e, (r, c))}
+corners = []
+nr, nc = e[0] - s[0], e[1] - s[1]
+if nr and nc:
+# lattice corners (r + 1/2, c + 1/2) on the segment, strictly between its ends
+pts = set()
+for i in range(0, 2 * abs(nr) + 1):
+# row coordinate s0 + (2i+1)/2 * sign: half-integers strictly between the ends
+hr = F(2 * i + 1, 2) * (1 if nr > 0 else -1)
+t = hr / nr
+if not (0 < t < 1):
+continue
+hc = t * nc
+if hc.denominator == 2: # the column coordinate is a half-integer too: a corner
+pts.add(t)
+for t in sorted(pts):
+pr, pc = F(s[0]) + t * nr, F(s[1]) + t * nc
+cand = []
+for dr in (F(-1, 2), F(1, 2)):
+for dc in (F(-1, 2), F(1, 2)):
+cell = (int(pr + dr), int(pc + dc))
+if cell not in must:
+cand.append(cell)
+corners.append(tuple(sorted(cand)))
+return must, corners
+
+def _orth(p, q):
+return abs(p[0] - q[0]) + abs(p[1] - q[1]) == 1
+
+def _rand_pair(rng, span):
+return ((rng.randint(-span, span), rng.randint(-span, span)), (rng.randint(-span, span), rng.randint(-span, span)))
+
+# ---------------------------------------------------------------- the battery
+class HandCases(unittest.TestCase):
+def test_a_single_cell_line_is_that_cell(self):
+self.assertEqual(R.cells((3, 4), (3, 4)), [(3, 4)])
+
+def test_a_line_along_a_row_is_every_cell_between_the_ends(self):
+self.assertEqual(R.cells((2, 1), (2, 5)), [(2, c) for c in range(1, 6)])
+
+def test_a_line_down_a_column_is_every_cell_between_the_ends(self):
+self.assertEqual(R.cells((5, 0), (1, 0)), [(r, 0) for r in range(5, 0, -1)])
+
+def test_a_diagonal_steps_only_along_rows_and_columns(self):
+line = R.cells((0, 0), (4, 4))
+self.assertEqual(len(line), 9)
+for p, q in zip(line, line[1:]):
+self.assertTrue(_orth(p, q), f"{p} -> {q} touches only at a corner")
+
+def test_a_two_by_two_diagonal_deals_its_two_corners_one_each_way(self):
+# first corner to the cell that sorts first (0,1), the second to the other way (2,1): no lean
+self.assertEqual(R.cells((0, 0), (2, 2)), [(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)])
+
+def test_a_shallow_line_with_no_corner_rides_the_nearer_cells(self):
+self.assertEqual(R.cells((0, 0), (1, 4)), [(0, 0), (0, 1), (0, 2), (1, 2), (1, 3), (1, 4)])
+
+def test_the_ends_are_always_the_first_and_last_cells(self):
+self.assertEqual(R.cells((7, -3), (-2, 9))[0], (7, -3))
+self.assertEqual(R.cells((7, -3), (-2, 9))[-1], (-2, 9))
+
+def test_a_malformed_end_is_refused(self):
+for bad in ((1.5, 2), (1, "2"), (1,), (True, 2), None):
+with self.assertRaises(ValueError):
+R.cells(bad, (0, 0))
+
+class Laws(unittest.TestCase):
+def test_drawn_backwards_it_is_the_same_cells_in_reverse(self):
+rng = random.Random(16_1250)
+for _ in range(3000):
+a, b = _rand_pair(rng, 40)
+self.assertEqual(R.cells(b, a), list(reversed(R.cells(a, b))), (a, b))
+
+def test_every_step_is_one_cell_along_a_row_or_a_column_and_never_back(self):
+rng = random.Random(7)
+for _ in range(3000):
+a, b = _rand_pair(rng, 40)
+line = R.cells(a, b)
+self.assertEqual(len(line), abs(a[0] - b[0]) + abs(a[1] - b[1]) + 1, (a, b))
+self.assertEqual(len(set(line)), len(line), (a, b))
+for p, q in zip(line, line[1:]):
+self.assertTrue(_orth(p, q), (a, b, p, q))
+
+def test_moved_across_the_grid_the_line_moves_with_it(self):
+rng = random.Random(11)
+for _ in range(1000):
+a, b = _rand_pair(rng, 30)
+t = (rng.randint(-500, 500), rng.randint(-500, 500))
+sh = lambda p: (p[0] + t[0], p[1] + t[1])
+self.assertEqual(R.cells(sh(a), sh(b)), [sh(p) for p in R.cells(a, b)], (a, b, t))
+
+def test_whole_numbers_only_so_huge_lines_are_exact(self):
+a, b = (0, 0), (10 ** 12, 10 ** 12 + 1) # far too long to list; its length is read without walking
+self.assertEqual(R.count(a, b), 2 * 10 ** 12 + 2)
+far = (10 ** 15, 3 * 10 ** 15)
+self.assertEqual(R.cells(far, (far[0] + 3, far[1] + 9)),
+[(far[0] + p[0], far[1] + p[1]) for p in R.cells((0, 0), (3, 9))])
+
+class Differential(unittest.TestCase):
+def _check(self, a, b):
+line = R.cells(a, b)
+must, corners = oracle(a, b)
+got = set(line)
+self.assertTrue(must <= got, f"{a}->{b}: misses a cell the line passes through: {sorted(must - got)}")
+extra = sorted(got - must)
+self.assertEqual(len(extra), len(corners), f"{a}->{b}: extra {extra} vs corners {corners}")
+for k, (lo, hi) in enumerate(corners):
+took = [c for c in (lo, hi) if c in got]
+self.assertEqual(len(took), 1, f"{a}->{b}: corner {k} took {took}")
+# round-robin from the canonical start: even corners to the cell that sorts first, odd to the other
+self.assertEqual(took[0], lo if k % 2 == 0 else hi, f"{a}->{b}: corner {k} {lo},{hi} took {took}")
+# Order, not only membership (Outside Read plat-line-tool/1, GPT F6: a mutant reversing every 7 x 9 path passed
+# a set comparison). On a monotone four-connected path each cell's Manhattan distance from the requested start
+# is its index, so the list must be the expected cells sorted by that distance, starting at a and ending at b.
+sa, sb = (int(a[0]), int(a[1])), (int(b[0]), int(b[1]))
+dist = [abs(r - sa[0]) + abs(c - sa[1]) for r, c in line]
+self.assertEqual(dist, list(range(len(line))), f"{a}->{b}: out of order from the start: {line}")
+self.assertEqual((line[0], line[-1]), (sa, sb), f"{a}->{b}: ends {line[0]},{line[-1]}")
+
+def test_the_cells_are_exactly_the_ones_the_segment_passes_through_plus_one_per_corner(self):
+rng = random.Random(1250)
+for _ in range(2500):
+self._check(*_rand_pair(rng, 12))
+
+def test_every_line_in_a_small_box_agrees_with_the_oracle(self):
+pts = [(r, c) for r in range(-3, 4) for c in range(-3, 4)]
+for a in pts:
+for b in pts:
+self._check(a, b)
+
+def test_lines_through_many_corners_deal_them_evenly(self):
+for n in range(1, 30):
+for (dr, dc) in ((n, n), (n, -n), (-n, n), (2 * n, 4 * n), (3 * n, -n)):
+self._check((0, 0), (dr, dc))
+line = R.cells((0, 0), (dr, dc))
+_, corners = oracle((0, 0), (dr, dc))
+firsts = sum(1 for lo, hi in corners if lo in line)
+self.assertLessEqual(abs(firsts - (len(corners) - firsts)), 1)
+
+class Surface(unittest.TestCase):
+def _run(self, *args, stdin=None):
+p = subprocess.run([sys.executable, PATH, *args], input=stdin, capture_output=True, text=True)
+return p.returncode, p.stdout, p.stderr
+
+def test_the_command_line_prints_the_cells_as_one_json_line(self):
+rc, out, _ = self._run("0", "0", "2", "2")
+self.assertEqual(rc, 0)
+self.assertEqual(out, "[[0,0],[0,1],[1,1],[2,1],[2,2]]\n")
+
+def test_a_stream_of_pairs_gets_one_answer_line_each(self):
+rc, out, _ = self._run("-", stdin='{"from":[0,0],"to":[0,2]}\n{"from":[1,1],"to":[1,1]}\n')
+self.assertEqual(rc, 0)
+self.assertEqual(out, '{"cells":[[0,0],[0,1],[0,2]],"from":[0,0],"to":[0,2]}\n'
+'{"cells":[[1,1]],"from":[1,1],"to":[1,1]}\n')
+
+def test_a_malformed_request_exits_2_and_says_why(self):
+rc, _, err = self._run("0", "0", "x", "2")
+self.assertEqual(rc, 2)
+self.assertIn("whole number", err)
+
+def test_the_printed_edge_is_in_the_help(self):
+rc, out, _ = self._run("--help")
+self.assertEqual(rc, 0)
+self.assertIn(R.PRINTED_EDGE, out.replace("\n ", " ").replace("\n", " "))
+
+def test_the_selftest_passes(self):
+rc, out, _ = self._run("--selftest")
+self.assertEqual(rc, 0, out)
+self.assertRegex(out, r"^SELFTEST PASS \d+/\d+$", "a silent exit 0 is no reading")
+
+if __name__ == "__main__":
+unittest.main()
 
 Take the whole folder →
 MIT
-Python standard library only (subprocess, re, json, difflib), deterministic, offline; git-history reader
+Python stdlib only, deterministic
 
 ---
 
-# Search the gifts — loopmmt.com
-https://loopmmt.com/gifts/search/
+# Rule Body — a Loop MMT gift
+https://loopmmt.com/gifts/rule-body/
 [coverage: optional · branch: gifts]
 
-Gifts · search · free · MIT
+The Board Shows Its Work. ← all gifts
 
-Find the tool by what it does.
+Rule Body
 
-One honest rank over every single-file gift in the cabinet. An empty query browses them all; type and it ranks. The rank is computed at query time — nothing is pre-sorted to sell you a tool.
-
-The chips below narrow to the gifts already classified by where they sit in a pipeline — source, transform, filter, fold, sink. A chip filters the set; it never re-ranks it. Text search always covers every gift, classified or not.
-
-Narrow by pipeline port-verb
-
-Gift search needs JavaScript. The gifts themselves are static pages — browse the whole cabinet at /gifts/.
-
-← Back to the full cabinet
-
----
-
-# Seed Terrain — a Loop MMT gift
-https://loopmmt.com/gifts/seed-terrain/
-[coverage: optional · branch: gifts]
-
-Land With No Edges. Every Lot Fits the Next. raise ← all gifts
-
-Seed Terrain
-
-Give it an integer seed and a window; get back the ground's heights. Every height is a function of its own cell, so the field has no edge: a lot is a window on it, and two lots that share cells share those heights exactly. The field is the shared terrain family's reference generator, byte for byte (value noise plus zero-sum refinement per size step); zoom blends a cell's corners into smooth terraces; genesis prints a lattice ready to fold. Zero dependencies, JavaScript, browser or Node.
+Give it a board's ordinance (each door a list of criteria), an application (the door and the rule to waive) and a reading of the lot and its district, and it decides: a finding for every criterion, pass, fail or can't tell, with the numbers and the reason, and the decision as their conjunction. Six kinds of criterion: an exact history (was it self-created?), a counted share (is it unique?), a threshold, a named stand-in against the neighbours' median, a fact, and a door's reach. Maine's variance test runs as data. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-seed-terrain draws a lot's ground heights from a seed on the shared terrain field; it does NOT route water, draw lakes, bedrock, cliffs or erratics, choose a scale, or turn a seed word into a seed.
+rule-body decides a board application from an ordinance and a reading it is given; it does NOT measure a lot, keep the application's stages or conditions (Loop Permit does), record a decision, or claim to be the law.
 
 Run it
 
-node seed-terrain.js genesis --seed 8 --size medium --zoom 8 --x0 0 --y0 0 --side 32 --units 48 | node lattice.js fold
-test_seed-terrain.js (51/51: blake2b against hashlib across the 128-byte block edge, Python's tuple repr, the field pinned to the reference at negative and far coordinates, rows y and columns x, a lot's edge shared with its neighbour, zoom pinned and its corner law, floor quantize, genesis accepted by the lattice gift, every refusal in order, a 100-acre genesis over 64 KiB through a pipe whole, the browser attach); conformance 169/169 against DIKW's reference generator and its anchored pointwise form; fuzz 1,500 SAME; kill sheet 26/26
+node rule-body.js decide case.json # the decision, criterion by criterion
+test_rule-body.js (26/26: the plan's six-lots example granted, a denial by share, history exact for the applicant, a prior owner, the town and the world, an incomplete log, share at the line, five operators, a stand-in in and past its band with the median read in number order, the practical-difficulty door, the fold in any order, every law by name and place, the caller's code never runs, frozen exports, the CLI, the browser attach)
 JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-seed-terrain.js 349 lines on GitHub →
+rule-body.js 429 lines on GitHub →
 #!/usr/bin/env node
-/* seed-terrain.js — a dependency-free gift that draws a lot's ground heights
-from an integer seed, as a window on one shared, unbounded terrain field.
-
-WHY THIS EXISTS. Two games on one shelf were about to grow two terrain
-generators: one draws whole worlds (DIKW), one draws house lots (the Plat).
-Two generators drift, and a lot cut from a world would stop matching the
-world it was cut from. This gift is the ONE field, written so that the
-height of a cell is a function of that cell alone. A lot is a window on
-the field: two lots that share cells share those heights exactly, so
-neighbouring lots share a watershed by construction, not by stitching.
-
-THE FIELD (the shared terrain family's reference construction, adopted
-cell for cell from the reference generator a world-building game uses):
-* macro: three layers of integer bilinear value noise on fixed periods
-(16, 8, 4 Small cells, times k = max(1, floor(region / 8))) with
-amplitudes 512, 256, 128, summed, on the Small grid;
-* detail: one refinement per size step (small 0, medium 1, large 2,
-huge 3). Each parent cell splits into a 2 x 2 block whose offsets sum
-to zero, so the block's mean is the parent EXACTLY (a Haar detail);
-the first step's amplitude is 64 and each step halves it;
-* the sea: `sea` notches of 64 units subtracted everywhere (-2..6).
-Every random number is blake2b (4-byte digest) over the Python repr of an
-integer tuple, read big-endian, so this gift and the Python reference
-compute the same bits on any engine. height(x, y) at step s is
-macro(x >> s, y >> s) + sum over steps of the offset of the cell's
-ancestor at that step,
-with floor division and arithmetic shifts, negatives included.
-
-ZOOM. A lot is usually far smaller than one cell of a world map, and the
-per-cell detail read one block per cell is static, not land (a lone bump
-or pit at every step boundary). With `zoom` m, block (x, y) lies inside
-field cell (floor(x / m), floor(y / m)) and takes the bilinear blend of
-that cell's four corners, floored: a smooth surface whose contours are
-terraces, passing EXACTLY through the field's height at every block whose
-coordinates are both multiples of m. zoom 1 is the field itself.
-
-SHAPE. Rows are y and columns are x: grid[r][c] is the height at
-(x0 + c, y0 + r), the shape the lattice's ground and a terrain record's
-heights grid already have. ground() quantizes on an absolute datum:
-floor(height / units), the sea at 0, so two lots' grounds agree where
-their windows overlap. genesis() wraps a ground grid as the lattice gift's
-create spec {side, zMin, zMax, ground}: zMin = min - below, zMax = max +
-above.
-
-EDGE: seed-terrain draws a lot's ground heights from a seed on the shared
-terrain field; it does NOT route water, draw lakes, bedrock, cliffs or
-erratics, choose a scale, or turn a seed word into a seed.
-
-Zero dependencies. MIT. Node or browser. The CLI's --hash uses node's own
-crypto; the module functions never hash with it, read a clock, or touch a
-file.
-*/
+// SPDX-License-Identifier: MIT
+// rule-body — a board's decision on an application: the door it came in by is a list of criteria, each judged pass,
+// fail or can't tell against a reading of the lot and its district, with its numbers and every reason it could not
+// tell; the decision is their conjunction (fail over can't tell over pass, the house's verdict-fold). A variance is
+// granted only when every criterion passes; one failure denies it, and the finding says which and by how much.
+//
+// Six kinds of criterion, one for each way a board's condition computes (the zoning KP §9):
+// history not self-created: no act by the applicant or a prior owner touched the waived measure (exact from a
+// complete log; the town's rezoning and the world's own doings never count)
+// share unique, not general: the waived rule binds on fewer than the declared share of the district's lots
+// threshold a declared model: the reading's measure stands in the criterion's relation to its number
+// stand-in essential character, a named stand-in: the lot's measure within a band of its neighbours' median
+// fact a yes-or-no term (in the shoreland zone; a feasible alternative) is the expected value
+// reach the door reaches the waived measure at all
+// Maine's undue hardship (30-A §4353(4)) is the door A ∧ B ∧ C ∧ D; practical difficulty (§4353(4-C)) is another, open
+// only where the ordinance carries it. The ordinance is data; the gift carries no town's numbers.
+//
+// node rule-body.js decide CASE.json CASE = {"ordinance", "application", "reading"}
+// node rule-body.js --help
+//
+// rule-body decides a board application from an ordinance and a reading it is given; it does NOT measure a lot, keep
+// the application's stages or conditions (Loop Permit does), record a decision, or claim to be the law.
+//
+// MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-const VERSION = 1;
-const SIZES = { small: 0, medium: 1, large: 2, huge: 3};
-const MACRO_PERIODS = [16, 8, 4];
-const MACRO_AMPS = [512, 256, 128];
-const DETAIL_AMP0 = 64;
-const SEA_NOTCH = 64;
-const SEA_RANGE = [-2, 6];
-const COORD_LIMIT = 1 << 30; // |x|, |y| stay inside 32-bit shifts
-const REGION_MAX = 1 << 16; // keeps every bilinear sum exact in a double
-const SIDE_MAX = 4096; // resource bound on a window's side
-const ZOOM_MAX = 256; // blocks per field cell, at most
-const Z_LIMIT = 1 << 20; // the lattice gift's bound on |z|
+const VERSION = 'v1';
+const EDGE = 'rule-body decides a board application from an ordinance and a reading it is given; it does NOT measure a '
++ 'lot, keep the application\'s stages or conditions (Loop Permit does), record a decision, or claim to be the law.';
+const KINDS = Object.freeze(['fact', 'history', 'reach', 'share', 'stand-in', 'threshold']);
+const ACTORS = Object.freeze(['applicant', 'prior-owner', 'town', 'world']);
+const SELF = Object.freeze(['applicant', 'prior-owner']);
+const READING_KEYS = Object.freeze(['district', 'facts', 'history', 'measures', 'neighbours']);
+const FIELDS = Object.freeze({ // each kind's own keys, beside id and kind, in the order they are judged
+fact: ['fact', 'expect'], history: [], reach: ['measures'], share: ['share'], 'stand-in': ['measure', 'band'],
+threshold: ['measure', 'op', 'value']});
+const LIMITS = Object.freeze({ doors: 8, criteria: 32, measures: 64, facts: 64, acts: 4096, actMeasures: 16,
+neighbours: 1024, reach: 16, lots: 2147483647, magnitude: 1125899906842624}); // magnitude 2^50
+const NAME = /^[a-z0-9-]{1,32}$/;
+function no(law, at) { return { ok: false, law, at: at === undefined? null: at};}
 
-function no(reason, extra) { return Object.assign({ ok: false, reason}, extra || {});}
-function isInt(n) { return typeof n === 'number' && Number.isInteger(n);}
+// ---- reading the caller's values: the house's caller-reader, stamped from its one source ----
+/* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
+its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
+asked for, enumerable or not, and a symbol key is no key; keys come back in UTF-16 code-unit order; a list's length
+must be a safe whole number and the list is read index by index (a hole is no list). A Proxy is outside the promise:
+its traps are the caller's own code and reflection must call them, so whatever they answer is judged like any value,
+and a trap that throws (or a revoked Proxy) is no value, refused at its place by the caller, never thrown.
+Callers walk a map key by key: keys(o), then own(o, k) for each key after its key law holds, so an earlier broken
+law always wins over a later value. Joins: palette-binding (where it was first written, after that Gift's first
+outside read), style-check (whose first outside read hardened it), lattice-lookup. */
+const isList = (v) => { try { return Array.isArray(v);} catch (e) { return null;}}; // a revoked Proxy throws: neither
+const isObj = (v) => v!== null && typeof v === 'object' && isList(v) === false;
+const ABSENT = Symbol('absent');
+// A Proxy's traps are the caller's own code, and reflection must call them, so a Proxy is outside the promise that no
+// caller code runs: whatever its traps answer is judged like any value, and a trap that throws (or a revoked Proxy)
+// is no value, refused at its place, never thrown. For plain objects and arrays no caller code ever runs.
+function own(o, k) { // kills: reader-getter (the descriptor, never o[k])
+let d;
+try { d = Reflect.getOwnPropertyDescriptor(o, k);} catch (e) { return ABSENT;}
+return d!== undefined && 'value' in d? d.value: ABSENT;
+}
+// the own string keys of o, enumerable or not, in UTF-16 code-unit order; null when o has a symbol key or cannot be read
+function keys(o) {
+let k;
+try { k = Reflect.ownKeys(o);} catch (e) { return null;} // kills: reader-own-keys (every own key, not Object.keys)
+if (k.some((x) => typeof x!== 'string')) return null;
+return k.slice().sort();
+}
+// a record: own keys exactly ks, each a plain value; else null
+function record(o, ks) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null || k.length!== ks.length ||!k.every((x, i) => x === ks[i])) return null;
+const out = {};
+for (const x of ks) { const v = own(o, x); if (v === ABSENT) return null; out[x] = v;}
+return out;
+}
+// a list of lo..hi entries, its length a safe whole number, read by index; a hole or a getter at an index is no list;
+// other own keys are never read
+function list(a, lo, hi) {
+if (!isList(a)) return null;
+const n = own(a, 'length');
+if (!Number.isSafeInteger(n) || n < lo || n > hi) return null; // kills: reader-length (NaN passes both bounds)
+const out = [];
+for (let i = 0; i < n; i++) { const v = own(a, String(i)); if (v === ABSENT) return null; out.push(v);}
+return out;
+}
+/* <<< gift-block caller-reader <<< */
 
-/* ---- blake2b, 4-byte digest, 64-bit words held as (lo, hi) 32-bit pairs ---- */
-const IV = new Uint32Array([
-0xf3bcc908, 0x6a09e667, 0x84caa73b, 0xbb67ae85, 0xfe94f82b, 0x3c6ef372, 0x5f1d36f1, 0xa54ff53a,
-0xade682d1, 0x510e527f, 0x2b3e6c1f, 0x9b05688c, 0xfb41bd6b, 0x1f83d9ab, 0x137e2179, 0x5be0cd19]);
-const SIGMA = [
-[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
-[11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4], [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
-[9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13], [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
-[12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11], [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
-[6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5], [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]];
-const V = new Uint32Array(32), M = new Uint32Array(32), H = new Uint32Array(16);
+// ---- canonical JSON of a plain value: the house's plain-canonical, stamped from its one source ----
+/* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
+block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
+record's keys are all its own string keys, enumerable or not, in UTF-16 code-unit order; a list is read index by
+index under a safe whole-number length. Anything that is not plain JSON — a value behind a getter, a symbol key, a
+hole, a number that is not finite, a function, a nesting past 256, a Proxy whose trap throws — makes the answer
+null, never a throw and never a guess. A gift's own answers are plain, so they always serialize. Joins: use-map and
+roof-plan (written after use-map's first outside read, finding 1: the exported serializer ran a caller's getter,
+map method and species). */
+function canonical(v) { return plainCanon(v, 0);}
+function plainCanon(v, depth) {
+if (depth > 256) return null;
+if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+if (typeof v === 'number') return Number.isFinite(v)? JSON.stringify(v): null;
+if (isList(v) === true) {
+const n = own(v, 'length');
+if (!Number.isSafeInteger(n) || n < 0) return null;
+const parts = [];
+for (let i = 0; i < n; i++) {
+const x = own(v, String(i));
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(s);
+}
+return '[' + parts.join(',') + ']';
+}
+if (isObj(v)) {
+const k = keys(v);
+if (k === null) return null;
+const parts = [];
+for (const key of k) {
+const x = own(v, key);
+const s = x === ABSENT? null: plainCanon(x, depth + 1);
+if (s === null) return null;
+parts.push(JSON.stringify(key) + ':' + s);
+}
+return '{' + parts.join(',') + '}';
+}
+return null;
+}
+/* <<< gift-block plain-canonical <<< */
 
-function add64(a, b) { // V[a] += V[b]
-const lo = V[a] + V[b];
-V[a + 1] = V[a + 1] + V[b + 1] + (lo > 0xffffffff? 1: 0);
-V[a] = lo;
+// ---- the verdict words and their fold: the house's verdict-fold, stamped from its one source ----
+/* >>> gift-block verdict-fold · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* verdict-fold: the house's three verdict words for a predicate over a lot, and the one fold over them (the Plat's plan
+§3.1 item 7: "pass, fail or can't tell, computed, with reasons"). A finding is 'pass', 'fail' or 'cant-tell'; a set of
+findings folds as the strong-Kleene AND with fail as false: any fail fails, else any can't tell (or nothing judged at
+all) can't tell, else it passes. Can't tell never reads clean (P-079 Tri-State CANNOT-TELL), and an empty set is never
+a pass (P-080 Denominator or CANNOT-TELL). holds(have, op, need) applies one of five operators to two numbers; a
+tenant's own laws say which operators it admits. Pure, no state, no caller code. Joins: commission-predicates (where
+it was first written, S01.1808), rule-body (the board's decision, the same fold over its criteria). */
+const VERDICTS = Object.freeze(['pass', 'fail', 'cant-tell']);
+const CMP_OPS = Object.freeze(['<', '<=', '=', '>=', '>']);
+function holds(have, op, need) { // kills: fold-op (each operator its own comparison)
+return op === '<'? have < need: op === '<='? have <= need: op === '='? have === need: op === '>='? have >= need: have > need;
 }
-function add64m(a, i) { // V[a] += M[i]
-const lo = V[a] + M[i];
-V[a + 1] = V[a + 1] + M[i + 1] + (lo > 0xffffffff? 1: 0);
-V[a] = lo;
+function foldVerdicts(vs) { // kills: fold-order (fail over can't tell over pass) · fold-empty (nothing judged can't tell)
+return vs.includes('fail')? 'fail': (vs.length === 0 || vs.includes('cant-tell'))? 'cant-tell': 'pass';
 }
-function xorRotr(d, a, n) { // V[d] = rotr64(V[d] ^ V[a], n)
-const lo = V[d] ^ V[a], hi = V[d + 1] ^ V[a + 1];
-if (n === 32) { V[d] = hi; V[d + 1] = lo; return;}
-if (n < 32) {
-V[d] = (lo >>> n) | (hi << (32 - n)); V[d + 1] = (hi >>> n) | (lo << (32 - n)); return;
-}
-const m = n - 32; // 63: rotate right 63 = left 1
-V[d] = (hi >>> m) | (lo << (32 - m)); V[d + 1] = (lo >>> m) | (hi << (32 - m));
-}
-function G(a, b, c, d, x, y) {
-add64(a, b); add64m(a, x); xorRotr(d, a, 32);
-add64(c, d); xorRotr(b, c, 24);
-add64(a, b); add64m(a, y); xorRotr(d, a, 16);
-add64(c, d); xorRotr(b, c, 63);
-}
-function compress(block, off, count, last) {
-for (let i = 0; i < 16; i++) { V[i] = H[i]; V[i + 16] = IV[i];}
-V[24] ^= count; V[25] ^= Math.floor(count / 0x100000000);
-if (last) { V[28] = ~V[28]; V[29] = ~V[29];}
-for (let i = 0; i < 32; i++) {
-const p = off + i * 4;
-M[i] = (block[p] | (block[p + 1] << 8) | (block[p + 2] << 16) | (block[p + 3] << 24)) >>> 0;
-}
-for (let r = 0; r < 12; r++) {
-const s = SIGMA[r % 10];
-G(0, 8, 16, 24, s[0] * 2, s[1] * 2); G(2, 10, 18, 26, s[2] * 2, s[3] * 2);
-G(4, 12, 20, 28, s[4] * 2, s[5] * 2); G(6, 14, 22, 30, s[6] * 2, s[7] * 2);
-G(0, 10, 20, 30, s[8] * 2, s[9] * 2); G(2, 12, 22, 24, s[10] * 2, s[11] * 2);
-G(4, 14, 16, 26, s[12] * 2, s[13] * 2); G(6, 8, 18, 28, s[14] * 2, s[15] * 2);
-}
-for (let i = 0; i < 16; i++) H[i] ^= V[i] ^ V[i + 16];
-}
-/* blake2b32(ascii) -> the 4-byte digest read big-endian, as hashlib.blake2b(s, digest_size=4) */
-function blake2b32(text) {
-H.set(IV);
-H[0] ^= 0x01010004; // param block: digest length 4, no key, fanout 1, depth 1
-const n = text.length, blocks = Math.max(1, Math.ceil(n / 128));
-const buf = new Uint8Array(blocks * 128);
-for (let i = 0; i < n; i++) buf[i] = text.charCodeAt(i);
-for (let b = 0; b < blocks; b++) {
-const last = b === blocks - 1;
-compress(buf, b * 128, last? n: (b + 1) * 128, last);
-}
-const w = H[0]; // the first four output bytes are H[0]'s low word, little-endian
-return (((w & 0xff) << 24) | (((w >>> 8) & 0xff) << 16) | (((w >>> 16) & 0xff) << 8) | (w >>> 24)) >>> 0;
-}
+/* <<< gift-block verdict-fold <<< */
 
-/* pyRepr(tuple) — Python's repr of a tuple, on the hash key's domain only: safe integers and identifier strings
-([A-Za-z0-9_], which Python quotes plainly). A one-item tuple keeps its comma. Anything else throws: this is the
-key writer, not a general repr (Outside Read the-plat-seed-terrain/1, finding 3). */
-function pyRepr(items) {
-const parts = items.map((v) => {
-if (typeof v === 'string' && /^[A-Za-z0-9_]*$/.test(v)) return "'" + v + "'";
-if (Number.isSafeInteger(v)) return String(v);
-throw new TypeError('pyRepr: outside the hash key domain (safe integers, identifier strings)');
-});
-return '(' + parts.join(', ') + (parts.length === 1? ',)': ')');
+// ---- writing the answer: the house's full-write, stamped from its one source ----
+/* >>> gift-block full-write · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* full-write: write a whole answer to stdout, all of it or none of it. Node reports a write to a regular file that
+only partly fit (a full disk, a file-size limit, a quota) as a success and drops the count, so into a regular file
+the bytes are counted here, and an answer that did not all fit is taken back out, but only when the file grew by
+exactly what this run wrote: then nothing that was there before and nothing another writer added is removed.
+Into a pipe or a terminal the answer is one write. A reader that has gone away (EPIPE) is not an error. Any other
+failure to write sets process.exitCode to failCode and says so in one line on stderr, prefixed with name.
+Never throws. The shape is cosine-fold's emit() (the cosine-fold Gift, Plumb v2).
+Joins: cosine-fold's emit() (the same logic, left in place: its bytes are the blessed ones). */
+function fullWrite(text, failCode, name) {
+var fs = require("fs"), st = null, said = false;
+function failed(e, kept) {
+if (said || (e && e.code === "EPIPE")) return;
+said = true;
+var what = kept === 0? ": nothing was kept": (kept > 0? ": a partial file may remain": "");
+try { process.stderr.write(name + ": cannot write the whole output (" + ((e && e.code) || "error") + ")" + what + "\n");} catch (x) {}
+process.exitCode = failCode;
 }
-function sym(seed, amp, items) {
-return blake2b32(pyRepr([seed].concat(items))) % (2 * amp + 1) - amp;
+try { st = fs.fstatSync(1);} catch (x) {}
+if (st && st.isFile()) {
+var buf = Buffer.from(String(text), "utf8"), off = 0;
+try {
+while (off < buf.length) {
+var n = fs.writeSync(1, buf, off, buf.length - off);
+if (!(n > 0)) { var short = new Error("short write"); short.code = "EIO"; throw short;}
+off += n;
 }
+} catch (e) {
+var kept = off;
+try { if (off > 0 && fs.fstatSync(1).size === st.size + off) { fs.ftruncateSync(1, st.size); kept = 0;}} catch (x) {}
+failed(e, kept);
+}
+return;
+}
+process.stdout.on("error", function (e) { failed(e);});
+process.stdout.write(String(text), function (e) { if (e) failed(e);});
+}
+/* <<< gift-block full-write <<< */
 
-/* field({seed, size, region = 8, sea = 0, zoom = 1}) -> {ok, field} */
-function field(spec) {
-if (!spec || typeof spec!== 'object') return no('spec-not-object');
-const { seed, size} = spec;
-const region = spec.region === undefined? 8: spec.region;
-const sea = spec.sea === undefined? 0: spec.sea;
-const zoom = spec.zoom === undefined? 1: spec.zoom;
-if (!Number.isSafeInteger(seed)) return no('seed-not-int');
-if (!Object.prototype.hasOwnProperty.call(SIZES, size)) return no('size-unknown', { sizes: Object.keys(SIZES)});
-if (!isInt(region) || region < 1 || region > REGION_MAX) return no('region-out-of-range');
-if (!isInt(sea) || sea < SEA_RANGE[0] || sea > SEA_RANGE[1]) return no('sea-out-of-range', { range: SEA_RANGE});
-if (!isInt(zoom) || zoom < 1 || zoom > ZOOM_MAX) return no('zoom-out-of-range', { max: ZOOM_MAX});
-const k = Math.max(1, Math.floor(region / 8));
-const layers = MACRO_PERIODS.map((q, i) => [Math.max(1, q * k), MACRO_AMPS[i]]);
-return { ok: true, field: { v: VERSION, seed, size, step: SIZES[size], k, sea, zoom, layers,
-corner: new Map(), offsets: new Map(), cells: new Map()}};
+// ---- small readers over the caller-reader ----
+const isName = (v) => typeof v === 'string' && NAME.test(v);
+const whole = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
+const value = (v) => whole(v, -LIMITS.magnitude, LIMITS.magnitude);
+// a record whose own keys are within `allowed` and include `required`: the values, read once (a value behind a getter
+// is kept as ABSENT, so the field's own law refuses it at its own place); else null
+function some(o, allowed, required) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null ||!k.every((x) => allowed.includes(x)) ||!required.every((x) => k.includes(x))) return null;
+const out = {};
+for (const x of k) out[x] = own(o, x);
+return out;
 }
+// a map of 0..max names to values passing `ok`: a Map in key order, else null
+function nameMap(o, max, ok) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null || k.length > max) return null;
+const out = new Map();
+for (const x of k) { const v = own(o, x); if (!isName(x) ||!ok(v)) return null; out.set(x, v);}
+return out;
+}
+const names = (v, lo, hi) => { const a = list(v, lo, hi); return a!== null && a.every(isName)? a: null;};
 
-function cornerValue(F, layer, amp, gx, gy) {
-const key = layer + ',' + gx + ',' + gy;
-let v = F.corner.get(key);
-if (v === undefined) { v = sym(F.seed, amp, [layer, gx, gy]); F.corner.set(key, v);}
-return v;
+// ---- the ordinance: judged like a pack, every law in one order ----
+function readCriterion(c, at) {
+const o = some(c, ['band', 'expect', 'fact', 'id', 'kind', 'measure', 'measures', 'op', 'share', 'value'], []);
+if (o === null) return no('criterion-shape', at);
+if (!isName(o.id)) return no('criterion-id', at);
+if (!KINDS.includes(o.kind)) return no('criterion-kind', at);
+const want = ['id', 'kind'].concat(FIELDS[o.kind]).sort();
+const have = Object.keys(o).sort();
+if (have.length!== want.length ||!have.every((x, i) => x === want[i])) return no('criterion-shape', at);
+const out = { id: o.id, kind: o.kind};
+for (const f of FIELDS[o.kind]) {
+const v = o[f];
+let good;
+if (f === 'share') {
+const s = list(v, 2, 2);
+good = s!== null && whole(s[1], 1, LIMITS.lots) && whole(s[0], 0, s[1]);
+if (good) out.share = [s[0], s[1]];
+} else if (f === 'measure' || f === 'fact') { good = isName(v); out[f] = v;}
+else if (f === 'op') { good = CMP_OPS.includes(v); out.op = v;}
+else if (f === 'value') { good = value(v); out.value = v;}
+else if (f === 'band') { good = whole(v, 0, LIMITS.magnitude); out.band = v;}
+else if (f === 'expect') { good = typeof v === 'boolean'; out.expect = v;}
+else { const m = names(v, 1, LIMITS.reach); good = m!== null; out.measures = m;}
+if (!good) return no('criterion-field', at + '.' + f);
 }
-function macro(F, x, y) {
-let total = 0;
-for (let layer = 0; layer < F.layers.length; layer++) {
-const [p, amp] = F.layers[layer];
-const gy = Math.floor(y / p), fy = y - gy * p, gx = Math.floor(x / p), fx = x - gx * p;
-const v00 = cornerValue(F, layer, amp, gx, gy), v10 = cornerValue(F, layer, amp, gx + 1, gy);
-const v01 = cornerValue(F, layer, amp, gx, gy + 1), v11 = cornerValue(F, layer, amp, gx + 1, gy + 1);
-const top = v00 * (p - fx) + v10 * fx, bot = v01 * (p - fx) + v11 * fx;
-total += Math.floor((top * (p - fy) + bot * fy) / (p * p));
-}
-return total;
-}
-function offset(F, step, px, py, child) {
-const key = step + ',' + px + ',' + py;
-let abc = F.offsets.get(key);
-if (abc === undefined) {
-const amp = Math.max(1, DETAIL_AMP0 >> (step - 1));
-const a = sym(F.seed, amp, ['d', step, px, py, 0]), b = sym(F.seed, amp, ['d', step, px, py, 1]);
-const c = sym(F.seed, amp, ['d', step, px, py, 2]);
-abc = [a, b, c, -(a + b + c)];
-F.offsets.set(key, abc);
-}
-return abc[child];
-}
-
-/* heightAt(field, x, y) -> the field's integer height at one cell (no range check: use window for that) */
-function heightAt(F, x, y) {
-const s = F.step;
-let v = macro(F, x >> s, y >> s);
-for (let step = 1; step <= s; step++) {
-const shift = s - step, cx = x >> shift, cy = y >> shift;
-v += offset(F, step, cx >> 1, cy >> 1, ((cy & 1) << 1) | (cx & 1));
-}
-return v - F.sea * SEA_NOTCH;
-}
-
-/* sampleAt(field, x, y) -> the height at block (x, y) with `zoom` blocks per field cell: bilinear between the four
-cell corners around it, floored, so a block on a corner (x, y both multiples of zoom) is that cell's height exactly */
-function cellAt(F, cx, cy) {
-const key = cx + ',' + cy;
-let v = F.cells.get(key);
-if (v === undefined) { v = heightAt(F, cx, cy); F.cells.set(key, v);}
-return v;
-}
-function sampleAt(F, x, y) {
-const m = F.zoom;
-if (m === 1) return heightAt(F, x, y);
-const cy = Math.floor(y / m), fy = y - cy * m, cx = Math.floor(x / m), fx = x - cx * m;
-const s = cellAt(F, cx, cy) * (m - fx) * (m - fy) + cellAt(F, cx + 1, cy) * fx * (m - fy) +
-cellAt(F, cx, cy + 1) * (m - fx) * fy + cellAt(F, cx + 1, cy + 1) * fx * fy;
-return Math.floor(s / (m * m));
-}
-
-function checkWindow(w) {
-if (!w || typeof w!== 'object') return no('window-not-object');
-const { x0, y0, side} = w;
-if (!isInt(side) || side < 1 || side > SIDE_MAX) return no('side-out-of-range', { max: SIDE_MAX});
-if (!isInt(x0) ||!isInt(y0)) return no('origin-not-int');
-if (x0 < -COORD_LIMIT || y0 < -COORD_LIMIT || x0 + side > COORD_LIMIT || y0 + side > COORD_LIMIT) {
-return no('origin-out-of-range', { limit: COORD_LIMIT});
-}
-return { ok: true};
-}
-
-/* heights(spec, {x0, y0, side}) -> {ok, heights}: heights[r][c] = height at (x0 + c, y0 + r) */
-function heights(spec, w) {
-const f = field(spec); if (!f.ok) return f;
-const okw = checkWindow(w); if (!okw.ok) return okw;
-const F = f.field, grid = [];
-for (let r = 0; r < w.side; r++) {
-const row = new Array(w.side);
-for (let c = 0; c < w.side; c++) row[c] = sampleAt(F, w.x0 + c, w.y0 + r);
-grid.push(row);
-}
-return { ok: true, heights: grid};
-}
-
-/* quantize(heights, units) -> floor(h / units) on the absolute datum */
-function quantize(heights, units) {
-return heights.map((row) => row.map((v) => Math.floor(v / units)));
-}
-
-/* ground(spec, {x0, y0, side, units}) -> {ok, ground} in whole vertical steps */
-function ground(spec, w) {
-if (!w ||!isInt(w.units) || w.units < 1) return no('units-not-positive-int');
-const got = heights(spec, w); if (!got.ok) return got;
-return { ok: true, ground: quantize(got.heights, w.units)};
-}
-
-/* genesis(spec, {x0, y0, side, units, below = 4, above = 16}) -> {ok, genesis}: the lattice gift's create spec */
-function genesis(spec, w) {
-const below = w && w.below!== undefined? w.below: 4;
-const above = w && w.above!== undefined? w.above: 16;
-if (!isInt(below) || below < 0 ||!isInt(above) || above < 0) return no('band-margin-not-natural');
-const got = ground(spec, w); if (!got.ok) return got;
-let lo = Infinity, hi = -Infinity;
-for (const row of got.ground) for (const v of row) { if (v < lo) lo = v; if (v > hi) hi = v;}
-const zMin = lo - below, zMax = hi + above;
-if (zMin < -Z_LIMIT || zMax > Z_LIMIT) return no('z-beyond-limit');
-if (!(zMin < zMax)) return no('z-band-empty');
-return { ok: true, genesis: { side: w.side, zMin, zMax, ground: got.ground}};
+return { ok: true, c: out};
 }
 
-const api = { VERSION, SIZES, SEA_RANGE, SIDE_MAX, COORD_LIMIT, ZOOM_MAX, blake2b32, pyRepr, field, heightAt, sampleAt, heights,
-quantize, ground, genesis};
+function readOrdinance(o0) {
+const o = some(o0, ['body', 'doors', 'id', 'v'], ['body', 'doors', 'id', 'v']);
+if (o === null) return no('ordinance-shape');
+if (o.v!== 1) return no('version');
+if (!isName(o.id)) return no('id');
+if (!isName(o.body)) return no('body');
+if (!isObj(o.doors)) return no('doors');
+const dk = keys(o.doors);
+if (dk === null || dk.length < 1 || dk.length > LIMITS.doors) return no('doors');
+const doors = new Map();
+for (const name of dk) {
+if (!isName(name)) return no('doors', name);
+const cs = list(own(o.doors, name), 1, LIMITS.criteria);
+if (cs === null) return no('door-criteria', name);
+const out = [], ids = new Set();
+for (let i = 0; i < cs.length; i++) {
+const at = name + '.' + i;
+const r = readCriterion(cs[i], at);
+if (!r.ok) return r;
+if (ids.has(r.c.id)) return no('criterion-id-repeat', at);
+ids.add(r.c.id);
+out.push(r.c);
+}
+doors.set(name, out);
+}
+return { ok: true, id: o.id, body: o.body, doors};
+}
+
+function readApplication(a0, ord) {
+const a = some(a0, ['door', 'waives'], ['door', 'waives']);
+if (a === null || typeof a.door!== 'string') return no('application-shape');
+if (!ord.doors.has(a.door)) return no('door', a.door);
+if (!isName(a.waives)) return no('waives');
+return { ok: true, door: a.door, waives: a.waives};
+}
+
+// ---- the reading: known fields only, each judged ----
+function readReading(r0) {
+const r = some(r0, READING_KEYS, []);
+if (r === null) return no('reading-shape');
+const out = {};
+if ('measures' in r) {
+const m = nameMap(r.measures, LIMITS.measures, value);
+if (m === null) return no('measures');
+out.measures = m;
+}
+if ('neighbours' in r) {
+const m = nameMap(r.neighbours, LIMITS.measures, (v) => { const a = list(v, 0, LIMITS.neighbours); return a!== null && a.every(value);});
+if (m === null) return no('neighbours');
+out.neighbours = new Map([...m].map(([k, v]) => [k, list(v, 0, LIMITS.neighbours)]));
+}
+if ('district' in r) {
+const d = record(r.district, ['binding', 'lots']);
+if (d === null ||!whole(d.lots, 0, LIMITS.lots) ||!whole(d.binding, 0, d.lots)) return no('district');
+out.district = d;
+}
+if ('history' in r) {
+const h = record(r.history, ['acts', 'complete']);
+const acts = h === null? null: list(h.acts, 0, LIMITS.acts);
+if (acts === null || typeof h.complete!== 'boolean') return no('history');
+const read = [];
+for (const x of acts) {
+const a = record(x, ['by', 'measures']);
+const m = a === null? null: names(a.measures, 0, LIMITS.actMeasures);
+if (m === null ||!ACTORS.includes(a.by)) return no('history');
+read.push({ by: a.by, measures: m});
+}
+out.history = { complete: h.complete, acts: read};
+}
+if ('facts' in r) {
+const f = nameMap(r.facts, LIMITS.facts, (v) => typeof v === 'boolean');
+if (f === null) return no('facts');
+out.facts = f;
+}
+return { ok: true, reading: out};
+}
+
+// ---- the criteria ----
+const reason = (why, what) => ({ reason: why, what: what === undefined? null: what});
+
+function judgeCriterion(c, waives, rd) {
+const f = { criterion: c.id, kind: c.kind, verdict: 'cant-tell', have: null, need: null, why: []};
+let verdict = null; // pass or fail when the numbers decide it
+if (c.kind === 'history') {
+if (!rd.history) f.why.push(reason('fact', 'history'));
+else {
+f.need = 0;
+f.have = rd.history.acts.filter((a) => SELF.includes(a.by) && a.measures.includes(waives)).length;
+if (f.have > 0) verdict = 'fail'; // one self-created act is enough, whatever is unknown
+else if (!rd.history.complete) f.why.push(reason('history', 'incomplete'));
+else verdict = 'pass';
+}
+} else if (c.kind === 'share') {
+f.share = c.share;
+if (!rd.district) f.why.push(reason('fact', 'district'));
+else {
+f.have = rd.district.binding; f.need = rd.district.lots;
+if (f.need === 0) f.why.push(reason('empty', 'district'));
+else verdict = rd.district.binding * c.share[1] < c.share[0] * rd.district.lots? 'pass': 'fail';
+}
+} else if (c.kind === 'threshold') {
+f.op = c.op; f.need = c.value;
+if (rd.measures && rd.measures.has(c.measure)) {
+f.have = rd.measures.get(c.measure);
+verdict = holds(f.have, c.op, c.value)? 'pass': 'fail';
+} else f.why.push(reason('fact', c.measure));
+} else if (c.kind === 'stand-in') {
+f.band = c.band; f.stand_in = true;
+if (rd.measures && rd.measures.has(c.measure)) f.have = rd.measures.get(c.measure);
+else f.why.push(reason('fact', c.measure));
+const ns = rd.neighbours? rd.neighbours.get(c.measure): undefined;
+let twice = null; // twice the neighbours' median, a whole number
+if (ns === undefined) f.why.push(reason('fact', 'neighbours'));
+else if (ns.length === 0) f.why.push(reason('empty', 'neighbours'));
+else {
+const s = ns.slice().sort((x, y) => x - y), m = s.length >> 1;
+twice = s.length % 2? 2 * s[m]: s[m - 1] + s[m];
+f.need = twice / 2;
+}
+if (f.why.length === 0) verdict = Math.abs(2 * f.have - twice) <= 2 * c.band? 'pass': 'fail';
+} else if (c.kind === 'fact') {
+f.need = c.expect;
+if (rd.facts && rd.facts.has(c.fact)) { f.have = rd.facts.get(c.fact); verdict = f.have === c.expect? 'pass': 'fail';}
+else f.why.push(reason('fact', c.fact));
+} else {
+f.have = waives; f.need = c.measures;
+verdict = c.measures.includes(waives)? 'pass': 'fail';
+}
+if (verdict!== null) f.verdict = verdict; // a verdict is only ever set on a path that met no reason (P-079)
+return f;
+}
+
+// decide(ordinance, application, reading) -> {ok: true, ordinance, body, door, waives, verdict, criteria, findings}
+// or {ok: false, law, at}
+function decide(ordinance, application, reading) {
+const ord = readOrdinance(ordinance);
+if (!ord.ok) return ord;
+const app = readApplication(application, ord);
+if (!app.ok) return app;
+const rd = readReading(reading);
+if (!rd.ok) return rd;
+const findings = ord.doors.get(app.door).map((c) => judgeCriterion(c, app.waives, rd.reading));
+return { ok: true, ordinance: ord.id, body: ord.body, door: app.door, waives: app.waives,
+verdict: foldVerdicts(findings.map((f) => f.verdict)), criteria: findings.length, findings};
+}
+
+const api = { decide, canonical, VERDICTS, CMP_OPS, KINDS, ACTORS, LIMITS, VERSION, EDGE};
+Object.freeze(api);
 if (typeof module!== 'undefined' && module.exports) module.exports = api;
-if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['seed-terrain'] = api;}
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['rule-body'] = api;}
 
-const HELP = `seed-terrain — a lot's ground heights from an integer seed, as a window on one shared terrain field
-
-node seed-terrain.js heights --seed S --size SIZE --x0 X --y0 Y --side N [--zoom M] [--region R] [--sea K] [--hash]
-node seed-terrain.js ground --seed S --size SIZE --x0 X --y0 Y --side N --units U [...] [--hash]
-node seed-terrain.js genesis --seed S --size SIZE --x0 X --y0 Y --side N --units U [--below B] [--above A] [--hash]
-node seed-terrain.js at --seed S --size SIZE --x X --y Y [--region R] [--sea K]
-
-SIZE is small, medium, large or huge (the refinement step one cell is); --zoom M reads M blocks per cell,
-bilinear between cell corners (default 1: a block is a cell). heights and ground print one JSON
-grid, rows y, columns x; genesis prints the lattice gift's create spec {side, zMin, zMax, ground}, which
-'node lattice.js fold' takes as its first line. --hash prints the sha256 of that text instead.
-
-Edge: draws ground heights only; no water, lakes, bedrock, cliffs or erratics; no scale; no seed words.
-Exit 0 ok · 3 refused (the reason on stderr as JSON) · 2 usage.`;
-
-function main(argv) {
-const say = (s) => process.stdout.write(s + '\n');
-const refuse = (res) => { process.stderr.write(JSON.stringify(res) + '\n'); return 3;};
-const cmd = argv[0];
-if (!cmd || cmd === '--help' || cmd === '-h') { say(HELP); return cmd? 0: 2;}
-const flag = (name) => { const i = argv.indexOf(name); return i >= 0? argv[i + 1]: undefined;};
-const num = (name) => {
-const t = flag(name);
-if (t === undefined) return undefined;
-return /^-?[0-9]{1,16}$/.test(t)? Number(t): NaN;
-};
-const spec = { seed: num('--seed'), size: flag('--size')};
-if (flag('--region')!== undefined) spec.region = num('--region');
-if (flag('--sea')!== undefined) spec.sea = num('--sea');
-if (flag('--zoom')!== undefined) spec.zoom = num('--zoom');
-const emit = (text) => {
-if (argv.includes('--hash')) say(require('crypto').createHash('sha256').update(text).digest('hex'));
-else say(text);
-return 0;
-};
-if (cmd === 'at') {
-const f = field(spec); if (!f.ok) return refuse(f);
-const x = num('--x'), y = num('--y');
-if (!isInt(x) ||!isInt(y) || Math.abs(x) > COORD_LIMIT || Math.abs(y) > COORD_LIMIT) {
-return refuse(no('origin-out-of-range', { limit: COORD_LIMIT}));
+function cli() {
+const HELP = [
+'rule-body ' + VERSION + ' — a board\'s decision on an application, criterion by criterion (MIT, zero dependencies)',
+' node rule-body.js decide CASE.json CASE = {"ordinance", "application", "reading"}',
+' ordinance: {"v": 1, "id", "body", "doors": {door: [criterion,...]}}; a criterion is {"id", "kind",...}:',
+' history · share {"share": [n, d]} · threshold {"measure", "op", "value"} · stand-in {"measure", "band"} ·',
+' fact {"fact", "expect"} · reach {"measures"}',
+' application: {"door", "waives"}',
+' reading: {"measures"?, "neighbours"?, "district"?: {"lots", "binding"}, "history"?: {"complete", "acts":',
+' [{"by": ' + ACTORS.join(' | ') + ', "measures"}]}, "facts"?}',
+' verdicts: ' + VERDICTS.join(', ') + ' (pass is Loop Permit\'s approved, fail its denied, cant-tell no decision)',
+' exit 0 decided (a denial is still a decision) · 3 refused (one JSON line on stderr) · 2 usage',
+' ' + EDGE,
+].join('\n');
+const argv = process.argv.slice(2);
+if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') {
+if (argv[0]) fullWrite(HELP + '\n', 1, 'rule-body'); else process.stderr.write(HELP + '\n');
+process.exitCode = argv[0]? 0: 2; return;
 }
-say(String(heightAt(f.field, x, y))); return 0;
+if (argv[0]!== 'decide' || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
+let r;
+try {
+const c = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));
+const o = record(c, ['application', 'ordinance', 'reading']);
+r = o === null? no('case-shape'): decide(o.ordinance, o.application, o.reading);
+} catch (e) { r = no('unreadable');}
+if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
+process.exitCode = 0;
+fullWrite(canonical(r) + '\n', 1, 'rule-body');
 }
-const w = { x0: num('--x0'), y0: num('--y0'), side: num('--side')};
-if (flag('--units')!== undefined) w.units = num('--units');
-if (flag('--below')!== undefined) w.below = num('--below');
-if (flag('--above')!== undefined) w.above = num('--above');
-if (cmd === 'heights') { const r = heights(spec, w); return r.ok? emit(JSON.stringify(r.heights)): refuse(r);}
-if (cmd === 'ground') { const r = ground(spec, w); return r.ok? emit(JSON.stringify(r.ground)): refuse(r);}
-if (cmd === 'genesis') {
-const r = genesis(spec, w); if (!r.ok) return refuse(r);
-const g = r.genesis;
-return emit('{"side":' + g.side + ',"zMin":' + g.zMin + ',"zMax":' + g.zMax + ',"ground":' +
-JSON.stringify(g.ground) + '}');
-}
-say(HELP); return 2;
-}
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
 
-// exitCode, never process.exit(): exit() ends node before a piped stdout drains, cutting a large grid at 64 KiB
-if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) {
-process.exitCode = main(process.argv.slice(2));
-}
-
-test_seed-terrain.js 173 lines on GitHub →
+test_rule-body.js 246 lines on GitHub →
 #!/usr/bin/env node
-/* test_seed-terrain.js — the seed-terrain gift's battery. Every pinned number came from the oracle side
-(Python's hashlib.blake2b, and an independent Python oracle over the reference generator), never from this gift.
-Run: node test_seed-terrain.js (exit 0 all pass, 1 any fail) */
+// SPDX-License-Identifier: MIT
+// test_rule-body.js — the battery: a board's decision on an application by a door of criteria; each of the six criterion
+// kinds passing, failing and can't-telling with its numbers and reasons (history exact from the log, a share counted
+// exactly, a threshold, a named stand-in against the neighbours' median, a fact, a reach); the decision's fold (the
+// verdict-fold block: fail over can't tell over pass); Maine's two doors and the plan's six-lots example; every refusal
+// of the ordinance, the application and the reading by law and place; the readers' promises; and the CLI.
 'use strict';
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
-const vm = require('vm');
+const os = require('os');
 const { spawnSync} = require('child_process');
-const T = require('./seed-terrain.js');
+const R = require(path.join(__dirname, 'rule-body.js'));
 
-let passed = 0, failed = 0;
-function test(name, fn) {
-try { fn(); passed++;} catch (e) { failed++; process.stdout.write('FAIL ' + name + '\n ' + e.message + '\n');}
+let pass = 0, fail = 0;
+function t(name, fn) {
+try { fn(); pass++;} catch (e) { fail++; process.stdout.write('FAIL ' + name + '\n ' + (e && e.stack? e.stack.split('\n').slice(0, 3).join(' | '): e) + '\n');}
 }
-const GIFT = path.join(__dirname, 'seed-terrain.js');
-const cli = (args, input) => spawnSync('node', [GIFT].concat(args), { input, encoding: 'utf8', maxBuffer: 1 << 26});
+const refused = (r, law, at) => { assert.strictEqual(r.ok, false, JSON.stringify(r)); assert.deepStrictEqual([r.law, r.at], [law, at]);};
+const ok = (r) => { assert.ok(r.ok, JSON.stringify(r)); return r;};
+const why = (f) => f.why.map((w) => w.reason + (w.what === null? '': ':' + w.what));
+// Maine's undue-hardship door (30-A §4353(4)) with pencil numbers, and the practical-difficulty door (§4353(4-C))
+const A = { id: 'a-return', kind: 'threshold', measure: 'return-without', op: '<', value: 100};
+const B = { id: 'b-unique', kind: 'share', share: [1, 2]};
+const C = { id: 'c-character', kind: 'stand-in', measure: 'cover-pct', band: 10};
+const D = { id: 'd-not-self-created', kind: 'history'};
+const REACH = { id: 'reach', kind: 'reach', measures: ['area', 'coverage', 'frontage', 'setback']};
+const SHORE = { id: 'outside-shoreland', kind: 'fact', fact: 'in-shoreland', expect: false};
+const ALT = { id: 'no-alternative', kind: 'fact', fact: 'feasible-alternative', expect: false};
+const ORD = (doors, o) => Object.assign({ v: 1, id: 'cumberland-zba', body: 'board-of-appeals', doors: doors || { hardship: [A, B, C, D]}}, o || {});
+const APP = (o) => Object.assign({ door: 'hardship', waives: 'lots'}, o || {});
+const GOOD = {
+measures: { 'return-without': 60, 'cover-pct': 22},
+neighbours: { 'cover-pct': [18, 20, 25, 30]},
+district: { lots: 40, binding: 3},
+history: { complete: true, acts: [{ by: 'town', measures: ['lots']}, { by: 'applicant', measures: ['cover-pct']}]},
+facts: { 'in-shoreland': false, 'feasible-alternative': false},
+};
+const RD = (o) => Object.assign({}, GOOD, o || {});
+const F = (r, id) => ok(r).findings.find((f) => f.criterion === id);
 
-// --- the hash: hashlib.blake2b(s, digest_size=4), big-endian ---
-const B2 = { '': 309448485, abc: 1670406728, '(1, 0, 3, -1)': 2124476610};
-for (const [s, v] of Object.entries(B2)) test(`blake2b32(${JSON.stringify(s)}) == hashlib`, () => assert.strictEqual(T.blake2b32(s), v));
-const LONG = { 127: 497773421, 128: 2965791715, 129: 1504737584, 256: 1997805103};
-for (const [n, v] of Object.entries(LONG)) test(`blake2b32 across the 128-byte block edge (${n} bytes)`, () => assert.strictEqual(T.blake2b32('x'.repeat(Number(n))), v));
-test('pyRepr matches Python tuple repr (ints, negatives, quoted strings)', () => {
-assert.strictEqual(T.pyRepr([7, 'd', 2, -3, 0]), "(7, 'd', 2, -3, 0)");
-assert.strictEqual(T.pyRepr([1]), '(1,)');
-assert.strictEqual(T.pyRepr([]), '()');
-for (const bad of [["a'b"], ['a\\b'], ['x\ny'], [1.5], [2 ** 53]]) assert.throws(() => T.pyRepr(bad), TypeError);
+// ---- the plan's example: six lots where the zone allows five ----
+t('a variance granted: all four hardship criteria pass, each with its numbers', () => {
+const r = ok(R.decide(ORD(), APP(), RD()));
+assert.deepStrictEqual([r.verdict, r.criteria, r.door, r.waives, r.ordinance, r.body], ['pass', 4, 'hardship', 'lots', 'cumberland-zba', 'board-of-appeals']);
+assert.deepStrictEqual(r.findings.map((f) => f.verdict), ['pass', 'pass', 'pass', 'pass']);
+});
+t('one failed criterion denies, and the finding says which and by how much', () => {
+const r = ok(R.decide(ORD(), APP(), RD({ district: { lots: 40, binding: 31}})));
+assert.strictEqual(r.verdict, 'fail');
+const f = F(r, 'b-unique');
+assert.deepStrictEqual([f.verdict, f.have, f.need, f.share], ['fail', 31, 40, [1, 2]]);
 });
 
-// --- the field, pinned from the oracle (stage A where the reference reaches, stage B elsewhere) ---
-const PINS = [[3, 'large', 5, 7, 445], [10, 'large', -40, -23, 290], [10, 'large', -1, -1, 618],
-[1, 'small', 0, 0, -241], [4, 'huge', -1000, 777, 9], [-42, 'medium', 3, -9, -181]];
-for (const [seed, size, x, y, v] of PINS) {
-test(`heightAt(${seed}, ${size}, ${x}, ${y}) == the oracle`, () => assert.strictEqual(T.heightAt(T.field({ seed, size}).field, x, y), v));
+// ---- history: D, not self-created, exact ----
+t('history fails on any act by the applicant or a prior owner that touched the waived measure, and counts them', () => {
+for (const by of ['applicant', 'prior-owner']) {
+const f = F(R.decide(ORD(), APP(), RD({ history: { complete: true, acts: [{ by, measures: ['frontage', 'lots']}]}})), 'd-not-self-created');
+assert.deepStrictEqual([f.verdict, f.have, f.need], ['fail', 1, 0]);
 }
-test('the sea is a translation: 6 notches lower every height by 384', () => {
-assert.strictEqual(T.heightAt(T.field({ seed: 7, size: 'large', sea: 6}).field, 10, 10), -721);
-assert.strictEqual(T.heightAt(T.field({ seed: 7, size: 'large'}).field, 10, 10), -337);
 });
-test('heights: rows are y, columns are x', () => {
-const F = T.field({ seed: 5, size: 'medium'}).field, g = T.heights({ seed: 5, size: 'medium'}, { x0: -3, y0: 4, side: 5}).heights;
-for (let r = 0; r < 5; r++) for (let c = 0; c < 5; c++) assert.strictEqual(g[r][c], T.heightAt(F, -3 + c, 4 + r));
+t('history: the town and the world never create a hardship; an act on another measure does not count', () => {
+const f = F(R.decide(ORD(), APP(), RD({ history: { complete: true, acts: [{ by: 'town', measures: ['lots']}, { by: 'world', measures: ['lots']}, { by: 'applicant', measures: ['area']}]}})), 'd-not-self-created');
+assert.deepStrictEqual([f.verdict, f.have], ['pass', 0]);
 });
-test('two lots share their edge: the east lot\'s column 0 is the west lot\'s column 32 (one field, no seams)', () => {
-const west = T.heights({ seed: 12, size: 'large'}, { x0: 1000, y0: 640, side: 33}).heights;
-const east = T.heights({ seed: 12, size: 'large'}, { x0: 1032, y0: 640, side: 33}).heights;
-for (let r = 0; r < 33; r++) assert.strictEqual(west[r][32], east[r][0]);
+t('history: an incomplete log cannot pass, but a self-created act already found still fails', () => {
+const f = F(R.decide(ORD(), APP(), RD({ history: { complete: false, acts: []}})), 'd-not-self-created');
+assert.deepStrictEqual([f.verdict, why(f)], ['cant-tell', ['history:incomplete']]);
+const g = F(R.decide(ORD(), APP(), RD({ history: { complete: false, acts: [{ by: 'prior-owner', measures: ['lots']}]}})), 'd-not-self-created');
+assert.deepStrictEqual([g.verdict, g.why], ['fail', []]);
 });
-test('deterministic, and no state leaks between calls', () => {
-const a = JSON.stringify(T.heights({ seed: 9, size: 'huge'}, { x0: 0, y0: 0, side: 9}));
-T.heights({ seed: 10, size: 'small', sea: 3}, { x0: -9, y0: 9, side: 4});
-assert.strictEqual(JSON.stringify(T.heights({ seed: 9, size: 'huge'}, { x0: 0, y0: 0, side: 9})), a);
-});
-test('the caller\'s spec and window are never mutated', () => {
-const spec = { seed: 1, size: 'large'}, w = { x0: 0, y0: 0, side: 3, units: 10};
-const before = JSON.stringify([spec, w]);
-T.genesis(spec, w);
-assert.strictEqual(JSON.stringify([spec, w]), before);
+t('history absent is can\'t tell fact', () => {
+const r = RD(); delete r.history;
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), r), 'd-not-self-created')), ['fact:history']);
 });
 
-// --- zoom: m blocks per field cell, bilinear between corners, floored ---
-test('zoom 8 heights == the oracle (blend across a corner row, negative y)', () => {
-assert.deepStrictEqual(T.heights({ seed: 8, size: 'medium', zoom: 8}, { x0: 3, y0: -5, side: 3}).heights,
-[[8, 6, 3], [-1, -4, -6], [-11, -13, -16]]);
+// ---- share: B, unique, exact ----
+t('share: binding · d < n · lots passes, equality fails (a half is most)', () => {
+assert.strictEqual(F(R.decide(ORD(), APP(), RD({ district: { lots: 40, binding: 19}})), 'b-unique').verdict, 'pass');
+assert.strictEqual(F(R.decide(ORD(), APP(), RD({ district: { lots: 40, binding: 20}})), 'b-unique').verdict, 'fail');
+assert.strictEqual(F(R.decide(ORD({ hardship: [Object.assign({}, B, { share: [2, 3]})]}), APP(), RD({ district: { lots: 3, binding: 1}})), 'b-unique').verdict, 'pass');
+assert.strictEqual(F(R.decide(ORD({ hardship: [Object.assign({}, B, { share: [2, 3]})]}), APP(), RD({ district: { lots: 3, binding: 2}})), 'b-unique').verdict, 'fail');
 });
-test('zoom 16 at negative origins == the oracle', () => {
-assert.deepStrictEqual(T.heights({ seed: 17, size: 'huge', zoom: 16}, { x0: -70, y0: -33, side: 2}).heights,
-[[307, 307], [307, 308]]);
-});
-test('a zoomed block on the corner grid is the field\'s cell height exactly (T8)', () => {
-const F = T.field({ seed: 21, size: 'medium'}).field, Z = T.field({ seed: 21, size: 'medium', zoom: 8}).field;
-for (const [cx, cy] of [[0, 0], [-3, 7], [50, -50]]) assert.strictEqual(T.sampleAt(Z, 8 * cx, 8 * cy), T.heightAt(F, cx, cy));
-});
-test('zoom 1 is the field itself', () => {
-assert.deepStrictEqual(T.heights({ seed: 4, size: 'huge', zoom: 1}, { x0: -2, y0: 2, side: 4}),
-T.heights({ seed: 4, size: 'huge'}, { x0: -2, y0: 2, side: 4}));
-});
-test('zoomed lots still share their edge with a neighbour', () => {
-const s = { seed: 12, size: 'medium', zoom: 8};
-const west = T.heights(s, { x0: 1000, y0: 640, side: 33}).heights, east = T.heights(s, { x0: 1032, y0: 640, side: 33}).heights;
-for (let r = 0; r < 33; r++) assert.strictEqual(west[r][32], east[r][0]);
+t('share: a district of no lots can\'t tell (P-080); no district is fact', () => {
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), RD({ district: { lots: 0, binding: 0}})), 'b-unique')), ['empty:district']);
+const r = RD(); delete r.district;
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), r), 'b-unique')), ['fact:district']);
 });
 
-// --- quantize and genesis ---
-test('ground floors toward minus infinity (a height of -1 is step -1, never 0)', () => {
-assert.deepStrictEqual(T.quantize([[-1, 0, 191, 192, -192, -193]], 192), [[-1, 0, 0, 1, -1, -2]]);
+// ---- threshold: A, a declared model ----
+t('threshold applies its operator to the reading\'s measure, all five', () => {
+const at = (op, value, have) => F(R.decide(ORD({ hardship: [{ id: 'a', kind: 'threshold', measure: 'm', op, value}]}), APP(), { measures: { m: have}}), 'a');
+assert.deepStrictEqual([at('<', 5, 4).verdict, at('<', 5, 5).verdict], ['pass', 'fail']);
+assert.deepStrictEqual([at('<=', 5, 5).verdict, at('<=', 5, 6).verdict], ['pass', 'fail']);
+assert.deepStrictEqual([at('=', 5, 5).verdict, at('=', 5, 4).verdict], ['pass', 'fail']);
+assert.deepStrictEqual([at('>=', 5, 5).verdict, at('>=', 5, 4).verdict], ['pass', 'fail']);
+assert.deepStrictEqual([at('>', 5, 6).verdict, at('>', 5, 5).verdict], ['pass', 'fail']);
+const f = at('<', -3, -4);
+assert.deepStrictEqual([f.have, f.need, f.op], [-4, -3, '<']);
 });
-test('genesis wraps the ground as the lattice gift\'s create spec (default margins 4 below, 16 above)', () => {
-const g = T.genesis({ seed: 8, size: 'large'}, { x0: 0, y0: 0, side: 32, units: 192}).genesis;
-const flat = [].concat(...g.ground);
-assert.strictEqual(g.side, 32);
-assert.strictEqual(g.zMin, Math.min(...flat) - 4);
-assert.strictEqual(g.zMax, Math.max(...flat) + 16);
-});
-test('genesis is accepted by the lattice gift, ground byte for byte', () => {
-const L = require('../lattice/lattice.js');
-const g = T.genesis({ seed: 8, size: 'large'}, { x0: 0, y0: 0, side: 32, units: 192}).genesis;
-const lat = L.create(g);
-assert.ok(lat.ok, JSON.stringify(lat));
-assert.strictEqual(JSON.stringify(lat.lattice.ground), JSON.stringify(g.ground));
+t('threshold with its measure absent is can\'t tell fact naming the measure', () => {
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), RD({ measures: { 'cover-pct': 22}})), 'a-return')), ['fact:return-without']);
 });
 
-// --- refusals by name, in the contract's order ---
-const BAD = [
-['seed-not-int', () => T.heights({ seed: 1.5, size: 'large'}, { x0: 0, y0: 0, side: 1})],
-['seed-not-int', () => T.heights({ seed: 2 ** 53, size: 'large'}, { x0: 0, y0: 0, side: 1})],
-['size-unknown', () => T.heights({ seed: 1, size: 'tiny'}, { x0: 0, y0: 0, side: 1})],
-['region-out-of-range', () => T.heights({ seed: 1, size: 'large', region: 0}, { x0: 0, y0: 0, side: 1})],
-['sea-out-of-range', () => T.heights({ seed: 1, size: 'large', sea: -3}, { x0: 0, y0: 0, side: 1})],
-['zoom-out-of-range', () => T.heights({ seed: 1, size: 'large', zoom: 0}, { x0: 0, y0: 0, side: 1})],
-['zoom-out-of-range', () => T.heights({ seed: 1, size: 'large', zoom: 257}, { x0: 0, y0: 0, side: 1})],
-['side-out-of-range', () => T.heights({ seed: 1, size: 'large'}, { x0: 0, y0: 0, side: 4097})],
-['origin-not-int', () => T.heights({ seed: 1, size: 'large'}, { x0: 0.5, y0: 0, side: 1})],
-['origin-out-of-range', () => T.heights({ seed: 1, size: 'large'}, { x0: 2 ** 30, y0: 0, side: 1})],
-['units-not-positive-int', () => T.ground({ seed: 1, size: 'large'}, { x0: 0, y0: 0, side: 1, units: 0})],
-['band-margin-not-natural', () => T.genesis({ seed: 1, size: 'large'}, { x0: 0, y0: 0, side: 1, units: 1, above: -1})],
-['z-band-empty', () => T.genesis({ seed: 1, size: 'large'}, { x0: 0, y0: 0, side: 1, units: 192, below: 0, above: 0})],
-['z-beyond-limit', () => T.genesis({ seed: 1, size: 'large'}, { x0: 0, y0: 0, side: 1, units: 1, below: 2 ** 21})],
-['units-not-positive-int', () => T.ground({ seed: 1, size: 'tiny'}, { x0: 0, y0: 0, side: 1, units: 0})],
-];
-for (const [why, fn] of BAD) test(`refuses ${why}`, () => { const r = fn(); assert.strictEqual(r.ok, false); assert.strictEqual(r.reason, why);});
-test('the largest window inside the bound is accepted (the bound is not off by one)', () => {
-assert.ok(T.heights({ seed: 1, size: 'large'}, { x0: 2 ** 30 - 2, y0: -(2 ** 30), side: 2}).ok);
+// ---- stand-in: C, named ----
+t('stand-in: within the band of the neighbours\' median, exactly, and always named a stand-in', () => {
+const f = F(R.decide(ORD(), APP(), RD()), 'c-character');
+assert.deepStrictEqual([f.verdict, f.have, f.need, f.band, f.stand_in], ['pass', 22, 22.5, 10, true]);
+assert.strictEqual(F(R.decide(ORD(), APP(), RD({ measures: { 'return-without': 60, 'cover-pct': 32}})), 'c-character').verdict, 'pass');
+const g = F(R.decide(ORD(), APP(), RD({ measures: { 'return-without': 60, 'cover-pct': 33}})), 'c-character');
+assert.deepStrictEqual([g.verdict, g.stand_in], ['fail', true]);
+});
+t('stand-in: an odd count takes the middle value; the median is read in numeric order', () => {
+const f = F(R.decide(ORD(), APP(), RD({ neighbours: { 'cover-pct': [100, 9, 30]}})), 'c-character');
+assert.deepStrictEqual([f.need, f.verdict], [30, 'pass']);
+});
+t('stand-in: no neighbours can\'t tell empty; no lot measure or no neighbour list is fact', () => {
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), RD({ neighbours: { 'cover-pct': []}})), 'c-character')), ['empty:neighbours']);
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), RD({ neighbours: {}})), 'c-character')), ['fact:neighbours']);
+assert.deepStrictEqual(why(F(R.decide(ORD(), APP(), RD({ measures: { 'return-without': 60}})), 'c-character')), ['fact:cover-pct']);
 });
 
-// --- the CLI ---
-test('CLI: a 100-acre genesis (> 64 KiB) arrives whole through a pipe', () => {
-const p = cli(['genesis', '--seed', '13', '--size', 'large', '--x0', '0', '--y0', '0', '--side', '636', '--units', '192']);
-assert.strictEqual(p.status, 0, p.stderr);
-assert.ok(p.stdout.length > 65536, 'only ' + p.stdout.length + ' bytes');
-const g = JSON.parse(p.stdout);
-assert.strictEqual(g.ground.length, 636);
-assert.strictEqual(g.ground[635].length, 636);
+// ---- fact and reach: the practical-difficulty door ----
+t('the practical-difficulty door: reach, shoreland and a feasible alternative', () => {
+const ord = ORD({ hardship: [A, B, C, D], practical: [REACH, B, C, D, SHORE, ALT]});
+assert.strictEqual(ok(R.decide(ord, APP({ door: 'practical', waives: 'frontage'}), RD())).verdict, 'pass');
+const r = ok(R.decide(ord, APP({ door: 'practical', waives: 'lots'}), RD()));
+assert.deepStrictEqual([r.verdict, F(r, 'reach').have, F(r, 'reach').need], ['fail', 'lots', ['area', 'coverage', 'frontage', 'setback']]);
+const s = ok(R.decide(ord, APP({ door: 'practical', waives: 'setback'}), RD({ facts: { 'in-shoreland': true, 'feasible-alternative': false}})));
+assert.deepStrictEqual([s.verdict, F(s, 'outside-shoreland').verdict], ['fail', 'fail']);
+const u = ok(R.decide(ord, APP({ door: 'practical', waives: 'setback'}), RD({ facts: {}})));
+assert.deepStrictEqual([u.verdict, why(F(u, 'no-alternative'))], ['cant-tell', ['fact:feasible-alternative']]);
 });
-test('CLI: a refusal exits 3 with the reason as JSON on stderr', () => {
-const p = cli(['heights', '--seed', '1', '--size', 'tiny', '--x0', '0', '--y0', '0', '--side', '2']);
-assert.strictEqual(p.status, 3);
-assert.strictEqual(JSON.parse(p.stderr).reason, 'size-unknown');
-});
-test('CLI: --hash prints the sha256 of exactly what would print', () => {
-const args = ['ground', '--seed', '4', '--size', 'huge', '--x0', '-5', '--y0', '5', '--side', '7', '--units', '64'];
-const text = cli(args).stdout.replace(/\n$/, '');
-const hash = cli(args.concat(['--hash'])).stdout.trim();
-assert.strictEqual(hash, require('crypto').createHash('sha256').update(text).digest('hex'));
-});
-test('CLI: --zoom reaches the module', () => {
-const p = cli(['heights', '--seed', '8', '--size', 'medium', '--zoom', '8', '--x0', '3', '--y0', '-5', '--side', '3']);
-assert.strictEqual(p.stdout.trim(), '[[8,6,3],[-1,-4,-6],[-11,-13,-16]]');
-});
-test('CLI: at prints one height', () => {
-assert.strictEqual(cli(['at', '--seed', '3', '--size', 'large', '--x', '5', '--y', '7']).stdout.trim(), '445');
+t('a town without the second door refuses an application to it', () => {
+refused(R.decide(ORD(), APP({ door: 'practical'}), RD()), 'door', 'practical');
 });
 
-// --- the covenant ---
-const SRC = fs.readFileSync(GIFT, 'utf8');
-test('the module half reads no clock, no randomness, no file, no require', () => {
-const lib = SRC.slice(SRC.indexOf("'use strict';"), SRC.indexOf('const HELP'));
-for (const bad of ['Date', 'Math.random', 'require(', 'process.', 'fs.']) assert.ok(!lib.includes(bad), bad);
+// ---- the fold (the verdict-fold block) ----
+t('the decision is fail over can\'t tell over pass, in any criterion order', () => {
+const bad = RD({ district: { lots: 40, binding: 31}, facts: {}});
+delete bad.history;
+const doors = [[A, B, C, D], [D, C, B, A]];
+for (const d of doors) assert.strictEqual(ok(R.decide(ORD({ hardship: d}), APP(), bad)).verdict, 'fail');
+const unsure = RD(); delete unsure.history;
+assert.strictEqual(ok(R.decide(ORD(), APP(), unsure)).verdict, 'cant-tell');
 });
-test('the printed edge is in the shipped file', () => {
-assert.ok(SRC.includes('EDGE: seed-terrain draws a lot\'s ground heights from a seed on the shared'));
-assert.ok(SRC.includes('it does NOT route water, draw lakes, bedrock, cliffs or'));
-});
-test('browser: attaches to window.ForestGifts[\'seed-terrain\'] with no module system', () => {
-const sandbox = { window: {}};
-vm.runInNewContext(SRC.replace(/^#!.*\n/, ''), sandbox);
-assert.strictEqual(typeof sandbox.window.ForestGifts['seed-terrain'].heights, 'function');
+t('a can\'t-tell finding carries reasons and no verdict word but cant-tell; a pass or fail carries none', () => {
+const r = RD(); delete r.measures;
+for (const f of ok(R.decide(ORD(), APP(), r)).findings) assert.strictEqual(f.why.length > 0, f.verdict === 'cant-tell', f.criterion);
 });
 
-process.stdout.write(`seed-terrain battery: ${passed} passed, ${failed} failed\n`);
-process.exitCode = failed? 1: 0;
+// ---- refusals: the ordinance ----
+t('the ordinance is refused by law and place, in order', () => {
+refused(R.decide(null, APP(), RD()), 'ordinance-shape', null);
+refused(R.decide(Object.assign(ORD(), { x: 1}), APP(), RD()), 'ordinance-shape', null);
+refused(R.decide(ORD(null, { v: 2}), APP(), RD()), 'version', null);
+refused(R.decide(ORD(null, { id: 'ZBA'}), APP(), RD()), 'id', null);
+refused(R.decide(ORD(null, { body: ''}), APP(), RD()), 'body', null);
+refused(R.decide(ORD({}), APP(), RD()), 'doors', null);
+refused(R.decide(ORD({ Bad: [D]}), APP(), RD()), 'doors', 'Bad');
+const nine = {}; for (let i = 0; i < 9; i++) nine['d' + i] = [D];
+refused(R.decide(ORD(nine), APP(), RD()), 'doors', null);
+refused(R.decide(ORD({ hardship: []}), APP(), RD()), 'door-criteria', 'hardship');
+});
+t('each criterion: shape, id, repeat, kind, then its own fields, at door.index', () => {
+refused(R.decide(ORD({ hardship: [D, 5]}), APP(), RD()), 'criterion-shape', 'hardship.1');
+refused(R.decide(ORD({ hardship: [Object.assign({}, D, { id: 'D!'})]}), APP(), RD()), 'criterion-id', 'hardship.0');
+refused(R.decide(ORD({ hardship: [D, D]}), APP(), RD()), 'criterion-id-repeat', 'hardship.1');
+refused(R.decide(ORD({ hardship: [Object.assign({}, D, { kind: 'vibe'})]}), APP(), RD()), 'criterion-kind', 'hardship.0');
+refused(R.decide(ORD({ hardship: [Object.assign({}, D, { measure: 'x'})]}), APP(), RD()), 'criterion-shape', 'hardship.0');
+refused(R.decide(ORD({ hardship: [Object.assign({}, B, { share: [3, 2]})]}), APP(), RD()), 'criterion-field', 'hardship.0.share');
+refused(R.decide(ORD({ hardship: [Object.assign({}, B, { share: [0, 0]})]}), APP(), RD()), 'criterion-field', 'hardship.0.share');
+refused(R.decide(ORD({ hardship: [Object.assign({}, A, { op: '!='})]}), APP(), RD()), 'criterion-field', 'hardship.0.op');
+refused(R.decide(ORD({ hardship: [Object.assign({}, A, { value: 2 ** 51})]}), APP(), RD()), 'criterion-field', 'hardship.0.value');
+refused(R.decide(ORD({ hardship: [Object.assign({}, A, { measure: 'Return'})]}), APP(), RD()), 'criterion-field', 'hardship.0.measure');
+refused(R.decide(ORD({ hardship: [Object.assign({}, C, { band: -1})]}), APP(), RD()), 'criterion-field', 'hardship.0.band');
+refused(R.decide(ORD({ hardship: [Object.assign({}, SHORE, { expect: 'no'})]}), APP(), RD()), 'criterion-field', 'hardship.0.expect');
+refused(R.decide(ORD({ hardship: [Object.assign({}, REACH, { measures: []})]}), APP(), RD()), 'criterion-field', 'hardship.0.measures');
+});
+
+// ---- refusals: the application and the reading ----
+t('the application: exactly {door, waives}, named; judged after the ordinance', () => {
+refused(R.decide(ORD(), { door: 'hardship'}, RD()), 'application-shape', null);
+refused(R.decide(ORD(), APP({ waives: 'Lots'}), RD()), 'waives', null);
+refused(R.decide(ORD(null, { v: 3}), null, null), 'version', null);
+});
+t('the reading: known fields only, each refused at its own law', () => {
+refused(R.decide(ORD(), APP(), null), 'reading-shape', null);
+refused(R.decide(ORD(), APP(), { heights: []}), 'reading-shape', null);
+refused(R.decide(ORD(), APP(), { measures: { m: 2 ** 51}}), 'measures', null);
+refused(R.decide(ORD(), APP(), { measures: { m: 1.5}}), 'measures', null);
+refused(R.decide(ORD(), APP(), { neighbours: { m: [1, 'x']}}), 'neighbours', null);
+refused(R.decide(ORD(), APP(), { district: { lots: 3, binding: 4}}), 'district', null);
+refused(R.decide(ORD(), APP(), { district: { lots: 3}}), 'district', null);
+refused(R.decide(ORD(), APP(), { history: { complete: 'yes', acts: []}}), 'history', null);
+refused(R.decide(ORD(), APP(), { history: { complete: true, acts: [{ by: 'mayor', measures: []}]}}), 'history', null);
+refused(R.decide(ORD(), APP(), { facts: { f: 1}}), 'facts', null);
+});
+
+// ---- the readers' promises, the api, the CLI ----
+t('a getter is no value: refused at its place, and the getter never runs', () => {
+let ran = 0;
+const rd = {}; Object.defineProperty(rd, 'facts', { enumerable: true, get() { ran++; return {};}});
+refused(R.decide(ORD(), APP(), rd), 'facts', null);
+assert.strictEqual(ran, 0);
+});
+t('a throwing Proxy is refused at its place, never thrown', () => {
+refused(R.decide(ORD(), new Proxy({}, { ownKeys() { throw new Error('x');}}), RD()), 'application-shape', null);
+});
+t('the api is frozen and carries the words, the kinds and the actors', () => {
+assert.ok(Object.isFrozen(R));
+assert.deepStrictEqual(R.VERDICTS, ['pass', 'fail', 'cant-tell']);
+assert.deepStrictEqual(R.KINDS, ['fact', 'history', 'reach', 'share', 'stand-in', 'threshold']);
+assert.deepStrictEqual(R.ACTORS, ['applicant', 'prior-owner', 'town', 'world']);
+assert.strictEqual(R.canonical({ a: Infinity}), null);
+});
+t('the CLI decides a case file, refuses with exit 3 and one JSON line, and prints usage with exit 2', () => {
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-'));
+const run = (a) => spawnSync(process.execPath, [path.join(__dirname, 'rule-body.js')].concat(a), { encoding: 'utf8'});
+const good = path.join(dir, 'g.json'), bad = path.join(dir, 'b.json');
+fs.writeFileSync(good, JSON.stringify({ ordinance: ORD(), application: APP(), reading: RD()}));
+fs.writeFileSync(bad, JSON.stringify({ ordinance: ORD(null, { v: 9}), application: APP(), reading: RD()}));
+let r = run(['decide', good]);
+assert.strictEqual(r.status, 0, r.stderr);
+assert.strictEqual(JSON.parse(r.stdout).verdict, 'pass');
+r = run(['decide', bad]);
+assert.strictEqual(r.status, 3);
+assert.deepStrictEqual(JSON.parse(r.stderr.trim()), { ok: false, law: 'version', at: null});
+fs.writeFileSync(bad, '[');
+assert.strictEqual(run(['decide', bad]).status, 3);
+assert.strictEqual(run([]).status, 2);
+assert.strictEqual(run(['decide']).status, 2);
+r = run(['--help']);
+assert.ok(r.status === 0 && r.stdout.includes(R.EDGE));
+fs.rmSync(dir, { recursive: true});
+});
+t('in a browser it attaches to window.ForestGifts', () => {
+const src = fs.readFileSync(path.join(__dirname, 'rule-body.js'), 'utf8').replace(/^#![^\n]*\n/, '');
+const win = {};
+new Function('window', 'module', 'require', src)(win, undefined, undefined);
+assert.strictEqual(typeof win.ForestGifts['rule-body'].decide, 'function');
+});
+
+process.stdout.write('test_rule-body: ' + pass + ' passed, ' + fail + ' failed\n');
+process.exitCode = fail? 1: 0;
 
 Take the whole folder →
 MIT

@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'coming-by says when and where; it does NOT move anybody across the map, and it doesn\'t know what a moose is.';
 const HELP = 'coming-by' + ' ' + VERSION + ' — when somebody whose world is bigger than your map comes by, which edge they come in over, how long they stay, and where they leave.' + '\n\n  node coming-by.js at CASE.json\n\nCASE   ' + '{"side": 8, "closed": [cells nobody can step on], "shut": "s" or left out, "km2": 0.01, "one": {"range": 10, "density": 0.8, "together": 1}, "boost": 1 or left out, "stay": 600, "key": 7, "visits": 5}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -56,3 +57,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, passes, share, away, length, ways, door, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['coming-by'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

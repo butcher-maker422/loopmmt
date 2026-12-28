@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'bubble says what to make next and what may be shown; it does NOT make or draw anything, and it never guesses where they\'ll go.';
 const HELP = 'bubble' + ' ' + VERSION + ' — what to have ready round whoever\'s looking, on a world too big to have all of.' + '\n\n  node bubble.js at CASE.json\n\nCASE   ' + '{"size": 100, "rings": [2, 1, 0], "keep": 30, "slack": 0.25 or left out, "does": [["over", x, y], ["give", column, row, level], ["move"], ["show"], ...]}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -68,3 +69,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, bubble, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['bubble'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

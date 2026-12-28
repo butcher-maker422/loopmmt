@@ -23,5 +23,5 @@ t('the command answers a case, says which law a bad one broke, and helps', () =>
   fs.writeFileSync(f, '{"web": {"things": {"fox": {"weighs": 5000, "eats": {"hare": 1}, "scarce": 1}}}, "seed": 1, "years": 1}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'eats']);
   fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
 });
-t('it joins a page without a loader', () => { const w = {}; require('vm').runInNewContext(require('fs').readFileSync(require('path').join(__dirname, 'good-year.js'), 'utf8').replace(/^#!.*/, ''), { window: w }); assert.strictEqual(typeof w.ForestGifts['good-year'].PACE, typeof G.PACE); });
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'good-year.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['good-year'].PACE, typeof G.PACE); });
 console.log(bad ? bad + ' failed' : 'good-year: all hold'); process.exit(bad ? 1 : 0);

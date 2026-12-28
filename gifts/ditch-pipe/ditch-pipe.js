@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'ditch-pipe uses your town\'s rule of thumb on the heights you give it; it does NOT stand in for the road commissioner, who has the last word on a real one.';
 const HELP = 'ditch-pipe' + ' ' + VERSION + ' — how much land drains down a road\'s ditch past each point, and what size of pipe a driveway over it wants.' + '\n\n  node ditch-pipe.js at CASE.json\n\nCASE   ' + '{"heights": [along the road], "ends": [acres draining in at the first end, at the last], "level": the most a ditch is dug through, "town": {"none_under", "least", "inches", "sold": [sizes]}}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -42,3 +43,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, comes, pipe, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['ditch-pipe'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

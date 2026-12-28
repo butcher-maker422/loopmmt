@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'what-a-site-leaves-behind reads names written out in the files; it does NOT see one your script puts together from pieces, so look before you delete.';
 const HELP = 'what-a-site-leaves-behind' + ' ' + VERSION + ' — which files a website\'s pages ask for, which ones nobody asks for, and which are asked for and aren\'t there.' + '\n\n  node what-a-site-leaves-behind.js at CASE.json\n\nCASE   ' + '{"files": {name: its words, or null for one that isn\'t text}, "keep": {name: why} or left out}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -52,3 +53,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, asks, walk, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['what-a-site-leaves-behind'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

@@ -20,5 +20,5 @@ t('the command answers a case, says which law a bad one broke, and helps', () =>
   fs.writeFileSync(f, '{"corners": [[1], [1, 2]], "apart": 2, "window": {"row": 0, "col": 0, "rows": 1, "cols": 1}}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'corners']);
   fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
 });
-t('it joins a page without a loader', () => { const w = {}; require('vm').runInNewContext(require('fs').readFileSync(require('path').join(__dirname, 'no-creases.js'), 'utf8').replace(/^#!.*/, ''), { window: w }); assert.strictEqual(typeof w.ForestGifts['no-creases'].share, typeof G.share); });
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'no-creases.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['no-creases'].share, typeof G.share); });
 console.log(bad ? bad + ' failed' : 'no-creases: all hold'); process.exit(bad ? 1 : 0);

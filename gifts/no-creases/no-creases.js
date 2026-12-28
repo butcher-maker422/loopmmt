@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'no-creases goes near the heights you give it and not through them; it does NOT keep a peak as high as you said.';
 const HELP = 'no-creases' + ' ' + VERSION + ' — a smooth ground made from a few heights set far apart.' + '\n\n  node no-creases.js at CASE.json\n\nCASE   ' + '{"corners": [[...], ...], "apart": squares from one to the next, "window": {"row", "col", "rows", "cols"}}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -45,3 +46,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, share, height, sheet, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['no-creases'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

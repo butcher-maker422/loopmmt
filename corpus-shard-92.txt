@@ -1,8 +1,507 @@
-# Loop MMT — corpus shard 92/131
+# Loop MMT — corpus shard 92/133
 
-> Bundle 92 of 131 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 92 of 133 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 3 (/gifts/loop21-component-factory/, /gifts/loop21-l21x-snapshot/, /gifts/loop21-verifyskin/)
+Nodes in this shard: 3 (/gifts/loop/, /gifts/loop21-component-factory/, /gifts/loop21-l21x-snapshot/)
+
+---
+
+# loop — a Loop MMT gift
+https://loopmmt.com/gifts/loop/
+[coverage: optional · branch: gifts]
+
+Bounded Feedback Loop loop ← all gifts
+
+loop
+
+Feed a small JSONL tool its own output, a bounded number of times — with a record of every pass. loop is the third way to compose: in a line (|), side by side (fanout and junction), and back into itself. It refuses a tool that can't take its own output (a source, a sink, or a fold that isn't closed under its own I/O), refuses a loop with no bound, can stop the moment a pass stops changing anything, and writes one ledger row per pass. Loop life-fold four times and you get exactly life-fold --steps 4.
+
+The honest edge
+
+loop runs the command you give it, as often as you allow — it is exactly as safe as that command and does not sandbox it; its check proves the stage can be fed its own output and the loop is bounded, never that the records really fit, that the loop converges, or that the answer is right.
+
+Run it
+
+python3 loop.py run --stage life:fold:'node life-fold.js' --closed --max-passes 4 < glider.jsonl
+test_loop.py (21/21, mutation-bitten: 6/6 killed; life-fold --steps N as the oracle)
+Python 3, standard library only
+
+The code — every file that ships
+
+loop.py 270 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""loop — feed a small JSONL tool's output back into its own input, a bounded number of times, with a record.
+
+You have a little JSON-lines tool whose output has the same shape as its input — a Game of Life step, a smoothing
+pass, a "tidy this list once more" filter. A shell pipe can run it twice (`A | A`), or ten times if you type it ten
+times. What the shell won't do: run it N times from one command, stop early when the output stops changing, refuse a
+tool that can't be fed its own output, and hand you a receipt of every pass. `loop` does that. It is the loop around a
+stage — the feedback arrow — and nothing more.
+
+WHAT IT DOES, in order:
+1. Check first. A stage can be looped only if it accepts the records it emits: a `transform`, a `filter`, or a
+`fold` you declare closed under its own I/O (`--closed`; e.g. life-fold, whose next generation has the same shape
+as the last). A `source` or a `sink` can never be looped. The bound is required: 1 <= --max-passes <= 1,000,000.
+A loop that does not check is refused at the desk (exit 3) before a single pass runs.
+2. Run the stage on your input (stdin, or --input). Its output becomes the next pass's input — exactly one pass of
+delay, which is what makes a loop a computation and not an equation.
+3. Stop when the bound is reached, or — with `--until fixed` — as soon as a pass returns its own input byte for byte
+(a fixed point: nothing left to change).
+4. Record every pass to an append-only ledger (JSON-lines): trace id, pass number, bytes in, bytes out, the sha256 of
+the output, the stage's exit code and a verdict; then one summary row saying why it stopped.
+5. Fail clean. If a pass exits non-zero, `loop` stops, records that pass as failed, prints nothing on stdout, and
+exits 5 naming the pass. No later pass runs on a broken input.
+
+THE MODEL. The same five port-verbs every composition gift here uses (`typecheck`, `declare`, `conductor`):
+source, transform, filter, fold, sink. A loop takes on its stage's verb — a loop around a transform is a transform, a
+loop around a closed fold is a fold — so it drops into any pipeline that stage could join. It is not a new kind of
+thing; it is the feedback arrow (↻) around one that already exists.
+
+DETERMINISM. `loop` adds nothing that varies: no clock, no random id, no timestamp in the ledger. The trace id is
+derived from the stage, the bound, the stop rule and the input bytes unless you pass --trace, so the same loop on the
+same input writes the same ledger rows, byte for byte. If your stage is deterministic, the whole loop is.
+
+HONEST CEILING. loop runs the command you give it, as often as you allow — it is exactly as safe as that command and
+does not sandbox it. Its check is the TYPE-level gate (the stage can be fed its own output) and the bound; it does not
+prove the records really fit, that the loop converges, or that the answer is right. `--until fixed` stops on an exact
+byte repeat only; a loop that cycles (a blinker) never repeats its own input and runs to the bound, which loop
+reports (exit 6) rather than hides.
+
+No dependencies beyond the Python standard library. MIT licensed.
+
+USAGE
+loop verbs
+Print the five port-verbs and whether each can be looped (JSON-lines).
+
+loop check --stage life:fold:'node life-fold.js' --closed --max-passes 200
+Decide the loop WITHOUT running it. Exit 0 if it can be looped, 3 if not, 4 if the verb is undeclared.
+
+loop run --stage life:fold:'node life-fold.js' --closed --max-passes 200 [--until passes|fixed]
+[--input FILE] [--ledger FILE] [--trace ID]
+Check, then run up to --max-passes passes. stdout is the last pass's output. Appends one row per pass and one
+summary row to --ledger (default: loop.ledger.jsonl).
+
+loop replay --ledger FILE --trace TRACE_ID
+Print every row for a trace id, in pass order (JSON-lines).
+
+EXIT CODES
+0 ok (can loop / ran to its stop rule / replayed)
+2 usage error (bad arguments, unreadable file, unknown trace on replay)
+3 the loop does not check — not run (a source or sink, an unclosed fold, or a missing or out-of-range bound)
+4 the stage's port-verb is undeclared or not one of the five
+5 a pass failed at runtime (the loop stopped; the ledger names the pass)
+6 --until fixed was asked for and the bound was reached first (the output of the last pass is still printed)
+"""
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+PORT_VERBS = {
+"source": "nothing -> JSONL (emits; no meaningful stdin)",
+"transform": "JSONL -> JSONL (record in, record out)",
+"filter": "JSONL -> JSONL' (record in, subset out; output type <= input)",
+"fold": "JSONL -> JSONL_agg (records in, an aggregate/narrower record out)",
+"sink": "JSONL -> nothing (terminal side effect, no pipeable stdout)",
+}
+MAX_PASSES_CEILING = 1_000_000
+UNTIL = ("passes", "fixed")
+
+def loopable(verb, closed):
+"""-> (ok, reason). A stage can be fed its own output only if it accepts what it emits."""
+if verb not in PORT_VERBS:
+raise ValueError("port_verb '%s' is not one of the five (%s) — cannot decide"
+% (verb, ", ".join(sorted(PORT_VERBS))))
+if verb == "source":
+return False, "a source takes no input, so its output has nowhere to go back to"
+if verb == "sink":
+return False, "a sink emits nothing, so there is nothing to feed back"
+if verb == "fold" and not closed:
+return False, ("a fold narrows its input to an aggregate; loop it only if it is closed under its own I/O "
+"(declare --closed, as life-fold is)")
+return True, ""
+
+def check_bound(max_passes):
+"""-> (ok, reason). The bound is mandatory and finite."""
+if max_passes is None:
+return False, "--max-passes is required: an unbounded loop is refused"
+if not isinstance(max_passes, int) or max_passes < 1 or max_passes > MAX_PASSES_CEILING:
+return False, "--max-passes must be an integer from 1 to %d" % MAX_PASSES_CEILING
+return True, ""
+
+def parse_stage(token):
+"""slug:verb:cmd (cmd shell-split) -> (slug, verb, argv). The same token form conductor uses."""
+parts = token.split(":", 2)
+if len(parts) < 2 or not parts[0] or not parts[1]:
+raise ValueError("a stage is slug:verb:cmd, got %r" % token)
+slug, verb = parts[0], parts[1]
+argv = shlex.split(parts[2]) if len(parts) == 3 and parts[2].strip() else []
+return slug, verb, argv
+
+def sha256(buf):
+return hashlib.sha256(buf).hexdigest()
+
+def derive_trace(slug, verb, argv, max_passes, until, data):
+"""A trace id that is a pure function of the loop and its input — no clock, no randomness."""
+key = json.dumps([slug, verb, argv, max_passes, until, sha256(data)], separators=(",", ":"))
+return "loop-" + sha256(key.encode("utf-8"))[:16]
+
+def emit(handle, row):
+handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+handle.flush()
+
+def run_loop(slug, verb, argv, max_passes, until, data, ledger_path, trace):
+"""Run the loop. -> (exit_code, final_output_bytes_or_None, stopped)."""
+with open(ledger_path, "a", encoding="utf-8") as ledger:
+current = data
+for n in range(1, max_passes + 1):
+try:
+proc = subprocess.run(argv, input=current, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+except OSError as exc:
+emit(ledger, {"trace": trace, "kind": "pass", "pass": n, "slug": slug, "bytes_in": len(current),
+"bytes_out": 0, "sha256_out": None, "exit": None, "verdict": "failed",
+"error": "could not start the stage: %s" % exc.strerror})
+emit(ledger, {"trace": trace, "kind": "summary", "passes": n, "stopped": "failed",
+"sha256_out": None})
+sys.stderr.write("loop: pass %d failed to start (%s)\n" % (n, exc.strerror))
+return 5, None, "failed"
+out = proc.stdout
+if proc.returncode!= 0:
+emit(ledger, {"trace": trace, "kind": "pass", "pass": n, "slug": slug, "bytes_in": len(current),
+"bytes_out": len(out), "sha256_out": sha256(out), "exit": proc.returncode,
+"verdict": "failed"})
+emit(ledger, {"trace": trace, "kind": "summary", "passes": n, "stopped": "failed",
+"sha256_out": None})
+sys.stderr.write("loop: pass %d of '%s' exited %d — stopped\n" % (n, slug, proc.returncode))
+return 5, None, "failed"
+fixed = out == current
+emit(ledger, {"trace": trace, "kind": "pass", "pass": n, "slug": slug, "bytes_in": len(current),
+"bytes_out": len(out), "sha256_out": sha256(out), "exit": 0,
+"verdict": "fixed" if fixed else "ok"})
+current = out
+if until == "fixed" and fixed:
+emit(ledger, {"trace": trace, "kind": "summary", "passes": n, "stopped": "fixed",
+"sha256_out": sha256(current)})
+return 0, current, "fixed"
+stopped = "bound"
+emit(ledger, {"trace": trace, "kind": "summary", "passes": max_passes, "stopped": stopped,
+"sha256_out": sha256(current)})
+return (6 if until == "fixed" else 0), current, stopped
+
+def replay(ledger_path, trace):
+rows = []
+with open(ledger_path, encoding="utf-8") as handle:
+for line in handle:
+line = line.strip()
+if not line:
+continue
+row = json.loads(line)
+if row.get("trace") == trace:
+rows.append(row)
+return rows
+
+def main(argv=None):
+parser = argparse.ArgumentParser(prog="loop", description="feed a JSONL stage its own output, bounded, with a record")
+sub = parser.add_subparsers(dest="verb", required=True)
+sub.add_parser("verbs")
+for name in ("check", "run"):
+sp = sub.add_parser(name)
+sp.add_argument("--stage", required=True, help="slug:verb:cmd")
+sp.add_argument("--closed", action="store_true", help="the fold is closed under its own I/O")
+sp.add_argument("--max-passes", type=int, default=None)
+sp.add_argument("--until", choices=UNTIL, default="passes")
+if name == "run":
+sp.add_argument("--input")
+sp.add_argument("--ledger", default="loop.ledger.jsonl")
+sp.add_argument("--trace")
+rp = sub.add_parser("replay")
+rp.add_argument("--ledger", required=True)
+rp.add_argument("--trace", required=True)
+try:
+args = parser.parse_args(argv)
+except SystemExit as exc:
+return 2 if exc.code not in (0, None) else 0
+
+if args.verb == "verbs":
+for verb in ("source", "transform", "filter", "fold", "sink"):
+can = verb in ("transform", "filter")
+note = "loopable" if can else ("loopable only with --closed" if verb == "fold" else "never loopable")
+print(json.dumps({"port_verb": verb, "contract": PORT_VERBS[verb], "loop": note},
+separators=(",", ":")))
+return 0
+
+if args.verb == "replay":
+if not os.path.isfile(args.ledger):
+sys.stderr.write("loop: no ledger at %s\n" % args.ledger)
+return 2
+rows = replay(args.ledger, args.trace)
+if not rows:
+sys.stderr.write("loop: no rows for trace %s\n" % args.trace)
+return 2
+for row in rows:
+print(json.dumps(row, sort_keys=True, separators=(",", ":")))
+return 0
+
+try:
+slug, verb, cmd = parse_stage(args.stage)
+ok, why = loopable(verb, args.closed)
+except ValueError as exc:
+sys.stderr.write("loop: %s\n" % exc)
+return 4 if "port_verb" in str(exc) else 2
+if not ok:
+sys.stderr.write("loop: '%s' cannot be looped — %s\n" % (slug, why))
+return 3
+ok, why = check_bound(args.max_passes)
+if not ok:
+sys.stderr.write("loop: %s\n" % why)
+return 3
+if args.verb == "check":
+print(json.dumps({"slug": slug, "port_verb": verb, "loop_port_verb": verb, "max_passes": args.max_passes,
+"until": args.until, "loopable": True}, sort_keys=True, separators=(",", ":")))
+return 0
+
+if not cmd:
+sys.stderr.write("loop: stage '%s' has no command to run\n" % slug)
+return 2
+try:
+if args.input:
+with open(args.input, "rb") as handle:
+data = handle.read()
+else:
+data = sys.stdin.buffer.read()
+except OSError as exc:
+sys.stderr.write("loop: cannot read input (%s)\n" % exc.strerror)
+return 2
+trace = args.trace or derive_trace(slug, verb, cmd, args.max_passes, args.until, data)
+try:
+code, out, _stopped = run_loop(slug, verb, cmd, args.max_passes, args.until, data, args.ledger, trace)
+except OSError as exc:
+sys.stderr.write("loop: cannot write the ledger (%s)\n" % exc.strerror)
+return 2
+if out is not None:
+sys.stdout.buffer.write(out)
+sys.stdout.flush()
+return code
+
+if __name__ == "__main__":
+sys.exit(main())
+
+test_loop.py 212 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""test_loop.py — the loop gift's battery. Standard library only.
+
+Each test name is the behavior sentence. The life-fold cases use an independent implementation as the oracle
+(life-fold --steps N), so loop is checked against something it did not write. They need `node`; without it they are
+reported as skipped by name, never silently passed.
+
+Run: python3 test_loop.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOOP = os.path.join(HERE, "loop.py")
+LIFE = os.path.normpath(os.path.join(HERE, "..", "life-fold", "life-fold.js"))
+NODE = shutil.which("node")
+GLIDER = b"[0,1]\n[1,2]\n[2,0]\n[2,1]\n[2,2]\n"
+BLINKER = b"[0,0]\n[1,0]\n[2,0]\n"
+BLOCK = b"[0,0]\n[0,1]\n[1,0]\n[1,1]\n"
+# A deterministic transform written in Python so the core battery needs nothing but Python: each record's "n" goes up
+# by one, until it reaches 3 and stays there (so the loop has a fixed point to find).
+STEP = [sys.executable, "-c",
+"import sys,json\n"
+"for l in sys.stdin:\n"
+" l=l.strip()\n"
+" if l:\n"
+" r=json.loads(l); r['n']=min(r['n']+1,3); print(json.dumps(r,sort_keys=True))"]
+
+def run(*args, data=b"", cwd=None):
+proc = subprocess.run([sys.executable, LOOP, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+cwd=cwd)
+return proc.returncode, proc.stdout, proc.stderr
+
+def stage(slug, verb, argv):
+return "%s:%s:%s" % (slug, verb, " ".join(_quote(a) for a in argv))
+
+def _quote(arg):
+import shlex
+return shlex.quote(arg)
+
+class Loop(unittest.TestCase):
+def setUp(self):
+self.dir = tempfile.mkdtemp()
+self.ledger = os.path.join(self.dir, "ledger.jsonl")
+
+def tearDown(self):
+shutil.rmtree(self.dir)
+
+def rows(self, trace=None):
+with open(self.ledger, encoding="utf-8") as handle:
+rows = [json.loads(l) for l in handle if l.strip()]
+return [r for r in rows if trace is None or r["trace"] == trace]
+
+# --- the check: what may be looped, and the bound -------------------------------------------------------
+def test_verbs_names_the_five_and_which_can_loop(self):
+code, out, _ = run("verbs")
+rows = [json.loads(l) for l in out.decode().splitlines()]
+self.assertEqual(code, 0)
+self.assertEqual([r["port_verb"] for r in rows], ["source", "transform", "filter", "fold", "sink"])
+self.assertEqual(rows[1]["loop"], "loopable")
+self.assertEqual(rows[3]["loop"], "loopable only with --closed")
+self.assertEqual(rows[0]["loop"], "never loopable")
+
+def test_a_transform_with_a_bound_checks(self):
+code, out, _ = run("check", "--stage", stage("step", "transform", STEP), "--max-passes", "5")
+self.assertEqual(code, 0)
+self.assertTrue(json.loads(out)["loopable"])
+
+def test_a_loop_takes_on_its_stages_verb(self):
+_, out, _ = run("check", "--stage", stage("step", "filter", STEP), "--max-passes", "2")
+self.assertEqual(json.loads(out)["loop_port_verb"], "filter")
+
+def test_a_loop_with_no_bound_is_refused(self):
+code, _, err = run("check", "--stage", stage("step", "transform", STEP))
+self.assertEqual(code, 3)
+self.assertIn(b"unbounded", err)
+
+def test_a_zero_or_oversized_bound_is_refused(self):
+for bad in ("0", "-1", "1000001"):
+code, _, _ = run("check", "--stage", stage("step", "transform", STEP), "--max-passes", bad)
+self.assertEqual(code, 3, bad)
+
+def test_a_source_or_sink_can_never_be_looped(self):
+for verb in ("source", "sink"):
+code, _, _ = run("check", "--stage", stage("x", verb, ["cat"]), "--max-passes", "3")
+self.assertEqual(code, 3, verb)
+
+def test_a_fold_is_refused_unless_declared_closed(self):
+code, _, _ = run("check", "--stage", stage("f", "fold", ["cat"]), "--max-passes", "3")
+self.assertEqual(code, 3)
+code, _, _ = run("check", "--stage", stage("f", "fold", ["cat"]), "--max-passes", "3", "--closed")
+self.assertEqual(code, 0)
+
+def test_an_undeclared_verb_is_exit_4(self):
+code, _, _ = run("check", "--stage", stage("x", "mangle", ["cat"]), "--max-passes", "3")
+self.assertEqual(code, 4)
+
+def test_a_refused_loop_runs_no_pass(self):
+code, _, _ = run("run", "--stage", stage("x", "sink", STEP), "--max-passes", "3", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+self.assertEqual(code, 3)
+self.assertFalse(os.path.exists(self.ledger))
+
+# --- the run: passes, stop rules, the record ------------------------------------------------------------
+def test_each_pass_feeds_the_last_output_back_in(self):
+code, out, _ = run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "2",
+"--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 0)
+self.assertEqual(json.loads(out), {"n": 2})
+
+def test_until_fixed_stops_on_the_first_pass_that_repeats_its_input(self):
+code, out, _ = run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "50",
+"--until", "fixed", "--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 0)
+self.assertEqual(json.loads(out), {"n": 3})
+summary = self.rows()[-1]
+self.assertEqual((summary["stopped"], summary["passes"]), ("fixed", 4))
+
+def test_until_fixed_that_hits_the_bound_says_so_with_exit_6(self):
+code, out, _ = run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "2",
+"--until", "fixed", "--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 6)
+self.assertEqual(json.loads(out), {"n": 2})
+self.assertEqual(self.rows()[-1]["stopped"], "bound")
+
+def test_every_pass_is_a_row_and_one_summary_closes_the_run(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "3", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+rows = self.rows()
+self.assertEqual([r["kind"] for r in rows], ["pass", "pass", "pass", "summary"])
+self.assertEqual([r["pass"] for r in rows[:3]], [1, 2, 3])
+self.assertTrue(all(r["verdict"] == "ok" for r in rows[:3]))
+
+def test_a_failing_pass_stops_the_loop_prints_nothing_and_names_the_pass(self):
+code, out, err = run("run", "--stage", stage("bad", "transform", [sys.executable, "-c", "raise SystemExit(7)"]),
+"--max-passes", "5", "--ledger", self.ledger, data=b'{"n":0}\n')
+self.assertEqual(code, 5)
+self.assertEqual(out, b"")
+self.assertIn(b"pass 1", err)
+rows = self.rows()
+self.assertEqual([r["kind"] for r in rows], ["pass", "summary"])
+self.assertEqual((rows[0]["verdict"], rows[0]["exit"], rows[1]["stopped"]), ("failed", 7, "failed"))
+
+def test_replay_returns_a_traces_rows_in_pass_order(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "2", "--ledger", self.ledger,
+"--trace", "t-1", data=b'{"n":0}\n')
+code, out, _ = run("replay", "--ledger", self.ledger, "--trace", "t-1")
+rows = [json.loads(l) for l in out.decode().splitlines()]
+self.assertEqual(code, 0)
+self.assertEqual([r.get("pass") for r in rows], [1, 2, None])
+
+def test_replay_of_an_unknown_trace_is_a_usage_error(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "1", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+code, _, _ = run("replay", "--ledger", self.ledger, "--trace", "nope")
+self.assertEqual(code, 2)
+
+# --- determinism ----------------------------------------------------------------------------------------
+def test_the_same_loop_on_the_same_input_writes_byte_identical_rows(self):
+other = os.path.join(self.dir, "other.jsonl")
+for path in (self.ledger, other):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "3", "--ledger", path,
+data=b'{"n":0}\n')
+with open(self.ledger, "rb") as a, open(other, "rb") as b:
+self.assertEqual(a.read(), b.read())
+
+def test_a_different_input_gets_a_different_trace(self):
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "1", "--ledger", self.ledger,
+data=b'{"n":0}\n')
+run("run", "--stage", stage("step", "transform", STEP), "--max-passes", "1", "--ledger", self.ledger,
+data=b'{"n":1}\n')
+self.assertEqual(len({r["trace"] for r in self.rows()}), 2)
+
+# --- the oracle: an independent implementation ----------------------------------------------------------
+@unittest.skipUnless(NODE and os.path.isfile(LIFE), "needs node and the life-fold gift beside this one (../life-fold/life-fold.js)")
+def test_looping_life_fold_n_times_equals_life_fold_steps_n(self):
+for n in (1, 2, 4, 17):
+code, out, _ = run("run", "--stage", stage("life", "fold", [NODE, LIFE]), "--closed",
+"--max-passes", str(n), "--ledger", self.ledger, data=GLIDER)
+want = subprocess.run([NODE, LIFE, "--steps", str(n)], input=GLIDER, stdout=subprocess.PIPE).stdout
+self.assertEqual((code, out), (0, want), "n=%d" % n)
+
+@unittest.skipUnless(NODE and os.path.isfile(LIFE), "needs node and the life-fold gift beside this one (../life-fold/life-fold.js)")
+def test_a_still_life_is_a_fixed_point_on_the_first_pass(self):
+code, out, _ = run("run", "--stage", stage("life", "fold", [NODE, LIFE]), "--closed", "--max-passes", "10",
+"--until", "fixed", "--ledger", self.ledger, data=BLOCK)
+self.assertEqual((code, out), (0, BLOCK))
+self.assertEqual(self.rows()[-1]["passes"], 1)
+
+@unittest.skipUnless(NODE and os.path.isfile(LIFE), "needs node and the life-fold gift beside this one (../life-fold/life-fold.js)")
+def test_a_blinker_never_repeats_its_input_so_until_fixed_runs_to_the_bound(self):
+code, _, _ = run("run", "--stage", stage("life", "fold", [NODE, LIFE]), "--closed", "--max-passes", "10",
+"--until", "fixed", "--ledger", self.ledger, data=BLINKER)
+self.assertEqual(code, 6)
+
+if __name__ == "__main__":
+result = unittest.main(exit=False, verbosity=1).result
+skipped = [str(t[0]).split(" ")[0] for t in result.skipped]
+if skipped:
+sys.stderr.write("SKIPPED (named, not passed): %s\n" % ", ".join(skipped))
+sys.exit(0 if result.wasSuccessful() else 1)
+
+Take the whole folder →
+MIT
+Python 3, standard library only
 
 ---
 
@@ -1166,418 +1665,5 @@ process.exitCode = fail === 0? 0: 1;
 Take the whole folder →
 MIT
 Zero-dependency JavaScript (browser or Node)
-
----
-
-# Skin Config Validator — a Loop MMT gift
-https://loopmmt.com/gifts/loop21-verifyskin/
-[coverage: optional · branch: gifts]
-
-Is This User Config Safe To Apply? filter ← all gifts
-
-Skin Config Validator
-
-Validate a user-submitted skin/theme config object — colors, fonts, numbers, CSS custom properties — against a schema you declare, BEFORE you splice it into a stylesheet. verifySkin(config, schema) type-checks every field, allowlists CSS colors and cssvar values (rejecting url(), @import, javascript:, and; {} breakouts), and returns { ok, value, errors, warnings} — value carries only the fields that passed, safe to apply. It does not mutate or coerce; it reports. No dependencies, Node or browser.
-
-The honest edge
-
-It keeps 'wrong' and 'unknown' apart: a bad type/range/injection is an ERROR, an unknown field is a dropped WARNING (forward-compat), a missing optional field is silent. The `string` type is NOT stylesheet-sanitized — it type-checks and length-caps only; use `cssvar` (the type with the injection allowlist) for anything headed into a style surface. The named-color allowlist is conservative (unknown names rejected, not guessed) and the cssvar check is a safe-character GRAMMAR, not a full CSS value parser — it proves the value can't break out of a declaration, not that it is meaningful CSS. The schema is YOURS: a malformed schema throws (programmer error); only the config is treated as untrusted and reported-not-thrown.
-
-Run it
-
-node loop21-verifyskin.js config.json schema.json
-test_loop21-verifyskin.js (18/18: every type path, CSS-injection rejection, unknown-field drop+warn, required-missing error, non-object config reported-not-thrown, multi-error report, 2 ratchet-refusal cases)
-Node / browser, no dependencies
-
-The code — every file that ships
-
-loop21-verifyskin.js 207 lines on GitHub →
-#!/usr/bin/env node
-/* loop21-verifyskin.js — a pure, dependency-free, STRICT validator for
-user-submitted "skin" config objects, before you apply them to a UI. Runs
-identically in a browser (window.LoopGifts.verifySkin) and in Node (require /
-this CLI). No DOM, no dependencies.
-
-WHY THIS EXISTS. A theming / skin feature lets a user hand you a small config
-object — colors, a font, a few numbers, some CSS custom properties — that you
-then splice into a stylesheet or inline style. That is untrusted input landing
-in your render surface. The usual answer is to trust it (and ship a CSS
-injection, or a broken layout from a typo'd number) or to hand-check a few
-fields and miss the rest. This validates the WHOLE object against a declared
-schema and tells you, honestly, what is wrong — before a single value is
-applied.
-
-WHAT "VERIFY" MEANS HERE. verifySkin does not mutate, coerce, or "fix" your
-config. It reads it against a schema and returns a verdict:
-{ ok, value, errors, warnings}
-`ok` is true only when there are zero errors. `value` is the subset of the
-input that passed (known, well-typed fields) — safe to apply. `errors` are
-hard failures (wrong type, out-of-range, a disallowed CSS value, a missing
-required field). `warnings` are soft (an unknown field that was dropped, a
-value clamped-in-spec-but-suspicious). A validator that silently drops the
-difference between "wrong" and "unknown" is lying about what it checked; this
-one keeps them apart.
-
-THE SCHEMA. A plain object mapping field name -> a small type spec:
-{ type: "color"} a CSS color: #rgb / #rrggbb / #rrggbbaa /
-rgb()/rgba()/hsl()/hsla() / a named-color from
-the allowlist. No url(), no expression, no;}
-{ type: "cssvar"} a CSS custom-property VALUE, allowlisted to a
-safe grammar (letters, digits, %, #, spaces,
-commas, dots, parens for the color fns above) —
-rejects; {} < > url( javascript: and @import.
-{ type: "number", min, max} a finite number, optionally range-checked.
-{ type: "integer", min, max} a number with no fractional part.
-{ type: "enum", values:[..]}one of a fixed set of strings.
-{ type: "boolean"} true / false.
-{ type: "string", maxLen} an arbitrary string, optionally length-capped
-(NOT applied to a stylesheet without your own
-escaping — see the README edge).
-Add `required: true` to make a missing field an error (default: optional).
-
-API
-verifySkin(config, schema) -> { ok, value, errors, warnings}
-`config` the untrusted object (anything; a non-object is one error).
-`schema` the field->spec map above (a non-object throws — the schema is
-YOURS, so a bad schema is a programmer error, not user input).
-`errors` / `warnings` are arrays of { field, message} (field null for
-whole-object problems). Never throws on bad `config` — that is the point;
-it reports. THROWS only on a malformed `schema`.
-
-Pure function of its inputs. Same code in a browser
-(window.LoopGifts.verifySkin) or Node (this CLI / require()).
-
-USAGE
-node loop21-verifyskin.js config.json schema.json # prints the verdict JSON
-node loop21-verifyskin.js --help
-*/
-(function (root, factory) {
-var api = factory();
-if (typeof module === "object" && module.exports) module.exports = api;
-if (typeof window!== "undefined") {
-window.LoopGifts = window.LoopGifts || {};
-window.LoopGifts.verifySkin = api.verifySkin;
-}
-root.__loop21VerifySkin = api;
-})(typeof globalThis!== "undefined"? globalThis: this, function () {
-"use strict";
-
-// A conservative named-color allowlist — the common CSS keywords. Not
-// exhaustive by design: an unknown name is rejected, not guessed.
-var NAMED_COLORS = {
-black:1, silver:1, gray:1, grey:1, white:1, maroon:1, red:1, purple:1,
-fuchsia:1, green:1, lime:1, olive:1, yellow:1, navy:1, blue:1, teal:1,
-aqua:1, cyan:1, magenta:1, orange:1, pink:1, brown:1, gold:1, coral:1,
-salmon:1, khaki:1, violet:1, indigo:1, turquoise:1, tan:1, beige:1,
-ivory:1, crimson:1, chocolate:1, transparent:1
-};
-
-var HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-// rgb/rgba/hsl/hsla with only numbers, %, commas, spaces, dots inside.
-var COLOR_FN = /^(?:rgb|rgba|hsl|hsla)\(\s*[-0-9.%,\s\/]+\)$/;
-// A safe cssvar value: letters, digits, whitespace, and a small punctuation set.
-// Explicitly excludes; {} < > and the url(/@import/expression/javascript vectors.
-var SAFE_CSSVAR = /^[A-Za-z0-9#%.,()\-_ \/]*$/;
-var DANGER = /(url\s*\(|@import|expression\s*\(|javascript:|[;{}<>])/i;
-
-function isColor(v) {
-if (typeof v!== "string") return false;
-var s = v.trim();
-if (HEX.test(s)) return true;
-if (COLOR_FN.test(s)) return true;
-if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, s.toLowerCase())) return true;
-return false;
-}
-function isSafeCssVar(v) {
-if (typeof v!== "string") return false;
-if (DANGER.test(v)) return false;
-return SAFE_CSSVAR.test(v);
-}
-
-function verifySkin(config, schema) {
-if (schema === null || typeof schema!== "object" || Array.isArray(schema))
-throw new Error("loop21-verifyskin: schema must be a plain object of field specs");
-
-var errors = [], warnings = [], value = {};
-
-if (config === null || typeof config!== "object" || Array.isArray(config)) {
-errors.push({ field: null, message: "config must be a plain object"});
-return { ok: false, value: {}, errors: errors, warnings: warnings};
-}
-
-var schemaFields = Object.keys(schema);
-
-// 1. unknown fields -> dropped, warned (not an error: forward-compat)
-Object.keys(config).forEach(function (k) {
-if (schemaFields.indexOf(k) === -1)
-warnings.push({ field: k, message: "unknown field dropped (not in schema)"});
-});
-
-// 2. each schema field
-schemaFields.forEach(function (field) {
-var spec = schema[field];
-if (spec === null || typeof spec!== "object")
-throw new Error("loop21-verifyskin: schema field '" + field + "' has a non-object spec");
-var present = Object.prototype.hasOwnProperty.call(config, field);
-var v = config[field];
-
-if (!present) {
-if (spec.required) errors.push({ field: field, message: "required field missing"});
-return;
-}
-
-switch (spec.type) {
-case "color":
-if (isColor(v)) value[field] = v;
-else errors.push({ field: field, message: "not a valid/allowlisted CSS color"});
-break;
-case "cssvar":
-if (isSafeCssVar(v)) value[field] = v;
-else errors.push({ field: field, message: "cssvar value contains a disallowed character or vector"});
-break;
-case "number":
-if (typeof v!== "number" ||!isFinite(v)) { errors.push({ field: field, message: "not a finite number"}); break;}
-if (typeof spec.min === "number" && v < spec.min) { errors.push({ field: field, message: "below min " + spec.min}); break;}
-if (typeof spec.max === "number" && v > spec.max) { errors.push({ field: field, message: "above max " + spec.max}); break;}
-value[field] = v;
-break;
-case "integer":
-if (typeof v!== "number" ||!isFinite(v) || Math.floor(v)!== v) { errors.push({ field: field, message: "not an integer"}); break;}
-if (typeof spec.min === "number" && v < spec.min) { errors.push({ field: field, message: "below min " + spec.min}); break;}
-if (typeof spec.max === "number" && v > spec.max) { errors.push({ field: field, message: "above max " + spec.max}); break;}
-value[field] = v;
-break;
-case "enum":
-if (!Array.isArray(spec.values)) throw new Error("loop21-verifyskin: enum field '" + field + "' needs a values array");
-if (spec.values.indexOf(v)!== -1) value[field] = v;
-else errors.push({ field: field, message: "not one of the allowed values"});
-break;
-case "boolean":
-if (typeof v === "boolean") value[field] = v;
-else errors.push({ field: field, message: "not a boolean"});
-break;
-case "string":
-if (typeof v!== "string") { errors.push({ field: field, message: "not a string"}); break;}
-if (typeof spec.maxLen === "number" && v.length > spec.maxLen) { errors.push({ field: field, message: "exceeds maxLen " + spec.maxLen}); break;}
-value[field] = v;
-break;
-default:
-throw new Error("loop21-verifyskin: unknown spec type '" + spec.type + "' for field '" + field + "'");
-}
-});
-
-return { ok: errors.length === 0, value: value, errors: errors, warnings: warnings};
-}
-
-return { verifySkin: verifySkin, isColor: isColor, isSafeCssVar: isSafeCssVar};
-});
-
-// ---- CLI (Node only) ------------------------------------------------------
-if (typeof require!== "undefined" && typeof module!== "undefined" && require.main === module) {
-var api = (typeof globalThis!== "undefined"? globalThis: this).__loop21VerifySkin;
-var args = process.argv.slice(2);
-if (!args.length || args.indexOf("--help")!== -1) {
-process.stdout.write(
-"loop21-verifyskin — strict, zero-dep validator for user skin config\n" +
-" node loop21-verifyskin.js config.json schema.json print the verdict JSON\n" +
-" node loop21-verifyskin.js --help\n"
-);
-process.exit(0);
-}
-try {
-var fs = require("fs");
-if (args.length < 2) throw new Error("need a config.json and a schema.json");
-var config = JSON.parse(fs.readFileSync(args[0], "utf8"));
-var schema = JSON.parse(fs.readFileSync(args[1], "utf8"));
-var res = api.verifySkin(config, schema);
-process.stdout.write(JSON.stringify(res, null, 2) + "\n");
-process.exit(res.ok? 0: 2); // nonzero when the config is rejected
-} catch (e) {
-var msg = e && e.message? e.message: String(e);
-if (msg.indexOf("loop21-verifyskin:")!== 0) msg = "loop21-verifyskin: " + msg;
-process.stderr.write(msg + "\n");
-process.exit(1);
-}
-}
-
-test_loop21-verifyskin.js 174 lines on GitHub →
-#!/usr/bin/env node
-/* test_loop21-verifyskin.js — known-answer battery for loop21-verifyskin.
-
-The oracle is OUT OF BAND: every expected verdict below is a literal fact
-written by hand, never the output of a second validator. Each case constructs
-a config + schema whose correct { ok, value, errors, warnings} is known by
-construction.
-
-Run: node test_loop21-verifyskin.js (exit 0 = all pass)
-*/
-"use strict";
-var assert = require("assert");
-var { verifySkin, isColor, isSafeCssVar} = require("./loop21-verifyskin.js");
-
-var pass = 0, fail = 0;
-function ok(name, fn) {
-try { fn(); pass++; console.log(" ok " + name);}
-catch (e) { fail++; console.log(" FAIL " + name + " — " + e.message);}
-}
-
-// ---- 1. a fully-valid config passes, value echoes the typed fields --------
-ok("1 valid config -> ok:true, value carries typed fields", function () {
-var schema = {
-bg: { type: "color"},
-accent: { type: "color"},
-radius: { type: "integer", min: 0, max: 32},
-opacity: { type: "number", min: 0, max: 1},
-theme: { type: "enum", values: ["light", "dark"]},
-dense: { type: "boolean"}
-};
-var config = { bg: "#101820", accent: "gold", radius: 8, opacity: 0.9, theme: "dark", dense: true};
-var r = verifySkin(config, schema);
-assert.strictEqual(r.ok, true); // ORACLE
-assert.strictEqual(r.errors.length, 0);
-assert.deepStrictEqual(r.value, config); // all fields passed
-});
-
-// ---- 2. hex-color forms all accepted ------------------------------------
-ok("2 #rgb / #rrggbb / #rrggbbaa colors accepted", function () {
-["#fff", "#ffffff", "#ffffffff", "#1A2b3C"].forEach(function (c) {
-assert.strictEqual(isColor(c), true, c); // ORACLE
-});
-});
-
-// ---- 3. rgb()/rgba()/hsl() color functions accepted ---------------------
-ok("3 rgb/rgba/hsl functions accepted", function () {
-["rgb(10, 20, 30)", "rgba(0,0,0,0.5)", "hsl(210, 50%, 40%)"].forEach(function (c) {
-assert.strictEqual(isColor(c), true, c); // ORACLE
-});
-});
-
-// ---- 4. CSS injection in a color is rejected ----------------------------
-ok("4 injection color 'red;} body{...' rejected", function () {
-assert.strictEqual(isColor("red;} body{display:none}"), false); // ORACLE
-var r = verifySkin({ bg: "red;} body{}"}, { bg: { type: "color"}});
-assert.strictEqual(r.ok, false);
-assert.strictEqual(r.errors[0].field, "bg");
-});
-
-// ---- 5. url() and javascript: rejected as cssvar ------------------------
-ok("5 cssvar url()/javascript:/@import rejected", function () {
-assert.strictEqual(isSafeCssVar("url(evil.png)"), false); // ORACLE
-assert.strictEqual(isSafeCssVar("javascript:alert(1)"), false);
-assert.strictEqual(isSafeCssVar("@import 'x'"), false);
-assert.strictEqual(isSafeCssVar("a; color: red"), false); // semicolon
-});
-
-// ---- 6. a benign cssvar value accepted ----------------------------------
-ok("6 benign cssvar 'clamp(1rem, 2vw, 2rem)'-ish accepted", function () {
-assert.strictEqual(isSafeCssVar("1.5 2px 10%"), true); // ORACLE
-assert.strictEqual(isSafeCssVar("rgba(0,0,0,0.2)"), true);
-var r = verifySkin({ shadow: "0 1px 3px"}, { shadow: { type: "cssvar"}});
-assert.strictEqual(r.ok, true);
-assert.strictEqual(r.value.shadow, "0 1px 3px");
-});
-
-// ---- 7. number range enforced -------------------------------------------
-ok("7 number out of range is an error", function () {
-var schema = { opacity: { type: "number", min: 0, max: 1}};
-assert.strictEqual(verifySkin({ opacity: 1.5}, schema).ok, false); // ORACLE above max
-assert.strictEqual(verifySkin({ opacity: -0.1}, schema).ok, false); // below min
-assert.strictEqual(verifySkin({ opacity: 0.4}, schema).ok, true); // in range
-});
-
-// ---- 8. integer rejects a fractional value ------------------------------
-ok("8 integer field rejects 8.5", function () {
-var schema = { radius: { type: "integer"}};
-assert.strictEqual(verifySkin({ radius: 8.5}, schema).ok, false); // ORACLE
-assert.strictEqual(verifySkin({ radius: 8}, schema).ok, true);
-});
-
-// ---- 9. enum enforces the allowed set -----------------------------------
-ok("9 enum rejects an off-list value", function () {
-var schema = { theme: { type: "enum", values: ["light", "dark"]}};
-assert.strictEqual(verifySkin({ theme: "neon"}, schema).ok, false); // ORACLE
-assert.strictEqual(verifySkin({ theme: "light"}, schema).ok, true);
-});
-
-// ---- 10. boolean type-checked -------------------------------------------
-ok("10 boolean field rejects the string 'true'", function () {
-var schema = { dense: { type: "boolean"}};
-assert.strictEqual(verifySkin({ dense: "true"}, schema).ok, false); // ORACLE: string!= bool
-assert.strictEqual(verifySkin({ dense: false}, schema).ok, true);
-});
-
-// ---- 11. unknown field -> dropped + warned, NOT an error ----------------
-ok("11 unknown field dropped with a warning, ok stays true", function () {
-var schema = { bg: { type: "color"}};
-var r = verifySkin({ bg: "#000", evilField: "x"}, schema);
-assert.strictEqual(r.ok, true); // ORACLE: unknown!= error
-assert.strictEqual(r.warnings.length, 1);
-assert.strictEqual(r.warnings[0].field, "evilField");
-assert.strictEqual("evilField" in r.value, false); // dropped from safe value
-});
-
-// ---- 12. required field missing -> error --------------------------------
-ok("12 required-but-missing field is an error", function () {
-var schema = { bg: { type: "color", required: true}};
-var r = verifySkin({}, schema);
-assert.strictEqual(r.ok, false); // ORACLE
-assert.strictEqual(r.errors[0].message, "required field missing");
-});
-
-// ---- 13. optional missing field is silent -------------------------------
-ok("13 optional missing field is neither error nor warning", function () {
-var schema = { bg: { type: "color"}};
-var r = verifySkin({}, schema);
-assert.strictEqual(r.ok, true); // ORACLE
-assert.strictEqual(r.errors.length, 0);
-assert.strictEqual(r.warnings.length, 0);
-});
-
-// ---- 14. non-object config -> one whole-object error, never throws ------
-ok("14 non-object config reported, not thrown", function () {
-["a string", 42, null, [1, 2]].forEach(function (bad) {
-var r = verifySkin(bad, { bg: { type: "color"}});
-assert.strictEqual(r.ok, false); // ORACLE
-assert.strictEqual(r.errors[0].field, null);
-});
-});
-
-// ---- 15. multiple errors all reported (not just the first) --------------
-ok("15 several bad fields all reported", function () {
-var schema = {
-bg: { type: "color"},
-radius: { type: "integer"},
-theme: { type: "enum", values: ["a"]}
-};
-var r = verifySkin({ bg: "not-a-color", radius: 1.2, theme: "z"}, schema);
-assert.strictEqual(r.ok, false);
-assert.strictEqual(r.errors.length, 3); // ORACLE: all three
-});
-
-// ---- 16. RATCHET: bad schema (non-object) throws ------------------------
-ok("16 ratchet: non-object schema throws", function () {
-assert.throws(function () { verifySkin({}, "not a schema");}, /schema must be/); // ORACLE
-});
-
-// ---- 17. RATCHET: unknown spec type throws ------------------------------
-ok("17 ratchet: unknown spec type throws (programmer error)", function () {
-assert.throws(function () { verifySkin({ x: 1}, { x: { type: "widget"}});}, /unknown spec type/);
-});
-
-// ---- 18. value carries ONLY passing fields (a rejected field is absent) --
-ok("18 rejected field absent from value, valid sibling present", function () {
-var schema = { good: { type: "color"}, bad: { type: "integer"}};
-var r = verifySkin({ good: "#abc", bad: 1.5}, schema);
-assert.strictEqual(r.ok, false);
-assert.strictEqual(r.value.good, "#abc"); // ORACLE: good survives
-assert.strictEqual("bad" in r.value, false); // bad excluded
-});
-
-console.log("\nloop21-verifyskin: " + pass + " passed, " + fail + " failed");
-process.exit(fail? 1: 0);
-
-Take the whole folder →
-MIT
-Node / browser, no dependencies
 
 ---

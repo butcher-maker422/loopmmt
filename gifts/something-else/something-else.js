@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'something-else knows only the numbers you give it; it does NOT know which ones are any good.';
 const HELP = 'something-else' + ' ' + VERSION + ' — which few of a lot of things to show next, so they\'re unlike what somebody has seen and unlike each other.' + '\n\n  node something-else.js at CASE.json\n\nCASE   ' + '{"those": [{"hills": 3, "water": 0.2}, ...], "seen": [the same kind of row, ...] or left out, "n": 5}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -47,3 +48,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, scales, unlike, pick, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['something-else'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

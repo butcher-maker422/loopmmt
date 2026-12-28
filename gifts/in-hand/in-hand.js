@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'in-hand knows where the hand is; it does NOT draw the thing, and it never decides whether it may be set down there.';
 const HELP = 'in-hand' + ' ' + VERSION + ' — whether a press was a click or the start of a carry, and what the hand does with a thing from then on.' + '\n\n  node in-hand.js at CASE.json\n\nCASE   ' + '{"events": [{"type": "down", "id": 1, "x": 0, "y": 0, "thing": "chair"}, ...], "slop": 6 or left out, "square": 32 or left out, "give": 0.15 or left out}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -50,3 +51,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, step, settle, at, SLOP };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['in-hand'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

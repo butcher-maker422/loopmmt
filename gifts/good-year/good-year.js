@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'good-year gives a wood that has good years and bad ones; it does NOT say what will happen in yours.';
 const HELP = 'good-year' + ' ' + VERSION + ' — how many there are of everything, year after year, from who eats what and how much each weighs.' + '\n\n  node good-year.js at CASE.json\n\nCASE   ' + '{"web": {"things": {id: {"most", "grows", "scarce"} | {"nuts": {...}, "heaviest", "falls", "rots", "scarce"} | {"weighs", "eats": {id: 0 to 1}, "scarce", ...}}, "alone"?}, "seed": n, "years": 1 to 200}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -66,3 +67,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, PACE, open, after, beat, view, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['good-year'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

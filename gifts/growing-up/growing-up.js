@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'growing-up works from the stages you write down; it does NOT know how long a robin, a child or a new hire really takes.';
 const HELP = 'growing-up' + ' ' + VERSION + ' — how far along something is that\'s taking over its own jobs, one at a time, from whoever does them for it.' + '\n\n  node growing-up.js at CASE.json\n\nCASE   ' + '{"jobs": [...], "stages": [{"id", "holds": {job: "self" | "shared" | whoever}, "ends": {"days": [least, most]} or {"sign": what, "waits": days}}, ...], "day": n, "signs": {stage id: day}, "roll": 0 to 1 or left out}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -60,3 +61,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, faults, where, own, help, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['growing-up'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

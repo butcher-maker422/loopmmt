@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'said-and-set reads the decisions you list; it does NOT find ones nobody listed, or know whether a decision was any good.';
 const HELP = 'said-and-set' + ' ' + VERSION + ' — whether the things you decided ever got into the settings.' + '\n\n  node said-and-set.js at CASE.json\n\nCASE   ' + '{"record": {place: its words}, "settings": {...}, "decided": [{"id", "in": place, "says": words, "at": "a.b", "is": value, "each": "a.b" or left out}, ...]}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -44,3 +45,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, judge, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['said-and-set'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

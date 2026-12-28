@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'one-place does the counting for the cuts; it does NOT load, draw or save a piece, and it can\'t mend a world that was worked out a piece at a time, only show you where it breaks.';
 const HELP = 'one-place' + ' ' + VERSION + ' — a place too big to have at once, cut into pieces that are still one place.' + '\n\n  node one-place.js at CASE.json\n\nCASE   ' + '{"across": pieces, "down": pieces, "side": squares, "asks": [["of", r, c], ["next", piece, "n" | "s" | "e" | "w"], ["reach", r, c, high, wide], ["join", {piece: [[r, c], ...]}], ["seams", [[whole map]], {piece: [[its own map]]}]]}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -55,3 +56,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, pieces, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['one-place'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

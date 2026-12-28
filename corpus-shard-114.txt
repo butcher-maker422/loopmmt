@@ -1,336 +1,743 @@
-# Loop MMT — corpus shard 114/131
+# Loop MMT — corpus shard 114/133
 
-> Bundle 114 of 131 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+> Bundle 114 of 133 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
 
-Nodes in this shard: 4 (/gifts/seq-source/, /gifts/served-net/, /gifts/sha256/, /gifts/shell-scaffold/)
+Nodes in this shard: 4 (/gifts/running-stats/, /gifts/said-and-set/, /gifts/saves-in-a-box/, /gifts/scatter-brush/)
 
 ---
 
-# seq-source — a Loop MMT gift
-https://loopmmt.com/gifts/seq-source/
+# Running-stats — a Loop MMT gift
+https://loopmmt.com/gifts/running-stats/
 [coverage: optional · branch: gifts]
 
-Generate a Deterministic Sequence to Feed Your Pipe source ← all gifts
+One Running-Statistics Record Over a Numeric Stream fold ← all gifts
 
-seq-source
+Running-stats
 
-seq-source takes no input — it GENERATES one: give it --count N (and optionally --start, --step, --field) and it emits N JSON objects, one per line, each the next term of an integer arithmetic sequence { NAME: start + i*step}. It is the front of a pipe, a deterministic generator you feed INTO the fold/filter/transform gifts — seq-source --count 100 | range-filter --num n 10 20 yields exactly the records 10..20. Zero dependencies, runs unchanged in Node or a browser, same options yield byte-identical output every run.
+running-stats reads a stream of numbers — one JSON number per line (JSON Lines) — and folds them in ONE PASS into a single aggregate record: {count, mean, variance, stddev, min, max}, with zero dependencies. mean and variance are computed by Welford's online algorithm, which stays numerically stable where the textbook one-pass shortcut (sum of squares minus square of sum) catastrophically cancels — a tight cluster around a huge mean. Population variance by default; --sample gives the Bessel-corrected (n-1) sample statistics. The record is a pure function of the input SEQUENCE, so the same stream folds to a byte-identical record every run; but mean/variance are IEEE-754 doubles, so reordering the same values can move the low-order bits — it is deterministic for a given input order, NOT an exact order-independent fingerprint (that is histogram-fold's job). Same stream in → byte-identical record out, in Node or a browser.
 
 The honest edge
 
-seq-source emits an INTEGER arithmetic sequence only — it does not do geometric or floating-point sequences (those drift and would not be byte-deterministic), reads no input, and does not randomize. count/start/step must be integers; a non-integer or negative count/start/step, an empty field, or a positional argument is refused (exit 2) rather than emit a drifting or malformed stream. A deterministic generator you can pin, not a fixture you have to store.
+running-stats is a one-pass SUMMARY {count,mean,variance,stddev,min,max} — NOT a median/percentile/quantile summary (it keeps no order statistics beyond min and max), and NOT a mode or histogram (see histogram-fold). Its mean/variance are floats: deterministic for a given input order, reorder-agreement within tolerance, NOT an exact multiset fingerprint. Welford's honest guarantee is bounded, non-catastrophic ONE-PASS error — strictly better than the naive sum-of-squares shortcut, NOT a claim to beat a careful two-pass.
 
 Run it
 
-node seq-source.js --count 5 --start 10 --step 5 # -> {"n":10}..{"n":30}
-test_seq-source.js (24/24, independent accumulator-route oracle) + Plumb conformance GREEN (16/16, signed 2026-09-12, clock-independent, mutation-bite non-vacuous)
-Node / browser, no dependencies
+printf '%s\n' 2 4 4 4 5 5 7 9 | node running-stats.js # {count,mean,variance,stddev,min,max}; --sample (n-1); exit 0 ok | 2 input error
+test_running-stats.js (34/34: frozen hand goldens ([2,4,4,4,5,5,7,9] → mean 5 / popvar 4 / stddev 2; sample variance 32/7) cross-checked by an INDEPENDENT two-pass oracle — a genuinely different method than Welford; numerical stability (Welford tracks truth on the 1e9 cluster while the naive shortcut cancels) with the mutation bite; reorder-agreement within tolerance; numeric-honesty hard errors (NaN/1e999→Infinity/string/bad-JSON); variance ≥ 0 clamp) + out-of-band conformance conform_running-stats.cjs (20/20 GREEN, subprocess-driven, signed a2c317a082332c83)
+Zero dependencies, Node or browser, deterministic
 
 The code — every file that ships
 
-seq-source.js 160 lines on GitHub →
+running-stats.js 193 lines on GitHub →
 #!/usr/bin/env node
-/* seq-source.js — emit a deterministic arithmetic sequence as a JSONL record stream.
-Dependency-free, deterministic, pure. Runs in Node or a browser. MIT.
-
-WHAT IT IS. A SOURCE: it takes no input stream — it GENERATES one. Give it a count
-(and optionally a start, a step, and a field name) and it emits that many JSON
-objects, one per line (JSONL), each holding the next term of an integer arithmetic
-sequence: start, start+step, start+2*step,... It is the front of a pipe — a
-deterministic generator you feed INTO the fold/filter/transform gifts, so you can
-produce a known stream to test or drive them without hand-writing a file.
-
-seq-source --count 5 -> {"n":0}..{"n":4}
-seq-source --count 5 --start 10 --step 5 -> {"n":10} {"n":15}.. {"n":30}
-seq-source --count 3 --field id --start 100 -> {"id":100} {"id":101} {"id":102}
-
-INTEGERS ONLY (the honesty axis). count, start, and step must be INTEGERS. This is
-deliberate, not a limitation to apologize for: a floating-point sequence drifts —
-0 + 0.1 + 0.1 + 0.1 is not 0.3 — so its output would not be byte-deterministic, and
-a "source" that emits subtly different bytes on different machines is not a source
-you can pin. seq-source REFUSES a non-integer count/start/step (exit 2) rather than
-emit a drifting sequence. Every emitted term is an exact integer; the sequence is
-byte-identical on every machine and every run. (Terms are exact while they stay
-within +/-2^53, JavaScript's exact-integer range; a run that would cross it is a
-caller asking for more than a JSON number can hold honestly — keep counts sane.)
-
-THE MODEL
---count N REQUIRED. How many terms to emit. An integer >= 0 (0 emits nothing,
-exit 0 — an empty stream is a valid stream, not an error).
---start S The first term. An integer, default 0.
---step D The common difference. An integer, default 1 (may be 0 or negative).
---field NAME The object key each term is emitted under. Default "n". Non-empty.
-
-Each term i (0-based) is emitted as the single-key object { NAME: S + i*D}, one per
-line. The output is a stream the JSONL gifts consume: `seq-source --count 100 |
-range-filter --num n 10 20` produces exactly the records 10..20.
-
-DETERMINISM. generate(opts) is a pure function — no clock, no randomness, no files,
-no stdin — so the same options yield byte-identical output every run.
-
-USAGE
-node seq-source.js --count 10
-node seq-source.js --count 5 --start 100 --step -1 --field seq
-node seq-source.js --help
-
-Exit codes: 0 success (including an empty stream) · 2 input error (missing/non-integer
-count, non-integer start/step, negative count, empty field name, unknown option).
-Always a clean one-line message on stderr, never a stack trace.
-
-Released under MIT. Its edge is printed in the README: seq-source emits an INTEGER
-arithmetic sequence only — it does not do geometric or floating-point sequences, does
-not read any input, and does not randomize. It is a deterministic generator; a source
-you can pin, not a fixture you have to store.
+/**
+* running-stats — fold a JSONL numeric stream into ONE running-statistics record.
+*
+* WHAT
+* Reads a stream of numbers — one JSON number per line (JSON Lines) — and folds
+* them in ONE PASS into a single aggregate record:
+* { count, mean, variance, stddev, min, max}
+* mean and variance are computed by WELFORD'S online algorithm, which is
+* numerically stable where the textbook one-pass shortcut (sum of squares minus
+* square of sum) catastrophically cancels — e.g. a tight cluster around a huge
+* mean like 1e9. By default `variance`/`stddev` are POPULATION (divide by n);
+* with --sample they are the Bessel-corrected SAMPLE statistics (divide by n-1).
+*
+* HOW
+* Welford: for each x: n += 1; d = x - mean; mean += d / n; M2 += d * (x - mean).
+* Then population variance = M2 / n, sample variance = M2 / (n - 1).
+* The record is a PURE function of the input sequence — no clock, no randomness,
+* no files written — so the same stream folds to a byte-identical record every
+* run. NOTE: mean and variance are IEEE-754 doubles, so reordering the SAME values
+* can change the low-order bits (float addition is not associative). running-stats
+* is a summary statistic, deterministic for a given input order — NOT an exact
+* multiset fingerprint (that is histogram-fold's job, with integer counts).
+*
+* USAGE
+* node running-stats.js [--sample] [FILE] # stdin if no FILE
+* printf '%s\n' 2 4 4 4 5 5 7 9 | node running-stats.js
+* -> {"count":8,"mean":5,"variance":4,"stddev":2,"min":2,"max":9}
+* --sample sample (n-1) variance/stddev instead of population (n)
+* --help
+*
+* EXIT CODES
+* 0 success
+* 2 input error: missing file / a directory / a line that is not a finite JSON
+* number (incl. a value that overflows to +/-Infinity, e.g. 1e999) or NaN /
+* --sample with fewer than 2 values (sample variance is undefined). Always a
+* clean one-line message on stderr, never a stack trace.
+*
+* EDGE (what this is NOT)
+* NOT a median/percentile summary (keeps no order statistics beyond min & max),
+* NOT a mode or histogram (see histogram-fold), and its mean/variance are floats:
+* deterministic for a given input order, but reordering can move the low-order bits.
+*
+* Zero dependencies. Node builtin `require('fs')` for file reads only; runs in a
+* browser with no require (attaches `runningStats` to window.ForestGifts). MIT.
 */
 "use strict";
 
-/* ---- the pure core ------------------------------------------------ */
-
-function isInt(x) { return typeof x === "number" && isFinite(x) && Math.floor(x) === x;}
-
-// Generate the sequence as an array of single-key records. Throws a clean Error on
-// any invalid option — the CLI turns that into exit 2. Pure; no side effects.
-function generate(opts) {
+/**
+* Fold a JSONL numeric stream into a running-statistics record.
+* @param {string} text the whole input (newline-separated JSON numbers)
+* @param {{sample?: boolean}} [opts]
+* @returns {{count:number, mean:number, variance:number|null, stddev:number|null, min:number|null, max:number|null}}
+* @throws {Error} on a non-finite / non-number line, or --sample with count < 2.
+*/
+function fold(text, opts) {
 opts = opts || {};
-var count = opts.count;
-var start = opts.start === undefined? 0: opts.start;
-var step = opts.step === undefined? 1: opts.step;
-var field = opts.field === undefined? "n": opts.field;
+var sample =!!opts.sample;
+var n = 0;
+var mean = 0;
+var M2 = 0;
+var min = null;
+var max = null;
 
-if (!isInt(count)) throw new Error("--count must be an integer (got " + JSON.stringify(count) + ")");
-if (count < 0) throw new Error("--count must be >= 0 (got " + count + ")");
-if (!isInt(start)) throw new Error("--start must be an integer (got " + JSON.stringify(start) + ")");
-if (!isInt(step)) throw new Error("--step must be an integer (got " + JSON.stringify(step) + ")");
-if (typeof field!== "string" || field.length === 0) throw new Error("--field must be a non-empty name");
-
-var out = [];
-for (var i = 0; i < count; i++) {
-var rec = {};
-rec[field] = start + i * step;
-out.push(rec);
+var lines = String(text).split("\n");
+for (var i = 0; i < lines.length; i++) {
+var raw = lines[i];
+if (raw.charCodeAt(raw.length - 1) === 13) raw = raw.slice(0, -1); // trim trailing \r (CRLF)
+if (raw.length === 0) continue; // blank line: skipped, not a value
+var v;
+try {
+v = JSON.parse(raw);
+} catch (e) {
+throw new Error("line " + (i + 1) + ": not valid JSON: " + raw);
 }
-return out;
+if (typeof v!== "number") {
+throw new Error("line " + (i + 1) + ": not a number: " + raw);
+}
+if (!isFinite(v)) {
+// catches NaN and +/-Infinity (incl. 1e999, which JSON.parse yields as Infinity)
+throw new Error("line " + (i + 1) + ": not a finite number: " + raw);
+}
+// Welford online update
+n += 1;
+var delta = v - mean;
+mean += delta / n;
+var delta2 = v - mean;
+M2 += delta * delta2;
+if (min === null || v < min) min = v;
+if (max === null || v > max) max = v;
 }
 
-// Render the records as JSONL text (one JSON object per line, trailing newline if any).
-function toJSONL(records) {
-var s = "";
-for (var i = 0; i < records.length; i++) s += JSON.stringify(records[i]) + "\n";
-return s;
+if (n === 0) {
+return { count: 0, mean: null, variance: null, stddev: null, min: null, max: null};
 }
 
-/* ---- exports (browser + Node) ------------------------------------ */
+var variance, stddev;
+if (sample) {
+if (n < 2) {
+throw new Error("--sample: need at least 2 values for a sample variance (got " + n + ")");
+}
+variance = M2 / (n - 1);
+} else {
+variance = M2 / n;
+}
+// M2 is a sum of squares -> variance is >= 0 mathematically; clamp a tiny negative
+// float artifact (e.g. -1e-13 from cancellation) to exactly 0 so stddev is real.
+if (variance < 0) variance = 0;
+stddev = Math.sqrt(variance);
+
+return { count: n, mean: mean, variance: variance, stddev: stddev, min: min, max: max};
+}
+
+/* ------------------------------------------------------------------ exports */
+if (typeof module!== "undefined" && module.exports) {
+module.exports = { fold: fold};
+}
 if (typeof window!== "undefined") {
 window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.seqSource = { generate: generate, toJSONL: toJSONL};
-}
-if (typeof module!== "undefined" && module.exports) {
-module.exports = { generate: generate, toJSONL: toJSONL};
+window.ForestGifts.runningStats = fold;
 }
 
-/* ---- CLI (runs only when invoked directly, never on require) ------ */
-
-function parseArgs(args) {
-var opts = {};
-var i = 0;
-while (i < args.length) {
-var a = args[i];
-if (a === "--count" || a === "--start" || a === "--step") {
-var raw = args[i + 1];
-if (raw === undefined) throw new Error(a + " requires an integer value");
-var n = Number(raw);
-if (raw === "" ||!isFinite(n)) throw new Error(a + " must be an integer (got " + JSON.stringify(raw) + ")");
-opts[a.slice(2)] = n;
-i += 2;
-} else if (a === "--field") {
-var f = args[i + 1];
-if (f === undefined) throw new Error("--field requires a name");
-opts.field = f;
-i += 2;
-} else if (a.charAt(0) === "-") {
-throw new Error("unknown option " + a);
-} else {
-throw new Error("unexpected argument " + JSON.stringify(a) + " (seq-source takes no positional input)");
-}
-}
-if (opts.count === undefined) throw new Error("--count is required");
-return opts;
-}
-
+/* ----------------------------------------------------------------- CLI main */
 function main(argv) {
 var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
+var sample = false;
+var file = null;
+for (var i = 0; i < args.length; i++) {
+var a = args[i];
+if (a === "--help" || a === "-h") {
 process.stdout.write(
-"seq-source.js — emit a deterministic integer arithmetic sequence as JSONL.\n\n" +
-" node seq-source.js --count 10\n" +
-" node seq-source.js --count 5 --start 100 --step -1 --field seq\n" +
-" node seq-source.js --help\n\n" +
-" --count N REQUIRED. number of terms to emit (integer >= 0)\n" +
-" --start S first term (integer, default 0)\n" +
-" --step D common difference (integer, default 1; may be 0 or negative)\n" +
-" --field NAME object key each term is emitted under (default \"n\")\n\n" +
-"Emits N objects, one per line: { NAME: S + i*D} for i in 0..N-1.\n\n" +
-"Edge: an INTEGER arithmetic sequence only. It does not do geometric or\n" +
-"floating-point sequences (those drift and would not be byte-deterministic),\n" +
-"reads no input, and does not randomize. A deterministic generator you can pin.\n"
+"usage: running-stats.js [--sample] [FILE]\n" +
+" (no FILE) read numbers from stdin\n" +
+" FILE read numbers from a file\n" +
+" --sample sample (n-1) variance/stddev instead of population (n)\n" +
+" --help\n" +
+"Each non-blank line is one finite JSON number. Output is one line of compact JSON:\n" +
+' {"count":N,"mean":..,"variance":..,"stddev":..,"min":..,"max":..}\n'
 );
-return 0;
+process.exit(0);
+} else if (a === "--sample") {
+sample = true;
+} else if (a.charAt(0) === "-" && a!== "-") {
+process.stderr.write("running-stats: unknown option: " + a + "\n");
+process.exit(2);
+} else {
+if (file!== null) {
+process.stderr.write("running-stats: more than one FILE given\n");
+process.exit(2);
 }
-var opts;
-try { opts = parseArgs(args);}
-catch (e) { process.stderr.write("seq-source: " + e.message + "\n"); return 2;}
-var records;
-try { records = generate(opts);}
-catch (e) { process.stderr.write("seq-source: " + e.message + "\n"); return 2;}
-process.stdout.write(toJSONL(records));
-return 0;
+file = a;
+}
+}
+
+function run(text) {
+var rec;
+try {
+rec = fold(text, { sample: sample});
+} catch (e) {
+process.stderr.write("running-stats: " + e.message + "\n");
+process.exit(2);
+return;
+}
+process.stdout.write(JSON.stringify(rec) + "\n");
+}
+
+if (file === null || file === "-") {
+var chunks = [];
+process.stdin.on("data", function (c) { chunks.push(c);});
+process.stdin.on("end", function () { run(Buffer.concat(chunks).toString("utf8"));});
+} else {
+var fs = require("fs");
+var text;
+try {
+var st = fs.statSync(file);
+if (st.isDirectory()) {
+process.stderr.write("running-stats: is a directory: " + file + "\n");
+process.exit(2);
+return;
+}
+text = fs.readFileSync(file, "utf8");
+} catch (e) {
+process.stderr.write("running-stats: cannot read file: " + file + "\n");
+process.exit(2);
+return;
+}
+run(text);
+}
 }
 
 if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
+main(process.argv);
 }
 
-test_seq-source.js 81 lines on GitHub →
+test_running-stats.js 223 lines on GitHub →
 #!/usr/bin/env node
-/* test_seq-source.js — out-of-band battery for the seq-source gift.
-
-Cross-checks generate() against an INDEPENDENT oracle — a from-spec second builder
-that constructs each term with an explicit accumulator loop (start += step) rather
-than the gift's `start + i*step` closed form, so the two routes agree only if the
-arithmetic is right — plus hand goldens and every documented honesty edge.
-Node only; no dependencies. Exit 0 all-pass / 1 fail.
+/**
+* test_running-stats.js — out-of-band battery for the running-stats gift.
+*
+* The gift folds a JSONL numeric stream into {count,mean,variance,stddev,min,max}
+* by WELFORD'S online algorithm (one pass). This battery checks it against an
+* INDEPENDENTLY-authored oracle written by a genuinely different method — the
+* textbook TWO-PASS formula (pass 1: mean = sum/n; pass 2: variance =
+* sum((x-mean)^2)/n) — plus frozen hand goldens, the numerical-stability hard
+* case (a tight cluster around a huge mean), determinism, order behaviour, the
+* numeric-honesty guards, and a MUTATION BITE proving the gift is genuinely
+* Welford-stable and not the naive sum-of-squares shortcut.
+*
+* GREEN (exit 0) / RED (exit 1).
 */
 "use strict";
-var ss = require("./seq-source.js");
+var assert = require("assert");
+var { fold} = require("./running-stats.js");
 
 var pass = 0, fail = 0;
-function check(name, cond) { if (cond) pass++; else { fail++; console.log(" FAIL " + name);}}
-function J(v) { return JSON.stringify(v);}
-
-/* ---- independent oracle: accumulator route (not the closed form) --------- */
-function oracle(opts) {
-var count = opts.count, start = opts.start === undefined? 0: opts.start;
-var step = opts.step === undefined? 1: opts.step, field = opts.field === undefined? "n": opts.field;
-var out = [], acc = start;
-for (var i = 0; i < count; i++) { var r = {}; r[field] = acc; out.push(r); acc += step;}
-return out;
+function ok(name, fn) {
+try { fn(); pass++;}
+catch (e) { fail++; console.error(" RED " + name + "\n " + e.message);}
 }
-function giftJSONL(opts) { return ss.toJSONL(ss.generate(opts));}
-function oracleJSONL(opts) { return ss.toJSONL(oracle(opts));}
+function jsonl(nums) { return nums.map(function (x) { return JSON.stringify(x);}).join("\n");}
 
-/* ---- gift == independent oracle across a grid ---------------------------- */
-var grid = [
-{ count: 5},
-{ count: 5, start: 10, step: 5},
-{ count: 3, start: 100, step: -1, field: "id"},
-{ count: 1, start: -7},
-{ count: 4, start: 0, step: 0}, // constant sequence
-{ count: 10, start: -5, step: 2},
-{ count: 0}, // empty stream
-{ count: 6, step: -3}
-];
-grid.forEach(function (o) {
-check("gift == oracle [" + J(o) + "]", giftJSONL(o) === oracleJSONL(o));
+/* ---- the INDEPENDENT oracle: textbook two-pass (a different method) -------- */
+function twoPass(nums, sample) {
+var n = nums.length;
+if (n === 0) return { count: 0, mean: null, variance: null, stddev: null, min: null, max: null};
+var sum = 0, i;
+for (i = 0; i < n; i++) sum += nums[i];
+var mean = sum / n;
+var s = 0;
+for (i = 0; i < n; i++) { var d = nums[i] - mean; s += d * d;}
+var variance;
+if (sample) variance = n < 2? null: s / (n - 1);
+else variance = s / n;
+if (variance!== null && variance < 0) variance = 0;
+var stddev = variance === null? null: Math.sqrt(variance);
+var mn = nums[0], mx = nums[0];
+for (i = 1; i < n; i++) { if (nums[i] < mn) mn = nums[i]; if (nums[i] > mx) mx = nums[i];}
+return { count: n, mean: mean, variance: variance, stddev: stddev, min: mn, max: mx};
+}
+
+/* ---- the NAIVE (unstable) shortcut — used ONLY for the mutation bite ------- */
+function naiveVariance(nums) {
+var n = nums.length, s = 0, ss = 0, i;
+for (i = 0; i < n; i++) { s += nums[i]; ss += nums[i] * nums[i];}
+return (ss - (s * s) / n) / n; // catastrophic cancellation when the mean is large
+}
+
+var REL = 1e-9; // tight relative tolerance for float comparison
+function close(a, b, rel) {
+rel = rel || REL;
+if (a === b) return true;
+if (a === null || b === null) return a === b;
+var scale = Math.max(1, Math.abs(a), Math.abs(b));
+return Math.abs(a - b) <= rel * scale;
+}
+function matchesOracle(rec, oracle) {
+assert.strictEqual(rec.count, oracle.count, "count");
+assert.ok(close(rec.mean, oracle.mean), "mean " + rec.mean + " vs " + oracle.mean);
+assert.ok(close(rec.variance, oracle.variance), "variance " + rec.variance + " vs " + oracle.variance);
+assert.ok(close(rec.stddev, oracle.stddev), "stddev " + rec.stddev + " vs " + oracle.stddev);
+assert.ok(close(rec.min, oracle.min), "min");
+assert.ok(close(rec.max, oracle.max), "max");
+}
+
+/* ======================================================= FROZEN HAND GOLDENS */
+// The classic textbook example: mean 5, population variance 4, stddev 2.
+ok("golden: [2,4,4,4,5,5,7,9] -> mean 5, popvar 4, sd 2", function () {
+var r = fold(jsonl([2, 4, 4, 4, 5, 5, 7, 9]));
+assert.strictEqual(r.count, 8);
+assert.ok(close(r.mean, 5), "mean");
+assert.ok(close(r.variance, 4), "variance");
+assert.ok(close(r.stddev, 2), "stddev");
+assert.strictEqual(r.min, 2);
+assert.strictEqual(r.max, 9);
+});
+ok("golden: same, --sample -> var 32/7, sd sqrt(32/7)", function () {
+var r = fold(jsonl([2, 4, 4, 4, 5, 5, 7, 9]), { sample: true});
+assert.ok(close(r.variance, 32 / 7), "sample variance = 32/7, got " + r.variance);
+assert.ok(close(r.stddev, Math.sqrt(32 / 7)), "sample stddev");
+});
+ok("golden: single value -> mean=value, popvar 0, sd 0", function () {
+var r = fold(jsonl([42]));
+assert.deepStrictEqual(r, { count: 1, mean: 42, variance: 0, stddev: 0, min: 42, max: 42});
+});
+ok("golden: two equal values -> variance 0", function () {
+var r = fold(jsonl([7, 7]));
+assert.ok(close(r.variance, 0), "variance 0");
+});
+ok("golden: negatives [-5,-1,-1,3] -> mean -1, popvar 8", function () {
+var r = fold(jsonl([-5, -1, -1, 3]));
+assert.ok(close(r.mean, -1), "mean -1");
+assert.ok(close(r.variance, 8), "popvar 8, got " + r.variance);
+assert.strictEqual(r.min, -5);
+assert.strictEqual(r.max, 3);
 });
 
-/* ---- hand goldens -------------------------------------------------------- */
-check("golden: count 5 default == {n:0}..{n:4}",
-giftJSONL({ count: 5}) === '{"n":0}\n{"n":1}\n{"n":2}\n{"n":3}\n{"n":4}\n');
-check("golden: count 3 start 10 step 5",
-giftJSONL({ count: 3, start: 10, step: 5}) === '{"n":10}\n{"n":15}\n{"n":20}\n');
-check("golden: count 3 field id start 100",
-giftJSONL({ count: 3, start: 100, field: "id"}) === '{"id":100}\n{"id":101}\n{"id":102}\n');
-check("golden: negative step counts down",
-giftJSONL({ count: 4, start: 3, step: -1}) === '{"n":3}\n{"n":2}\n{"n":1}\n{"n":0}\n');
+/* ==================================== GIFT == INDEPENDENT TWO-PASS ORACLE === */
+var corpus = [
+[1, 2, 3, 4, 5],
+[10, 10, 10, 10],
+[0.5, 1.5, 2.5, 3.5, 4.5],
+[-3, -1, 0, 1, 3, 100],
+[1e6, 1e6 + 3, 1e6 - 3, 1e6 + 1],
+[3.14159, 2.71828, 1.41421, 1.61803],
+[0, 0, 0, 1],
+[42],
+];
+corpus.forEach(function (nums, k) {
+ok("oracle[pop] #" + k + " (n=" + nums.length + ")", function () {
+matchesOracle(fold(jsonl(nums)), twoPass(nums, false));
+});
+});
+corpus.forEach(function (nums, k) {
+if (nums.length < 2) return;
+ok("oracle[sample] #" + k, function () {
+matchesOracle(fold(jsonl(nums), { sample: true}), twoPass(nums, true));
+});
+});
 
-/* ---- count 0 emits empty, is a valid stream ------------------------------ */
-check("count 0 -> empty string", giftJSONL({ count: 0}) === "");
-check("count 0 -> generate returns []", J(ss.generate({ count: 0})) === J([]));
+/* ============================= NUMERICAL STABILITY (the char of this gift) == */
+// A tight cluster around a huge mean: true population variance = 2/3.
+var HARD = [1e9, 1e9 + 1, 1e9 + 2];
+ok("stability: gift matches two-pass on [1e9, 1e9+1, 1e9+2] (popvar 2/3)", function () {
+var r = fold(jsonl(HARD));
+var oracle = twoPass(HARD, false);
+assert.ok(close(r.variance, 2 / 3, 1e-6), "gift variance " + r.variance + " vs 2/3");
+assert.ok(close(r.variance, oracle.variance, 1e-6), "gift vs two-pass oracle");
+});
+ok("stability MUTATION BITE: the NAIVE shortcut is far off (proves gift isn't naive)", function () {
+var oracle = twoPass(HARD, false).variance; // ~0.6667, the true value
+var naive = naiveVariance(HARD); // catastrophic cancellation -> ~0
+// The bite: if the gift were the naive method, it would fail the stability test.
+// Here we assert the naive method IS demonstrably wrong, so the stability test
+// above has real teeth (it is not vacuously satisfiable by any implementation).
+assert.ok(Math.abs(naive - oracle) > 1e-3,
+"naive shortcut should diverge from truth on this case (naive=" + naive + ", true=" + oracle + ")");
+// and the gift must be on the TRUTH side of that gap
+var gift = fold(jsonl(HARD)).variance;
+assert.ok(Math.abs(gift - oracle) < 1e-6, "gift must match truth, not the naive shortcut");
+});
+ok("stability: at 1e12 Welford stays BOUNDED near truth (0.5) where naive fails", function () {
+// Welford's guarantee is a BOUNDED, non-catastrophic error in ONE pass — not that
+// it beats a two-pass that can be exact. Here the two-pass mean (1e12+1) is exactly
+// representable so two-pass nails 0.5, while Welford drifts ~1.5e-5 (its incremental
+// mean passes through non-representable intermediates). That drift is small and
+// bounded; the naive sum-of-squares shortcut, by contrast, catastrophically cancels.
+var nums = [1e12, 1e12 + 1, 1e12 + 1, 1e12 + 2];
+var r = fold(jsonl(nums));
+assert.ok(Math.abs(r.variance - 0.5) < 5e-4, "Welford within 5e-4 of truth 0.5, got " + r.variance);
+var naive = naiveVariance(nums);
+assert.ok(Math.abs(naive - 0.5) > Math.abs(r.variance - 0.5), "naive is further from truth than Welford");
+// count/mean/min/max are still exact and must match the oracle
+var o = twoPass(nums, false);
+assert.strictEqual(r.count, o.count);
+assert.ok(close(r.mean, o.mean), "mean");
+assert.strictEqual(r.min, o.min);
+assert.strictEqual(r.max, o.max);
+});
 
-/* ---- single-key records + correct field ---------------------------------- */
-(function () {
-var recs = ss.generate({ count: 2, field: "x", start: 9, step: 3});
-check("records single-key with declared field", J(recs) === J([{ x: 9}, { x: 12}]));
-})();
+/* ==================================================== DETERMINISM & ORDER === */
+ok("determinism: fold twice -> byte-identical record", function () {
+var t = jsonl([3, 1, 4, 1, 5, 9, 2, 6]);
+assert.strictEqual(JSON.stringify(fold(t)), JSON.stringify(fold(t)));
+});
+ok("order: reordered stream stays within float tolerance of the original", function () {
+// running-stats is a summary statistic: reordering may move the low-order bits
+// (float addition is not associative), but the result stays within tolerance.
+var base = [5, 1, 9, 3, 7, 2, 8, 4, 6];
+var rev = base.slice().reverse();
+var a = fold(jsonl(base)), b = fold(jsonl(rev));
+assert.ok(close(a.mean, b.mean), "mean invariant under reorder (within tol)");
+assert.ok(close(a.variance, b.variance), "variance invariant under reorder (within tol)");
+assert.strictEqual(a.count, b.count);
+assert.strictEqual(a.min, b.min);
+assert.strictEqual(a.max, b.max);
+});
 
-/* ---- determinism --------------------------------------------------------- */
-check("deterministic across two generate() calls",
-giftJSONL({ count: 20, start: -3, step: 7}) === giftJSONL({ count: 20, start: -3, step: 7}));
+/* ============================================ NUMERIC HONESTY (fail closed) = */
+ok("honesty: a NaN line throws (exit 2 in CLI)", function () {
+assert.throws(function () { fold("1\nNaN\n2");});
+});
+ok("honesty: 1e999 (overflows to Infinity) throws", function () {
+assert.throws(function () { fold("1\n1e999\n2");});
+});
+ok("honesty: a non-number JSON line throws", function () {
+assert.throws(function () { fold('1\n"x"\n2');});
+});
+ok("honesty: a bad-JSON line throws", function () {
+assert.throws(function () { fold("1\nabc\n2");});
+});
+ok("honesty: --sample with <2 values throws", function () {
+assert.throws(function () { fold(jsonl([5]), { sample: true});});
+});
 
-/* ---- honesty: flag-don't-fake (throw on bad opts) ------------------------ */
-function throws(opts) { try { ss.generate(opts); return false;} catch (e) { return true;}}
-check("missing count throws", throws({ start: 5}));
-check("non-integer count throws", throws({ count: 2.5}));
-check("negative count throws", throws({ count: -1}));
-check("non-integer start throws", throws({ count: 3, start: 1.5}));
-check("non-integer step throws", throws({ count: 3, step: 0.1}));
-check("empty field throws", throws({ count: 3, field: ""}));
-check("string count throws (no coercion at the API)", throws({ count: "5"}));
-check("valid opts do NOT throw",!throws({ count: 3, start: 0, step: 1, field: "n"}));
+/* ============================================================ SHAPE / EDGES = */
+ok("empty stream -> count 0, all null", function () {
+assert.deepStrictEqual(fold(""), { count: 0, mean: null, variance: null, stddev: null, min: null, max: null});
+});
+ok("blank lines skipped, not counted", function () {
+var r = fold("1\n\n2\n\n3\n");
+assert.strictEqual(r.count, 3);
+assert.ok(close(r.mean, 2), "mean 2");
+});
+ok("CRLF line endings tolerated", function () {
+var r = fold("1\r\n2\r\n3\r\n");
+assert.strictEqual(r.count, 3);
+assert.ok(close(r.mean, 2), "mean");
+});
+ok("variance never negative (float artifact clamped to 0)", function () {
+var nums = [1e9, 1e9, 1e9, 1e9];
+var r = fold(jsonl(nums));
+assert.ok(r.variance >= 0, "variance >= 0");
+assert.ok(close(r.variance, 0), "variance ~0 for identical values");
+});
 
-console.log("");
-var verdict = fail === 0? "PASS": "FAIL";
-console.log(verdict + ": " + pass + " checks passed, " + fail + " failed [test_seq-source]");
+/* ==================================================================== done = */
+console.log((fail === 0? "GREEN": "RED") + ": " + pass + " assertions passed, " + fail + " failed [test_running-stats]");
 process.exit(fail === 0? 0: 1);
 
 Take the whole folder →
 MIT
-Node / browser, no dependencies
+Zero dependencies, Node or browser, deterministic
 
 ---
 
-# Served Net — a Loop MMT gift
-https://loopmmt.com/gifts/served-net/
+# Said and Set — a Loop MMT gift
+https://loopmmt.com/gifts/said-and-set/
 [coverage: optional · branch: gifts]
 
-Every Line Has a Far End. ← all gifts
+We Decided That. Did Anybody Do It? ← all gifts
 
-Served Net
+Said and Set
 
-Give it a lot: the utility lines drawn on it, the sources at their far ends (the grid's tie at the lot edge, or a well, a septic field, a solar array on the lot) and the buildings, and it says which buildings are served for power, water, wastewater and communications, by which sources, through which lines. Attached buildings share one connection; a house is not a pipe; nothing conducts by being near, so a missing line is always a named gap. Zero dependencies, JavaScript, browser or Node.
+Somebody decided the limit is 50, and it's in the minutes. The settings file still says 200. Give this the notes, the settings and a list of what was decided, and it says which ones are set, which were said and never set, and which have no record of anybody saying them. Zero dependencies, JavaScript, browser or Node.
 
 The honest edge
 
-served-net says which buildings are served for each service, by which sources, through which lines; it does NOT draw lines (the line tool does), site a source or check its setbacks (utility-sources does), carry capacity or cost, or show the networks (the inspect lens does).
+said-and-set reads the decisions you list; it does NOT find ones nobody listed, or know whether a decision was any good.
 
 Run it
 
-node served-net.js net lot.json # every building group's sources per service, and every network
-test_served-net.js (21/21: the tie, the well with no pipe, the townhouse row, a corner touch, the house that is not a pipe, the roof's array, services apart and sharing a cell, a line under the footprint, every source sorted and a line to nowhere, the network order, every kind and the tie on the edge, every refusal in order, decimal spellings, the caller's code never runs, any input order, purity, a 4,096-side lot, frozen exports, the CLI, the browser attach, each line's network and each building's group aligned to the caller's lists)
+node said-and-set.js at case.json # each decision: set, not set, or no record
+test_said-and-set.js (11/11)
 JavaScript, zero dependencies, deterministic
 
 The code — every file that ships
 
-served-net.js 389 lines on GitHub →
+said-and-set.js 48 lines on GitHub →
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// served-net — which buildings on a lot are served for each utility, by which sources, through which lines: a service is
-// a four-connected path of line cells from a building to a source of that service (the grid's tie at the lot edge, or a
-// well, a septic field, a solar array and the like on the lot). Attached buildings share one connection; a building is
-// not a pipe; nothing conducts by being near.
+// said-and-set — whether the things you decided ever got into the settings.
 //
-// The Plat's plan §3.4: "A building is served for a service when a four-connected path (R-LT.6) runs from it to a source
-// of that service … Off-grid is a choice of source, not a separate system … attached buildings share service (a row of
-// townhouses is one connection), nothing else conducts by proximity, and the inspect lens shows every network, every gap
-// and every source." In v1 "served" is yes or no; capacity and cost come later, or never.
+// node said-and-set.js at CASE.json CASE {"record": {place: its words}, "settings": {...}, "decided": [{"id", "in": place, "says": words, "at": "a.b", "is": value, "each": "a.b" or left out},...]}
 //
-// node served-net.js net LOT.json every attached-building group's sources per service, and every network
-// node served-net.js --help
+// EDGE: said-and-set reads the decisions you list; it does NOT find ones nobody listed, or know whether a decision was any good.
 //
-// served-net says which buildings are served for each service, by which sources, through which lines; it does NOT draw
-// lines (the line tool does), site a source or check its setbacks (utility-sources does), carry capacity or cost, or
-// show the networks (the inspect lens does).
+// MIT License. No dependencies. No network, no clock, no file written.
+'use strict';
+(() => { // walled off, so two Gifts on one page don't meet
+
+const VERSION = 'v1', EDGE = 'said-and-set reads the decisions you list; it does NOT find ones nobody listed, or know whether a decision was any good.';
+const HELP = 'said-and-set' + ' ' + VERSION + ' — whether the things you decided ever got into the settings.' + '\n\n node said-and-set.js at CASE.json\n\nCASE ' + '{"record": {place: its words}, "settings": {...}, "decided": [{"id", "in": place, "says": words, "at": "a.b", "is": value, "each": "a.b" or left out},...]}' + '\nEXIT 0 answered as JSON on stdout · 1 refused, {"law":...} on stderr · 2 bad usage\nEDGE ' + EDGE + '\n';
+const no = (law) => ({ ok: false, law});
+
+const MOST = 10000, thing = (x) => x!== null && typeof x === 'object' &&!Array.isArray(x), text = (x) => typeof x === 'string' && x.trim()!== '';
+const plain = (s) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+const dig = (o, path) => { for (const k of path.split('.')) { if (o === null || typeof o!== 'object' ||!Object.hasOwn(o, k)) return undefined; o = o[k];} return o;};
+// two values are the same when they'd be written the same, whatever order their names stand in
+const written = (v) => (Array.isArray(v)? '[' + v.map(written).join() + ']': thing(v)? '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + written(v[k])).join() + '}': String(JSON.stringify(v))), same = (a, b) => written(a) === written(b);
+// judge(decision, record, settings) -> {id, is: 'set' | 'not set' | 'no record', found or wrong}
+function judge(d, record, settings) {
+if (!Object.hasOwn(record, d.in) ||!plain(record[d.in]).includes(plain(d.says))) return { id: d.id, is: 'no record'};
+const got = dig(settings, d.at);
+if (d.each === undefined) return same(got, d.is)? { id: d.id, is: 'set'}: { id: d.id, is: 'not set', found: got === undefined? null: got};
+const rows = got!== null && typeof got === 'object'? Object.entries(got): [], wrong = rows.filter(([, row]) =>!same(dig(row, d.each), d.is)).map(([name]) => name);
+return rows.length &&!wrong.length? { id: d.id, is: 'set'}: { id: d.id, is: 'not set', wrong};
+}
+// at(case) -> {ok, answers: one for each decision, owed: how many aren't set}
+function at(c) {
+if (!thing(c)) return no('case'); if (!thing(c.record) ||!Object.values(c.record).every((t) => typeof t === 'string')) return no('record'); if (c.settings === null || typeof c.settings!== 'object') return no('settings');
+if (!Array.isArray(c.decided)) return no('decided'); if (c.decided.length > MOST) return no('too-many');
+if (!c.decided.every((d) => thing(d) && [d.id, d.in, d.says, d.at].every(text) && d.is!== undefined && (d.each === undefined || text(d.each)))) return no('decided');
+const answers = c.decided.map((d) => judge(d, c.record, c.settings)); return { ok: true, answers, owed: answers.filter((a) => a.is!== 'set').length};
+}
+
+function cli(argv, out, err) {
+if (argv.length === 1 && argv[0] === '--help') { out(HELP); return 0;}
+if (argv.length!== 2 || argv[0]!== 'at') { err(HELP); return 2;}
+let c; try { c = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) { err('{"law":"unreadable"}\n'); return 1;}
+const got = at(c); if (!got.ok) { err(JSON.stringify({ law: got.law}) + '\n'); return 1;} delete got.ok; out(JSON.stringify(got) + '\n'); return 0;
+}
+
+const api = { VERSION, EDGE, judge, at};
+if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['said-and-set'] = api;}
+if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();
+
+test_said-and-set.js 25 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_said-and-set.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./said-and-set.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok ' + s);} catch (e) { bad++; console.log('FAIL ' + s + '\n ' + String(e.message).slice(0, 300));}};
+
+const R = { minutes: 'Ann: The limit\n is 50, from Monday.'}, D = (o) => Object.assign({ id: 'a', in: 'minutes', says: 'the limit is 50', at: 'web.limit', is: 50}, o);
+t('what was said and set is set', () => { assert.deepStrictEqual(G.judge(D(), R, { web: { limit: 50}}), { id: 'a', is: 'set'});});
+t('what was said and never set says what’s there instead', () => { assert.deepStrictEqual(G.judge(D(), R, { web: { limit: 200}}), { id: 'a', is: 'not set', found: 200}); assert.strictEqual(G.judge(D(), R, {}).found, null);});
+t('the right number with nobody on record isn’t a pass', () => { assert.strictEqual(G.judge(D({ says: 'the limit is 60'}), R, { web: { limit: 50}}).is, 'no record'); assert.strictEqual(G.judge(D({ in: 'email'}), R, { web: { limit: 50}}).is, 'no record'); assert.strictEqual(G.judge(D({ in: 'toString'}), R, { web: { limit: 50}}).is, 'no record');});
+t('the word 50 isn’t the number 50', () => { assert.strictEqual(G.judge(D(), R, { web: { limit: '50'}}).is, 'not set');});
+t('a name every object is born with isn’t a setting', () => { assert.strictEqual(G.judge(D({ at: '__proto__', is: {}}), R, {}).is, 'not set');});
+t('a decision about every one of them names the ones that missed it', () => { const s = { shops: { bath: { open: 9}, bow: { open: 8}, bree: {}}}; assert.deepStrictEqual(G.judge(D({ at: 'shops', each: 'open', is: 9}), R, s), { id: 'a', is: 'not set', wrong: ['bow', 'bree']});});
+t('none of them isn’t all of them', () => { assert.strictEqual(G.judge(D({ at: 'shops', each: 'open', is: 9}), R, { shops: {}}).is, 'not set'); assert.strictEqual(G.judge(D({ at: 'shops', each: 'open', is: 9}), R, {}).is, 'not set');});
+t('a setting with parts matches in any order', () => { assert.strictEqual(G.judge(D({ at: 'web', is: { a: 1, b: [2, { c: 3, d: 4}]}}), R, { web: { b: [2, { d: 4, c: 3}], a: 1}}).is, 'set'); assert.strictEqual(G.judge(D({ at: 'web', is: [1, 2]}), R, { web: [2, 1]}).is, 'not set');});
+t('a case is refused by name', () => { for (const [c, law] of [[null, 'case'], [{}, 'record'], [{ record: { a: 1}}, 'record'], [{ record: {}}, 'settings'], [{ record: {}, settings: {}}, 'decided'], [{ record: {}, settings: {}, decided: [{}]}, 'decided'], [{ record: {}, settings: {}, decided: Array(10001).fill(0)}, 'too-many']]) assert.strictEqual(G.at(c).law, law);});
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync} = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'said-and-set')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'said-and-set.js'),...a], { encoding: 'utf8'});
+const good = {"record": {"minutes": "Ann: the limit is 50."}, "settings": {"limit": 200}, "decided": [{"id": "limit", "in": "minutes", "says": "the limit is 50", "at": "limit", "is": 50}]}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+fs.writeFileSync(f, '{"record": {}, "settings": {}, "decided": [{"id": "a", "in": "b", "says": " ", "at": "c", "is": 1}]}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'decided']);
+fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w}), text = require('fs').readFileSync(require('path').join(__dirname, 'said-and-set.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['said-and-set'].judge, typeof G.judge);});
+console.log(bad? bad + ' failed': 'said-and-set: all hold'); process.exit(bad? 1: 0);
+
+Take the whole folder →
+MIT
+JavaScript, zero dependencies, deterministic
+
+---
+
+# Saves in a Box — a Loop MMT gift
+https://loopmmt.com/gifts/saves-in-a-box/
+[coverage: optional · branch: gifts]
+
+It Can Save, and It Can't Get Out ← all gifts
+
+Saves in a Box
+
+You put somebody's game in your page and seal it in so it can't touch anything. Now it can't save either, and falls over on the first line. This gives it a localStorage that works, inside the seal. The game never knows. What comes out is only words to keep, for that one game, and no more than you allow. Zero dependencies, JavaScript, browser or Node.
+
+The honest edge
+
+saves-in-a-box carries what a sealed page wants kept, and no more; it does NOT seal the frame (your `sandbox` does that) or read what's in a save.
+
+Run it
+
+node saves-in-a-box.js at case.json # what each message came to, and what's kept
+test_saves-in-a-box.js (13/13)
+JavaScript, zero dependencies, deterministic
+
+The code — every file that ships
+
+saves-in-a-box.js 65 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// saves-in-a-box — somewhere for a game in a sealed frame to save, without letting it out of the frame.
+//
+// node saves-in-a-box.js at CASE.json CASE {"most": letters, "kept": {name: words}, "heard": [message,...]}: what came out of the frame, in order
+//
+// EDGE: saves-in-a-box carries what a sealed page wants kept, and no more; it does NOT seal the frame (your `sandbox` does that) or read what's in a save.
+//
+// MIT License. No dependencies. No network, no clock, no file written.
+'use strict';
+(() => { // walled off, so two Gifts on one page don't meet
+
+const VERSION = 'v1', EDGE = 'saves-in-a-box carries what a sealed page wants kept, and no more; it does NOT seal the frame (your `sandbox` does that) or read what\'s in a save.';
+const HELP = 'saves-in-a-box' + ' ' + VERSION + ' — somewhere for a game in a sealed frame to save, without letting it out of the frame.' + '\n\n node saves-in-a-box.js at CASE.json\n\nCASE ' + '{"most": letters, "kept": {name: words}, "heard": [message,...]}: what came out of the frame, in order' + '\nEXIT 0 answered as JSON on stdout · 1 refused, {"law":...} on stderr · 2 bad usage\nEDGE ' + EDGE + '\n';
+const no = (law) => ({ ok: false, law});
+
+const MARK = 'saves-in-a-box:1:', NAME = 400, ROOM = '\u0000room';
+// INSIDE the frame, as the first script on the page: inside(window) -> true if it put a localStorage there, false if the page has one that works, or isn't in one of these frames
+// The words are the browser's own (getItem, setItem, removeItem, key, length, clear, and plain names) and they answer at once, because what was kept came in with the frame. Every change is told to the page outside
+function inside(w) {
+let own = false; try { w.localStorage.getItem('x'); own = true;} catch (e) { own = false;} if (own || typeof w.name!== 'string' ||!w.name.startsWith(MARK)) return false;
+let kept = {}; try { kept = JSON.parse(w.name.slice(MARK.length));} catch (e) { kept = {};} w.name = ''; const has = new Map(Object.entries(kept)), room = Number(has.get(ROOM)) || 5000000, tell = (m) => w.parent.postMessage(Object.assign({ box: 1}, m), '*'); has.delete(ROOM); let used = 0; for (const [k, v] of has) used += k.length + v.length;
+const base = {
+getItem: (k) => (has.has(String(k))? has.get(String(k)): null), key: (i) => { const k = [...has.keys()][i]; return k === undefined? null: k;},
+setItem(k, v) { k = String(k); v = String(v); const more = used - (has.has(k)? k.length + has.get(k).length: 0) + k.length + v.length; if (more > room) { const e = new Error('no room'); e.name = 'QuotaExceededError'; throw e;} if (has.get(k) === v) return; used = more; has.set(k, v); tell({ set: k, to: v});},
+removeItem(k) { k = String(k); if (!has.has(k)) return; used -= k.length + has.get(k).length; has.delete(k); tell({ drop: k});}, clear() { for (const k of [...has.keys()]) base.removeItem(k);},
+};
+const store = new Proxy(base, { get: (t, k) => (k === 'length'? has.size: k in t? t[k]: has.has(k)? has.get(k): undefined), set: (t, k, v) => { t.setItem(k, v); return true;}, deleteProperty: (t, k) => { t.removeItem(k); return true;}, ownKeys: () => [...has.keys()], has: (t, k) => k in t || has.has(k), getOwnPropertyDescriptor: (t, k) => (has.has(k)? { value: has.get(k), writable: true, enumerable: true, configurable: true}: undefined)});
+Object.defineProperty(w, 'localStorage', { value: store, configurable: true}); tell({ ready: 1}); return true;
+}
+// heard(message, most, held) -> what a message from the frame comes to: {set, to} | {drop} | {ready} | {full} | null for anything else at all. held: Map of name -> how many letters it takes up now
+function heard(m, most, held) {
+if (!m || typeof m!== 'object' || m.box!== 1) return null; if (m.ready === 1) return { ready: true}; if (typeof m.drop === 'string') return m.drop.length < NAME? { drop: m.drop}: null;
+if (typeof m.set!== 'string' || typeof m.to!== 'string' ||!m.set || m.set.length >= NAME || m.set === ROOM) return null; let used = m.set.length + m.to.length; for (const [k, n] of held) if (k!== m.set) used += n; if (used > most) return { full: true}; return { set: m.set, to: m.to};
+}
+// OUTSIDE: outside({frame, src, store, most: 5000000, said, window}) -> {open(), shut(), used()}
+// frame: the iframe, in its place, with a `sandbox` that does NOT say allow-same-origin, and pointed nowhere yet. src: the page to put in it
+// store: {all() -> {name: words} or a promise of it, set(name, words), drop(name)}, wherever you keep things for this one page. said('ready' | 'full')
+function outside(o) {
+const w = o.window || globalThis, most = o.most || 5000000, held = new Map(), said = o.said || (() => {}); let on = false;
+const hear = (e) => { if (!on || e.source!== o.frame.contentWindow) return; const x = heard(e.data, most, held); if (!x) return; if (x.set!== undefined) { held.set(x.set, x.set.length + x.to.length); o.store.set(x.set, x.to);} else if (x.drop!== undefined) { held.delete(x.drop); o.store.drop(x.drop);} else said(x.ready? 'ready': 'full');};
+return {
+// a browser reads a frame's name once, as it goes into the page: so it's taken out, named, and put back where it was
+open() { const go = (kept) => { const all = Object.assign({}, kept); held.clear(); for (const k of Object.keys(all)) if (typeof all[k] === 'string') held.set(k, k.length + all[k].length); else delete all[k]; if (!on) w.addEventListener('message', hear); on = true; const f = o.frame, up = f.parentNode, next = f.nextSibling; f.remove(); f.name = MARK + JSON.stringify(Object.assign(all, { [ROOM]: String(most)})); f.src = o.src; up.insertBefore(f, next);}, got = o.store.all(); return got && typeof got.then === 'function'? got.then(go): go(got);},
+shut() { on = false; w.removeEventListener('message', hear); o.frame.removeAttribute('src'); o.frame.name = '';}, used: () => [...held.values()].reduce((a, b) => a + b, 0),
+};
+}
+// at(case) -> {ok, says: ['kept' | 'dropped' | 'ready' | 'full' | 'nothing',...], kept, used}
+function at(c) {
+const words = (o) =>!!o && typeof o === 'object' &&!Array.isArray(o) && Object.values(o).every((v) => typeof v === 'string'); if (!c || typeof c!== 'object' ||!Array.isArray(c.heard) ||!words(c.kept)) return no('case'); if (!Number.isInteger(c.most) || c.most < 0) return no('most');
+const kept = new Map(Object.entries(c.kept)), held = new Map([...kept].map(([k, v]) => [k, k.length + v.length])), says = c.heard.map((m) => { const x = heard(m, c.most, held); if (!x) return 'nothing'; if (x.set!== undefined) { kept.set(x.set, x.to); held.set(x.set, x.set.length + x.to.length); return 'kept';} if (x.drop!== undefined) { kept.delete(x.drop); held.delete(x.drop); return 'dropped';} return x.ready? 'ready': 'full';});
+return { ok: true, says, kept: [...kept].sort((a, b) => (a[0] < b[0]? -1: 1)), used: [...held.values()].reduce((a, b) => a + b, 0)};
+}
+
+function cli(argv, out, err) {
+if (argv.length === 1 && argv[0] === '--help') { out(HELP); return 0;}
+if (argv.length!== 2 || argv[0]!== 'at') { err(HELP); return 2;}
+let c; try { c = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) { err('{"law":"unreadable"}\n'); return 1;}
+const got = at(c); if (!got.ok) { err(JSON.stringify({ law: got.law}) + '\n'); return 1;} delete got.ok; out(JSON.stringify(got) + '\n'); return 0;
+}
+
+const api = { VERSION, EDGE, inside, outside, heard, at};
+if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['saves-in-a-box'] = api;}
+if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();
+
+test_saves-in-a-box.js 28 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_saves-in-a-box.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./saves-in-a-box.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok ' + s);} catch (e) { bad++; console.log('FAIL ' + s + '\n ' + String(e.message).slice(0, 300));}};
+
+const sealed = (name) => { const told = [], w = { name, parent: { postMessage: (m) => told.push(m)}}; Object.defineProperty(w, 'localStorage', { get() { throw new Error('sealed');}, configurable: true}); return { w, told};}, box = (o) => 'saves-in-a-box:1:' + JSON.stringify(o);
+t('a sealed page finds what was kept, and saves with the browser’s own words', () => { const { w, told} = sealed(box({ best: '41'})); assert.strictEqual(G.inside(w), true); const s = w.localStorage; assert.strictEqual(s.getItem('best'), '41'); s.setItem('best', 42); s.level = 3; assert.deepStrictEqual([s.best, s.length, Object.keys(s), s.getItem('no'), s.key(9)], ['42', 2, ['best', 'level'], null, null]); delete s.level; s.clear(); assert.deepStrictEqual(told, [{ box: 1, ready: 1}, { box: 1, set: 'best', to: '42'}, { box: 1, set: 'level', to: '3'}, { box: 1, drop: 'level'}, { box: 1, drop: 'best'}]); assert.strictEqual(s.length, 0);});
+t('nothing’s left lying about, and saving the same again says nothing', () => { const { w, told} = sealed(box({ a: 'b'})); G.inside(w); assert.strictEqual(w.name, ''); w.localStorage.setItem('a', 'b'); assert.strictEqual(told.length, 1);});
+t('a page that can save for itself is left alone, and so is any other frame', () => { const w = { name: box({}), localStorage: { getItem: () => null}, parent: { postMessage() { throw new Error('told');}}}, was = w.localStorage; assert.strictEqual(G.inside(w), false); assert.strictEqual(w.localStorage, was); assert.strictEqual(G.inside(sealed('menu').w), false);});
+t('a full box says so, as a browser would, and keeps what it had', () => { const { w} = sealed(box({ '\u0000room': '10', a: '1234'})); G.inside(w); assert.throws(() => w.localStorage.setItem('b', '123456'), { name: 'QuotaExceededError'}); w.localStorage.setItem('a', '123456789'); assert.deepStrictEqual([w.localStorage.getItem('a'), w.localStorage.length], ['123456789', 1]);});
+const page = (most, slow) => { const ears = [], kept = { best: '7', odd: 5}, up = { put: null, insertBefore(f, n) { up.put = [f, n];}}, frame = { contentWindow: { me: 1}, parentNode: up, nextSibling: 'next', removed: 0, remove() { this.removed++;}, removeAttribute() { this.src = undefined;}}, said = [], w = { addEventListener: (_, f) => ears.push(f), removeEventListener: (_, f) => ears.splice(ears.indexOf(f), 1)}, o = G.outside({ frame, src: 'game.html', most, window: w, said: (x) => said.push(x), store: { all: () => slow || kept, set: (k, v) => { kept[k] = v;}, drop: (k) => { delete kept[k];}}}); return { o, frame, kept, said, up, ears, say: (data, source = frame.contentWindow) => ears.slice().forEach((f) => f({ data, source}))};};
+t('opened, it’s put back where it was with its saves in its name', () => { const p = page(50); p.o.open(); assert.deepStrictEqual([p.frame.removed, p.up.put[1], p.frame.src], [1, 'next', 'game.html']); assert.deepStrictEqual(JSON.parse(p.frame.name.slice(17)), { best: '7', '\u0000room': '50'});});
+t('only its own frame is believed, and only known words', () => { const p = page(50); p.o.open(); p.say({ box: 1, set: 'x', to: 'y'}, { other: 1}); assert.strictEqual(p.kept.x, undefined); p.say({ box: 1, set: 'x', to: 'y'}); assert.strictEqual(p.kept.x, 'y'); p.say({ box: 1, set: 'z', to: { a: 1}}); p.say('set'); p.say(null); assert.strictEqual('z' in p.kept, false); p.say({ box: 1, drop: 'x'}); assert.strictEqual('x' in p.kept, false);});
+t('too much is refused and said; shut, it hears nothing', () => { const p = page(20); p.o.open(); p.say({ box: 1, set: 'big', to: 'x'.repeat(30)}); assert.deepStrictEqual(p.said, ['full']); assert.strictEqual(p.kept.big, undefined); p.o.shut(); assert.strictEqual(p.ears.length, 0); assert.strictEqual(p.frame.name, '');});
+t('saving over an old save only counts the new one', () => { const r = G.at({ most: 10, kept: { a: '12345678'}, heard: [{ box: 1, set: 'a', to: '123456789'}, { box: 1, set: 'b', to: ''}]}); assert.deepStrictEqual(r.says, ['kept', 'full']);});
+t('a case is refused by name', () => { for (const [c, law] of [[null, 'case'], [{ most: 1, kept: [], heard: []}, 'case'], [{ most: 1, kept: { a: 1}, heard: []}, 'case'], [{ most: 1.5, kept: {}, heard: []}, 'most']]) assert.strictEqual(G.at(c).law, law);});
+t('with no window handed over it uses the page’s own', () => { const ears = [], was = globalThis.addEventListener; globalThis.addEventListener = (_, f) => ears.push(f); try { const up = { insertBefore() {}}; G.outside({ frame: { parentNode: up, remove() {}}, src: 'x', store: { all: () => ({})}}).open(); assert.strictEqual(ears.length, 1);} finally { globalThis.addEventListener = was;}});
+t('a store that takes its time is waited for', () => { let go = null; const p = page(50, { then: (f) => { go = f;}}); p.o.open(); assert.strictEqual(p.frame.src, undefined); go({ a: '1'}); assert.strictEqual(p.frame.src, 'game.html'); assert.strictEqual(p.o.used(), 2);});
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync} = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'saves-in-a-box')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'saves-in-a-box.js'),...a], { encoding: 'utf8'});
+const good = {"most": 100, "kept": {}, "heard": [{"box": 1, "set": "best", "to": "42"}, "hello"]}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+fs.writeFileSync(f, '{"most": -1, "kept": {}, "heard": []}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'most']);
+fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w}), text = require('fs').readFileSync(require('path').join(__dirname, 'saves-in-a-box.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['saves-in-a-box'].inside, typeof G.inside);});
+console.log(bad? bad + ' failed': 'saves-in-a-box: all hold'); process.exit(bad? 1: 0);
+
+Take the whole folder →
+MIT
+JavaScript, zero dependencies, deterministic
+
+---
+
+# Scatter Brush — a Loop MMT gift
+https://loopmmt.com/gifts/scatter-brush/
+[coverage: optional · branch: gifts]
+
+A Seed, a Stroke, a Stone. ← all gifts
+
+Scatter Brush
+
+Rock on a lot, drawn from a seed: a talus brush that turns a stroke's cells to rock at a density (idempotent, only ever adding when denser, avoided cells reported), the few erratics the seed sets down (each came from somewhere to its north-west, as the ice flowed), and every cliff face where a step stands taller than a threshold. Every choice is the cell's own FNV-1a draw, so neighbouring lots agree. Zero dependencies, JavaScript, browser or Node.
+
+The honest edge
+
+scatter-brush says which cells a seeded brush or the seed's erratics turn to rock and where the cliffs are; it does NOT edit the lattice, route water, draw a rock face, size a stone, or say where one came from beyond the KP.
+
+Run it
+
+node scatter-brush.js brush case.json # the stroke's rock
+test_scatter-brush.js (18/18: FNV-1a against its published vectors, the brush law, idempotent, monotone, window-consistent, avoided cells skipped, erratics as the least draws, fewer free cells, cliffs in order and strictly over the threshold, every refusal, the caller's code never runs, the CLI, the browser attach)
+JavaScript, zero dependencies, deterministic
+
+The code — every file that ships
+
+scatter-brush.js 295 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// scatter-brush — rock on a lot, drawn from a seed: a talus brush that turns a stroke's cells to rock at a density
+// (like planting trees), the few erratics the seed sets down when the land arrives, and every cliff face where a step
+// stands taller than the declared threshold. Every random choice is the cell's own draw, FNV-1a 32 of
+// "<salt>:<seed>:<row>:<column>", so two lots that share a cell agree about it.
+//
+// The Plat's plan §3.4: "A talus field is the same scattered by a seeded brush, like planting trees... A cliff is a
+// step taller than a declared threshold... The seed places a few erratics — big stones where the ice would have left
+// them." The ice flowed east to southeast, so a stone came from somewhere to its north-west; no distance is recorded
+// (What the Ice Did §2), and the answer says no more than that.
+//
+// node scatter-brush.js brush CASE.json CASE {"seed", "side", "stroke", "density", "avoid"?}
+// node scatter-brush.js erratics CASE.json CASE {"seed", "side", "count", "avoid"?}
+// node scatter-brush.js cliffs CASE.json CASE {"heights", "threshold"}
+//
+// scatter-brush says which cells a seeded brush or the seed's erratics turn to rock and where the cliffs are; it does
+// NOT edit the lattice, route water, draw a rock face, size a stone, or say where one came from beyond the KP.
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
 
-const VERSION = 'v1.2';
-const EDGE = 'served-net says which buildings are served for each service, by which sources, through which lines; it '
-+ 'does NOT draw lines (the line tool does), site a source or check its setbacks (utility-sources does), carry '
-+ 'capacity or cost, or show the networks (the inspect lens does).';
-function no(reason, at) { return { ok: false, reason, at: at === undefined? null: at};}
+const VERSION = 'v1';
+const EDGE = 'scatter-brush says which cells a seeded brush or the seed\'s erratics turn to rock and where the cliffs are; '
++ 'it does NOT edit the lattice, route water, draw a rock face, size a stone, or say where one came from beyond the KP.';
+const CAME_FROM = 'north-west';
+const TOWARD = Object.freeze([['n', -1, 0], ['w', 0, -1], ['e', 0, 1], ['s', 1, 0]]);
+const LIMITS = Object.freeze({ side: 640, cells: 409600, count: 64, magnitude: 1048576, seed: 4294967295});
+function no(law) { return { ok: false, law, at: null};}
 
-// ---- reading the caller's values: the house's caller-reader, stamped from its one source -------------------------
+// ---- reading the caller's values: the house's caller-reader, stamped from its one source ----
 /* >>> gift-block caller-reader · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* caller-reader: read a caller's JSON-shaped value without running the caller's code. Every value is read once, from
 its own property descriptor (a value behind a getter is no value); a record's own keys must be exactly the ones
@@ -380,205 +787,7 @@ return out;
 }
 /* <<< gift-block caller-reader <<< */
 
-// ---- the lot: the house's service-lot reading, stamped from its one source (D8) ---------------------------------
-/* >>> gift-block service-lot · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
-/* service-lot: read a lot of utility lines, sources and buildings, the one reading of the Plat's utility-net lot (plan
-§3.4). Needs the caller-reader block above it (isObj, keys, own, list). A lot is exactly {v, side, lines, sources,
-buildings}, judged in this order, each refusal {ok: false, reason, at} with at the list index or null: the record
-(lot-bad), its version (version), its side, a whole number 1..4096 (side-bad); lines, each [r, c, service] on the
-lot (lines-bad, line-bad, line-twice: two services may share a cell); sources, each [r, c, service, kind] with the
-service's own kind, a tie on the lot's edge (sources-bad, source-bad, source-kind, tie-off-edge, source-twice);
-buildings, each [id, cells], an id of 1..64 UTF-16 code units, at least one cell, no cell twice and none of an earlier
-footprint, in one piece by shared edges (buildings-bad, building-bad, building-twice, cell-twice, buildings-overlap,
-building-split: v1.2, as massing-store sets a building down). Read as
-readLot(L) -> {ok: true, side, lines: [[r, c, s]], sources: [[r, c, s, kind]], buildings: [{id, cells: [key]}],
-owner: Map(key -> building index)}, a cell's key r * side + c and s the service's index in SERVICES. A whole number
-may be written with a decimal point (8.0); nothing else is coerced. Tenants: served-net (where it was written, v1);
-inspect-lens (S01.1436: its utilities verb refuses exactly the lots served-net refuses, by this one reading).
-Joins: served-net (its lot reader, lifted whole, D11) | caller-reader (read through it). */
-// the four services in the KP's order (utilities-off-grid-systems §1), and each one's far ends
-const SERVICES = Object.freeze(['power', 'water', 'wastewater', 'communications']);
-const KINDS = Object.freeze({
-power: Object.freeze(['tie', 'solar-array', 'wind-turbine', 'generator']),
-water: Object.freeze(['tie', 'well']),
-wastewater: Object.freeze(['tie', 'septic']),
-communications: Object.freeze(['tie', 'satellite-dish', 'cell-antenna']),
-});
-const LOT_KEYS = ['buildings', 'lines', 'side', 'sources', 'v']; // UTF-16 code-unit order, as keys() returns them
-const SIDE_MAX = 4096; // the lattice's own bound on a side (the Plat's cap is 636)
-const LIST_MAX = 4194304; // lines, sources, buildings and footprint cells: a resource bound, 2^22
-const ID_MAX = 64; // characters in a building id
-function lotNo(reason, at) { return { ok: false, reason, at: at === undefined? null: at};}
-const lotInt = (x) => Number.isSafeInteger(x);
-function readLot(L) {
-if (!isObj(L)) return lotNo('lot-bad');
-const k = keys(L);
-if (k === null || k.length!== LOT_KEYS.length ||!k.every((x, i) => x === LOT_KEYS[i])) return lotNo('lot-bad');
-if (own(L, 'v')!== 1) return lotNo('version');
-const side = own(L, 'side');
-if (!lotInt(side) || side < 1 || side > SIDE_MAX) return lotNo('side-bad');
-const on = (r, c) => lotInt(r) && lotInt(c) && r >= 0 && c >= 0 && r < side && c < side;
-const LN = list(own(L, 'lines'), 0, LIST_MAX);
-if (LN === null) return lotNo('lines-bad');
-const lines = [], seenLine = new Set();
-for (let i = 0; i < LN.length; i++) {
-const x = list(LN[i], 3, 3);
-if (x === null ||!on(x[0], x[1]) || typeof x[2]!== 'string' ||!SERVICES.includes(x[2])) return lotNo('line-bad', i);
-const key = SERVICES.indexOf(x[2]) + ':' + (x[0] * side + x[1]);
-if (seenLine.has(key)) return lotNo('line-twice', i);
-seenLine.add(key);
-lines.push([x[0], x[1], SERVICES.indexOf(x[2])]);
-}
-const SR = list(own(L, 'sources'), 0, LIST_MAX);
-if (SR === null) return lotNo('sources-bad');
-const sources = [], seenSource = new Set();
-for (let i = 0; i < SR.length; i++) {
-const x = list(SR[i], 4, 4);
-if (x === null ||!on(x[0], x[1]) || typeof x[2]!== 'string' ||!SERVICES.includes(x[2]) || typeof x[3]!== 'string') {
-return lotNo('source-bad', i);
-}
-if (!KINDS[x[2]].includes(x[3])) return lotNo('source-kind', i);
-if (x[3] === 'tie' &&!(x[0] === 0 || x[1] === 0 || x[0] === side - 1 || x[1] === side - 1)) return lotNo('tie-off-edge', i);
-const key = SERVICES.indexOf(x[2]) + ':' + (x[0] * side + x[1]);
-if (seenSource.has(key)) return lotNo('source-twice', i);
-seenSource.add(key);
-sources.push([x[0], x[1], SERVICES.indexOf(x[2]), x[3]]);
-}
-const BD = list(own(L, 'buildings'), 0, LIST_MAX);
-if (BD === null) return lotNo('buildings-bad');
-const buildings = [], ids = new Set(), owner = new Map();
-let total = 0;
-for (let i = 0; i < BD.length; i++) {
-const x = list(BD[i], 2, 2);
-if (x === null || typeof x[0]!== 'string' || x[0].length < 1 || x[0].length > ID_MAX) return lotNo('building-bad', i);
-const C = list(x[1], 1, LIST_MAX);
-if (C === null) return lotNo('building-bad', i);
-const cells = [];
-for (let j = 0; j < C.length; j++) {
-const p = list(C[j], 2, 2);
-if (p === null ||!on(p[0], p[1])) return lotNo('building-bad', i);
-cells.push(p[0] * side + p[1]);
-}
-if (ids.has(x[0])) return lotNo('building-twice', i);
-ids.add(x[0]);
-total += cells.length;
-if (total > LIST_MAX) return lotNo('buildings-bad');
-const mine = new Set();
-for (const k2 of cells) {
-if (mine.has(k2)) return lotNo('cell-twice', i);
-mine.add(k2);
-if (owner.has(k2)) return lotNo('buildings-overlap', i);
-}
-// one piece (v1.2): every cell reached from the first through shared edges, as massing-store sets a building down
-const reach = new Set([cells[0]]), stack = [cells[0]];
-while (stack.length) {
-const q = stack.pop(), r = Math.floor(q / side), c = q - r * side;
-for (const n of [r > 0? q - side: -1, r < side - 1? q + side: -1, c > 0? q - 1: -1, c < side - 1? q + 1: -1]) {
-if (n >= 0 && mine.has(n) &&!reach.has(n)) { reach.add(n); stack.push(n);}
-}
-}
-if (reach.size!== mine.size) return lotNo('building-split', i);
-for (const k2 of cells) owner.set(k2, i);
-buildings.push({ id: x[0], cells});
-}
-return { ok: true, side, lines, sources, buildings, owner};
-}
-/* <<< gift-block service-lot <<< */
-
-// ---- union-find over small integers ----------------------------------------------------------------------------------
-function makeSets(n) { const p = new Int32Array(n); for (let i = 0; i < n; i++) p[i] = i; return p;}
-function find(p, x) { while (p[x]!== x) { p[x] = p[p[x]]; x = p[x];} return x;}
-function join(p, a, b) { a = find(p, a); b = find(p, b); if (a!== b) { if (a < b) p[b] = a; else p[a] = b;}}
-
-// ---- the answer -------------------------------------------------------------------------------------------------------
-// net(lot) -> {ok, side, groups, networks, line_network, building_group}: D1 one graph per service, D2 touching by a cell or its four neighbours, D3
-// attached buildings as one group, D4 a group never joins two networks, D5 a source on a footprint serves its group,
-// D6 nothing else by nearness, D7 a group's sources per service sorted.
-function net(lot) {
-const L = readLot(lot);
-if (!L.ok) return L;
-const { side, lines, sources, buildings, owner} = L;
-const S = SERVICES.length;
-const around = (k) => { // the cell and its four neighbours, on the lot
-const r = Math.floor(k / side), c = k - r * side, out = [k];
-if (r > 0) out.push(k - side);
-if (r < side - 1) out.push(k + side);
-if (c > 0) out.push(k - 1);
-if (c < side - 1) out.push(k + 1);
-return out;
-};
-// D1: one service, one graph; a line's index in `at[s]` is its cell key
-const at = [];
-for (let s = 0; s < S; s++) at.push(new Map());
-const keyOf = new Int32Array(lines.length), svc = new Int8Array(lines.length);
-for (let i = 0; i < lines.length; i++) { const k = lines[i][0] * side + lines[i][1]; keyOf[i] = k; svc[i] = lines[i][2]; at[lines[i][2]].set(k, i);}
-const P = makeSets(lines.length);
-for (let i = 0; i < lines.length; i++) {
-const k = keyOf[i], r = Math.floor(k / side), c = k - r * side, m = at[svc[i]];
-if (c < side - 1 && m.has(k + 1)) join(P, i, m.get(k + 1)); // kills: SN-east
-if (r < side - 1 && m.has(k + side)) join(P, i, m.get(k + side)); // kills: SN-south
-}
-// each network: its first (smallest) cell key, its size, its sources and groups
-const comp = new Map(); // root -> {s, first, cells, sources: Set, groups: Set}
-for (let i = 0; i < lines.length; i++) {
-const root = find(P, i);
-let n = comp.get(root);
-if (!n) { n = { s: svc[i], first: keyOf[i], cells: 0, sources: new Set(), groups: new Set()}; comp.set(root, n);}
-n.cells++;
-if (keyOf[i] < n.first) n.first = keyOf[i];
-}
-const touched = (s, k) => { const out = []; for (const q of around(k)) { const i = at[s].get(q); if (i!== undefined) out.push(comp.get(find(P, i)));} return out;}; // kills: SN-around
-// D3: attached buildings, footprints sharing a cell edge, are one group
-const G = makeSets(buildings.length);
-for (let b = 0; b < buildings.length; b++) {
-for (const k of buildings[b].cells) for (const q of around(k)) { const o = owner.get(q); if (o!== undefined && o!== b) join(G, b, o);}
-}
-const groupOf = new Map(); // root building -> group record
-for (let b = 0; b < buildings.length; b++) {
-const root = find(G, b);
-let g = groupOf.get(root);
-if (!g) { g = { members: [], first: Infinity, nets: [], direct: []}; for (let s = 0; s < S; s++) { g.nets.push(new Set()); g.direct.push([]);} groupOf.set(root, g);}
-g.members.push(b);
-for (const k of buildings[b].cells) if (k < g.first) g.first = k;
-}
-const groups = [...groupOf.values()].sort((a, b) => a.first - b.first);
-groups.forEach((g, gi) => { g.index = gi;});
-// D2 + D4: a group touches the networks beside its cells; it never joins them
-for (const g of groups) {
-for (const b of g.members) for (const k of buildings[b].cells) {
-for (let s = 0; s < S; s++) for (const n of touched(s, k)) { n.groups.add(g.index); g.nets[s].add(n);}
-}
-}
-// D2: a source touches the networks on or beside its cell; D5: on a footprint it serves that group directly
-for (let j = 0; j < sources.length; j++) {
-const [r, c, s] = sources[j], k = r * side + c;
-for (const n of touched(s, k)) n.sources.add(j);
-const o = owner.get(k);
-if (o!== undefined) groupOf.get(find(G, o)).direct[s].push(j); // kills: SN-direct
-}
-const sorted = (set) => [...set].sort((a, b) => a - b);
-const cell = (k) => { const r = Math.floor(k / side); return [r, k - r * side];};
-const outGroups = groups.map((g) => {
-const served = {};
-for (let s = 0; s < S; s++) {
-const by = new Set(g.direct[s]);
-for (const n of g.nets[s]) for (const j of n.sources) by.add(j); // D7
-served[SERVICES[s]] = sorted(by);
-}
-return { buildings: g.members.map((b) => buildings[b].id).sort(), first: cell(g.first), served};
-});
-const nets = [...comp.values()].sort((a, b) => a.s - b.s || a.first - b.first);
-nets.forEach((n, ni) => { n.index = ni;});
-const networks = nets.map((n) => ({ service: SERVICES[n.s], first: cell(n.first), cells: n.cells, sources: sorted(n.sources), groups: sorted(n.groups)}));
-// v1.1: aligned to the caller's own lists, so a lens paints every line and footprint without re-making the rule
-const lineNetwork = new Array(lines.length);
-for (let i = 0; i < lines.length; i++) lineNetwork[i] = comp.get(find(P, i)).index; // kills: SN-line-network
-const buildingGroup = new Array(buildings.length);
-for (let b = 0; b < buildings.length; b++) buildingGroup[b] = groupOf.get(find(G, b)).index; // kills: SN-building-group
-return { ok: true, side, groups: outGroups, networks, line_network: lineNetwork, building_group: buildingGroup};
-}
-
-// ---- the answer's canonical form: the house's plain-canonical, stamped from its one source ------------------------
+// ---- canonical JSON of a plain value: the house's plain-canonical, stamped from its one source ----
 /* >>> gift-block plain-canonical · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* plain-canonical: canonical JSON of a plain value, read without running the caller's code. Needs the caller-reader
 block above it (isList, isObj, own, keys, ABSENT). Every value is read once from its own property descriptor; a
@@ -621,7 +830,7 @@ return null;
 }
 /* <<< gift-block plain-canonical <<< */
 
-// ---- writing the answer: the house's full-write, stamped from its one source ------------------------------------
+// ---- writing the answer: the house's full-write, stamped from its one source ----
 /* >>> gift-block full-write · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
 /* full-write: write a whole answer to stdout, all of it or none of it. Node reports a write to a regular file that
 only partly fit (a full disk, a file-size limit, a quota) as a success and drops the count, so into a regular file
@@ -661,812 +870,314 @@ process.stdout.write(String(text), function (e) { if (e) failed(e);});
 }
 /* <<< gift-block full-write <<< */
 
-const api = { net, canonical, SERVICES, KINDS, VERSION, EDGE};
+// ---- the draw ----
+function fnv1a32(s) {
+let h = 2166136261;
+for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0;}
+return h;
+}
+function draw(salt, seed, r, c) { return fnv1a32(salt + ':' + seed + ':' + r + ':' + c);}
+
+const whole = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
+// a record whose own keys are within `allowed` and include `required`; values read once (a getter's is ABSENT)
+function some(o, allowed, required) {
+if (!isObj(o)) return null;
+const k = keys(o);
+if (k === null ||!k.every((x) => allowed.includes(x)) ||!required.every((x) => k.includes(x))) return null;
+const out = {};
+for (const x of k) out[x] = own(o, x);
+return out;
+}
+// 0..max cells inside a side: a sorted list of distinct [r, c], else null
+function cellSet(v, side, max) {
+const a = list(v, 0, max);
+if (a === null) return null;
+const seen = new Map();
+for (const p of a) {
+const q = list(p, 2, 2);
+if (q === null ||!whole(q[0], 0, side - 1) ||!whole(q[1], 0, side - 1)) return null;
+seen.set(q[0] * LIMITS.side + q[1], [q[0], q[1]]);
+}
+return [...seen.keys()].sort((x, y) => x - y).map((k) => seen.get(k));
+}
+
+// brush(case) -> {ok: true, rocks, skipped, cells, density} or {ok: false, law}
+function brush(c0) {
+const o = some(c0, ['avoid', 'density', 'seed', 'side', 'stroke'], ['density', 'seed', 'side', 'stroke']);
+if (o === null) return no('shape');
+if (!whole(o.seed, 0, LIMITS.seed)) return no('seed');
+if (!whole(o.side, 1, LIMITS.side)) return no('side');
+const stroke = cellSet(o.stroke, o.side, LIMITS.cells);
+if (stroke === null) return no('stroke');
+if (!whole(o.density, 0, 1000)) return no('density');
+const avoid = 'avoid' in o? cellSet(o.avoid, o.side, LIMITS.cells): [];
+if (avoid === null) return no('avoid');
+const avoided = new Set(avoid.map(([r, c]) => r * LIMITS.side + c));
+const rocks = [], skipped = [];
+for (const [r, c] of stroke) {
+if (avoided.has(r * LIMITS.side + c)) skipped.push([r, c]);
+else if (draw('talus', o.seed, r, c) % 1000 < o.density) rocks.push([r, c]);
+}
+return { ok: true, rocks, skipped, cells: stroke.length, density: o.density};
+}
+
+// erratics(case) -> {ok: true, erratics, came_from} or {ok: false, law}
+function erratics(c0) {
+const o = some(c0, ['avoid', 'count', 'seed', 'side'], ['count', 'seed', 'side']);
+if (o === null) return no('shape');
+if (!whole(o.seed, 0, LIMITS.seed)) return no('seed');
+if (!whole(o.side, 1, LIMITS.side)) return no('side');
+if (!whole(o.count, 0, LIMITS.count)) return no('count');
+const avoid = 'avoid' in o? cellSet(o.avoid, o.side, LIMITS.cells): [];
+if (avoid === null) return no('avoid');
+const avoided = new Set(avoid.map(([r, c]) => r * LIMITS.side + c));
+let best = []; // the count least (draw, r, c), kept sorted; count is at most 64
+for (let r = 0; r < o.side; r++) {
+for (let c = 0; c < o.side; c++) {
+if (avoided.has(r * LIMITS.side + c)) continue;
+const d = draw('erratic', o.seed, r, c);
+if (best.length === o.count && (o.count === 0 || d >= best[best.length - 1][0])) continue;
+best.push([d, r, c]);
+best.sort((x, y) => x[0] - y[0] || x[1] - y[1] || x[2] - y[2]);
+if (best.length > o.count) best.pop();
+}
+}
+const out = best.map(([, r, c]) => [r, c]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+return { ok: true, erratics: out, came_from: CAME_FROM};
+}
+
+// cliffs(case) -> {ok: true, faces, threshold} or {ok: false, law}
+function cliffs(c0) {
+const o = some(c0, ['heights', 'threshold'], ['heights', 'threshold']);
+if (o === null) return no('shape');
+const rows = list(o.heights, 1, LIMITS.side);
+if (rows === null) return no('heights');
+const h = [];
+for (const row of rows) {
+const a = list(row, 1, LIMITS.side);
+if (a === null || a.length!== (h.length? h[0].length: a.length) ||!a.every((v) => whole(v, -LIMITS.magnitude, LIMITS.magnitude))) return no('heights');
+h.push(a);
+}
+if (!whole(o.threshold, 1, LIMITS.magnitude)) return no('threshold');
+const faces = [];
+for (let r = 0; r < h.length; r++) {
+for (let c = 0; c < h[0].length; c++) {
+for (const [toward, dr, dc] of TOWARD) {
+const rr = r + dr, cc = c + dc;
+if (rr < 0 || cc < 0 || rr >= h.length || cc >= h[0].length) continue;
+const drop = h[r][c] - h[rr][cc];
+if (drop > o.threshold) faces.push({ at: [r, c], toward, drop});
+}
+}
+}
+return { ok: true, faces, threshold: o.threshold};
+}
+
+const api = { brush, erratics, cliffs, draw, fnv1a32, canonical, CAME_FROM, LIMITS, VERSION, EDGE};
 Object.freeze(api);
 if (typeof module!== 'undefined' && module.exports) module.exports = api;
-if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['served-net'] = api;}
+if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['scatter-brush'] = api;}
 
-// ---- CLI ---------------------------------------------------------------------------------------------------------
 function cli() {
 const HELP = [
-'served-net ' + VERSION + ' — which buildings on a lot are served for each utility (MIT, zero dependencies)',
-' node served-net.js net LOT.json every building group\'s sources per service, and every network',
-' LOT.json: {"v": 1, "side": N, "lines": [[r, c, service],...], "sources": [[r, c, service, kind],...],',
-' "buildings": [[id, [[r, c],...]],...]}',
-' services: ' + SERVICES.join(', ') + '; a tie stands on the lot\'s edge',
+'scatter-brush ' + VERSION + ' — rock on a lot, drawn from a seed (MIT, zero dependencies)',
+' node scatter-brush.js brush CASE.json {"seed", "side", "stroke": [[r, c]], "density": 0..1000, "avoid"?}',
+' node scatter-brush.js erratics CASE.json {"seed", "side", "count": 0..64, "avoid"?}',
+' node scatter-brush.js cliffs CASE.json {"heights": [[z]], "threshold": 1..} (a face where a step is taller)',
+' every draw is FNV-1a 32 of "<salt>:<seed>:<row>:<column>": a cell\'s answer is its own',
 ' exit 0 answered · 3 refused (one JSON line on stderr) · 2 usage',
 ' ' + EDGE,
 ].join('\n');
 const argv = process.argv.slice(2);
 if (!argv[0] || argv[0] === '--help' || argv[0] === '-h') {
-if (argv[0]) fullWrite(HELP + '\n', 1, 'served-net'); else process.stderr.write(HELP + '\n');
+if (argv[0]) fullWrite(HELP + '\n', 1, 'scatter-brush'); else process.stderr.write(HELP + '\n');
 process.exitCode = argv[0]? 0: 2; return;
 }
-if (argv[0]!== 'net' || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
-let lot;
-try { lot = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) { lot = null;}
-const r = lot === null? no('unreadable', argv[1]): net(lot);
+const verbs = { brush, erratics, cliffs};
+if (!Object.prototype.hasOwnProperty.call(verbs, argv[0]) || argv.length!== 2) { process.stderr.write(HELP + '\n'); process.exitCode = 2; return;}
+let r;
+try { r = verbs[argv[0]](JSON.parse(require('fs').readFileSync(argv[1], 'utf8')));} catch (e) { r = no('unreadable');}
 if (!r.ok) { process.stderr.write(JSON.stringify(r) + '\n'); process.exitCode = 3; return;}
 process.exitCode = 0;
-fullWrite(canonical(r) + '\n', 1, 'served-net');
+fullWrite(canonical(r) + '\n', 1, 'scatter-brush');
 }
 if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) cli();
 
-test_served-net.js 228 lines on GitHub →
+test_scatter-brush.js 171 lines on GitHub →
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// test_served-net.js — the battery: a service as a four-connected path to a source (the Plat's §3.4, R-LT.6), attached
-// buildings as one connection, a house that is not a pipe, the source on the roof, nothing by nearness, services kept
-// apart, the networks and their gaps, every refusal by name and place, the reader's promises, and the CLI.
+// test_scatter-brush.js — the battery: the per-cell draw (FNV-1a 32 against its published vectors), the talus brush
+// (idempotent, monotone in density, window-consistent, avoided cells reported), the seed's erratics (count, distinct,
+// avoided, the KP's one sentence), the cliff faces (strictly above the threshold, four neighbours, sorted), every
+// refusal by law, the readers' promises, and the CLI.
 'use strict';
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawnSync} = require('child_process');
-const N = require(path.join(__dirname, 'served-net.js'));
+const S = require(path.join(__dirname, 'scatter-brush.js'));
 
 let pass = 0, fail = 0;
 function t(name, fn) {
-try { fn(); pass++;} catch (e) { fail++; process.stdout.write('FAIL ' + name + '\n ' + (e && e.message) + '\n');}
+try { fn(); pass++;} catch (e) { fail++; process.stdout.write('FAIL ' + name + '\n ' + (e && e.stack? e.stack.split('\n').slice(0, 3).join(' | '): e) + '\n');}
 }
-const refused = (r, reason, at) => { assert.strictEqual(r.ok, false, JSON.stringify(r)); assert.deepStrictEqual([r.reason, r.at], [reason, at]);};
-const L = (o) => Object.assign({ v: 1, side: 8, lines: [], sources: [], buildings: []}, o);
-const row = (r, c0, c1, s) => { const o = []; for (let c = c0; c <= c1; c++) o.push([r, c, s]); return o;};
-const col = (c, r0, r1, s) => { const o = []; for (let r = r0; r <= r1; r++) o.push([r, c, s]); return o;};
-const NONE = { power: [], water: [], wastewater: [], communications: []};
-const served = (over) => Object.assign({}, NONE, over);
-// a house on (3, 3)-(3, 4); a power line from the west edge's tie at (3, 0) along row 3 to (3, 2)
-const HOUSE = ['house', [[3, 3], [3, 4]]];
+const refused = (r, law) => { assert.strictEqual(r.ok, false, JSON.stringify(r)); assert.strictEqual(r.law, law);};
+const ok = (r) => { assert.ok(r.ok, JSON.stringify(r)); return r;};
+const rect = (r0, c0, r1, c1) => { const o = []; for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) o.push([r, c]); return o;};
+const key = (p) => p[0] + ',' + p[1];
 
-t('a house with a line to the grid\'s tie is served by it', () => {
-const r = N.net(L({ lines: row(3, 0, 2, 'power'), sources: [[3, 0, 'power', 'tie']], buildings: [HOUSE]}));
-assert.ok(r.ok, JSON.stringify(r));
-assert.deepStrictEqual(r.groups, [{ buildings: ['house'], first: [3, 3], served: served({ power: [0]})}]);
-assert.deepStrictEqual(r.networks, [{ service: 'power', first: [3, 0], cells: 3, sources: [0], groups: [0]}]);
-assert.strictEqual(r.side, 8);
+// ---- the draw ----
+t('fnv1a32 matches the published FNV-1a 32 vectors', () => {
+assert.strictEqual(S.fnv1a32(''), 0x811c9dc5);
+assert.strictEqual(S.fnv1a32('a'), 0xe40c292c);
+assert.strictEqual(S.fnv1a32('foobar'), 0xbf9cf968);
 });
-t('nothing conducts by nearness: a well beside the house with no pipe serves nothing (D6)', () => {
-const r = N.net(L({ sources: [[3, 5, 'water', 'well']], buildings: [HOUSE]}));
-assert.deepStrictEqual(r.groups[0].served, NONE);
-assert.deepStrictEqual(r.networks, []);
+t('draw is the hash of "<salt>:<seed>:<r>:<c>"', () => {
+assert.strictEqual(S.draw('talus', 7, 3, 4), S.fnv1a32('talus:7:3:4'));
+assert.notStrictEqual(S.draw('talus', 7, 3, 4), S.draw('erratic', 7, 3, 4));
 });
-t('attached buildings are one connection: the row is served through one of them (D3)', () => {
-const r = N.net(L({ lines: row(3, 0, 2, 'water'), sources: [[3, 0, 'water', 'tie']],
-buildings: [['b', [[3, 5], [3, 6]]], ['a', [[3, 3], [3, 4]]], ['far', [[6, 6]]]]}));
-assert.deepStrictEqual(r.groups.map((g) => [g.buildings, g.first, g.served.water]), [[['a', 'b'], [3, 3], [0]], [['far'], [6, 6], []]]);
-assert.deepStrictEqual(r.networks[0].groups, [0]);
+
+// ---- brush ----
+const B = (o) => Object.assign({ seed: 42, side: 64, stroke: rect(10, 10, 29, 29), density: 300}, o || {});
+t('brush: a cell is rock exactly when its draw mod 1000 is under the density', () => {
+const r = ok(S.brush(B()));
+const want = rect(10, 10, 29, 29).filter(([a, b]) => S.draw('talus', 42, a, b) % 1000 < 300);
+assert.deepStrictEqual(r.rocks, want);
+assert.deepStrictEqual([r.cells, r.density, r.skipped], [400, 300, []]);
+assert.ok(r.rocks.length > 80 && r.rocks.length < 160, String(r.rocks.length));
 });
-t('a corner touch is not attached; a diagonal line cell is not joined (four-connected, R-LT.6)', () => {
-const r = N.net(L({ lines: [[0, 0, 'power'], [1, 1, 'power'], [2, 1, 'power']], sources: [[0, 0, 'power', 'tie']],
-buildings: [['a', [[3, 1]]], ['b', [[4, 2]]]]}));
-assert.deepStrictEqual(r.networks.map((n) => [n.first, n.cells, n.sources, n.groups]), [[[0, 0], 1, [0], []], [[1, 1], 2, [], [0]]]);
-assert.deepStrictEqual(r.groups.map((g) => [g.buildings, g.served.power]), [[['a'], []], [['b'], []]]);
+t('brush is idempotent: the same stroke twice, or doubled, is the same rock', () => {
+const a = ok(S.brush(B())), b = ok(S.brush(B({ stroke: rect(10, 10, 29, 29).concat(rect(10, 10, 29, 29))})));
+assert.deepStrictEqual(a.rocks, b.rocks);
+assert.strictEqual(b.cells, 400);
 });
-t('a building is not a pipe: the line beyond a served house stays dark (D4)', () => {
-// tie (3,0) -> line to (3,2) -> house (3,3)-(3,4) -> a second line (3,5)-(3,6) -> a shed at (3,7)
-const r = N.net(L({ lines: [...row(3, 0, 2, 'power'),...row(3, 5, 6, 'power')], sources: [[3, 0, 'power', 'tie']],
-buildings: [HOUSE, ['shed', [[3, 7]]]]}));
-assert.deepStrictEqual(r.groups.map((g) => [g.buildings, g.served.power]), [[['house'], [0]], [['shed'], []]]);
-assert.deepStrictEqual(r.networks.map((n) => [n.first, n.sources, n.groups]), [[[3, 0], [0], [0]], [[3, 5], [], [0, 1]]]);
+t('brush is monotone in density and spans none to all', () => {
+const lo = new Set(ok(S.brush(B({ density: 200}))).rocks.map(key));
+for (const k of lo) assert.ok(new Set(ok(S.brush(B({ density: 600}))).rocks.map(key)).has(k));
+assert.deepStrictEqual(ok(S.brush(B({ density: 0}))).rocks, []);
+assert.strictEqual(ok(S.brush(B({ density: 1000}))).rocks.length, 400);
 });
-t('a source on the footprint serves its group directly; beside it, only through a line (D5, D6)', () => {
-const r = N.net(L({ sources: [[3, 4, 'power', 'solar-array'], [2, 3, 'power', 'generator']], buildings: [HOUSE]}));
-assert.deepStrictEqual(r.groups[0].served, served({ power: [0]}));
-// one line cell at (2, 4): beside the generator at (2, 3) and above the house's (3, 4), so the generator now serves too
-const lined = N.net(L({ lines: [[2, 4, 'power']], sources: [[3, 4, 'power', 'solar-array'], [2, 3, 'power', 'generator']], buildings: [HOUSE]}));
-assert.deepStrictEqual(lined.groups[0].served.power, [0, 1]);
-// the line at (2, 2) touches the generator but not the house: no help
-const off = N.net(L({ lines: [[2, 2, 'power']], sources: [[2, 3, 'power', 'generator']], buildings: [HOUSE]}));
-assert.deepStrictEqual(off.groups[0].served.power, []);
+t('brush is window-consistent: a cell answers the same in any stroke', () => {
+const big = new Set(ok(S.brush(B())).rocks.map(key));
+const small = ok(S.brush(B({ stroke: rect(15, 15, 18, 22)}))).rocks.map(key);
+for (const k of small) assert.ok(big.has(k));
+for (const [a, b] of rect(15, 15, 18, 22)) assert.strictEqual(small.includes(a + ',' + b), big.has(a + ',' + b));
 });
-t('services never join: a water line beside a power line carries no power (D1, DERIVED-U5)', () => {
-const r = N.net(L({ lines: [...row(3, 0, 1, 'power'), [3, 2, 'water']], sources: [[3, 0, 'power', 'tie']], buildings: [HOUSE]}));
-assert.deepStrictEqual(r.groups[0].served, NONE);
-// two services on one cell at different depths: both run
-const both = N.net(L({ lines: [...row(3, 0, 2, 'power'),...row(3, 0, 2, 'communications')],
-sources: [[3, 0, 'power', 'tie'], [3, 0, 'communications', 'tie']], buildings: [HOUSE]}));
-assert.deepStrictEqual(both.groups[0].served, served({ power: [0], communications: [1]}));
-assert.deepStrictEqual(both.networks.map((n) => n.service), ['power', 'communications']);
+t('brush reports avoided stroke cells as skipped, never rock', () => {
+const r = ok(S.brush(B({ density: 1000, avoid: rect(10, 10, 11, 29)})));
+assert.strictEqual(r.rocks.length, 360);
+assert.deepStrictEqual(r.skipped, rect(10, 10, 11, 29));
+const s = ok(S.brush(B({ density: 1000, avoid: [[0, 0]]})));
+assert.deepStrictEqual(s.skipped, []);
 });
-t('a line under the footprint touches it; a source touches the line on its own cell or beside it (D2)', () => {
-const r = N.net(L({ lines: [[3, 3, 'wastewater'], [4, 3, 'wastewater'], [5, 3, 'wastewater']], sources: [[6, 3, 'wastewater', 'septic']], buildings: [HOUSE]}));
-assert.deepStrictEqual(r.groups[0].served.wastewater, [0]);
-const on = N.net(L({ lines: [[2, 3, 'water'], [1, 3, 'water']], sources: [[1, 3, 'water', 'well']], buildings: [HOUSE]}));
-assert.deepStrictEqual(on.groups[0].served.water, [0]);
+t('a different seed draws different rock', () => {
+assert.notDeepStrictEqual(ok(S.brush(B())).rocks, ok(S.brush(B({ seed: 43}))).rocks);
 });
-t('every source of every touched network, sorted; a line to nowhere is a network with no source', () => {
-const r = N.net(L({ lines: [...col(2, 0, 7, 'power'), [7, 6, 'power']],
-sources: [[7, 2, 'power', 'tie'], [0, 2, 'power', 'tie'], [6, 6, 'power', 'wind-turbine']], buildings: [['h', [[4, 3]]]]}));
-assert.deepStrictEqual(r.groups[0].served.power, [0, 1]);
-assert.deepStrictEqual(r.networks.map((n) => [n.first, n.cells, n.sources]), [[[0, 2], 8, [0, 1]], [[7, 6], 1, [2]]]);
+
+// ---- erratics ----
+const E = (o) => Object.assign({ seed: 42, side: 64, count: 5}, o || {});
+t('erratics: the count cells with the least draws, distinct, sorted, with the KP\'s one sentence', () => {
+const r = ok(S.erratics(E()));
+const all = rect(0, 0, 63, 63).map(([a, b]) => [S.draw('erratic', 42, a, b), a, b]).sort((x, y) => x[0] - y[0] || x[1] - y[1] || x[2] - y[2]);
+const want = all.slice(0, 5).map(([, a, b]) => [a, b]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+assert.deepStrictEqual(r.erratics, want);
+assert.strictEqual(r.came_from, 'north-west');
+assert.strictEqual(new Set(r.erratics.map(key)).size, 5);
 });
-t('networks come service by service (power, water, wastewater, communications), then by first cell', () => {
-const r = N.net(L({ lines: [[5, 5, 'communications'], [0, 7, 'water'], [7, 0, 'power'], [0, 0, 'water']]}));
-assert.deepStrictEqual(r.networks.map((n) => [n.service, n.first]), [['power', [7, 0]], ['water', [0, 0]], ['water', [0, 7]], ['communications', [5, 5]]]);
-assert.deepStrictEqual(N.SERVICES, ['power', 'water', 'wastewater', 'communications']);
+t('erratics avoid the caller\'s cells, and a lot with fewer free cells gives them all', () => {
+const first = ok(S.erratics(E())).erratics;
+const r = ok(S.erratics(E({ avoid: first})));
+for (const p of r.erratics) assert.ok(!first.map(key).includes(key(p)));
+assert.strictEqual(r.erratics.length, 5);
+const tiny = ok(S.erratics(E({ side: 2, count: 9, avoid: [[0, 0]]})));
+assert.deepStrictEqual(tiny.erratics, [[0, 1], [1, 0], [1, 1]]);
+assert.deepStrictEqual(ok(S.erratics(E({ count: 0}))).erratics, []);
 });
-t('every kind belongs to its service; a tie stands on the lot\'s edge', () => {
-for (const [s, kinds] of Object.entries(N.KINDS)) for (const k of kinds) {
-const at = k === 'tie'? [0, 4]: [4, 4];
-assert.ok(N.net(L({ sources: [[at[0], at[1], s, k]]})).ok, s + ' ' + k);
-}
-refused(N.net(L({ sources: [[4, 4, 'water', 'solar-array']]})), 'source-kind', 0);
-refused(N.net(L({ sources: [[1, 0, 'power', 'tie'], [4, 4, 'power', 'tie']]})), 'tie-off-edge', 1);
-for (const at of [[0, 3], [7, 3], [3, 0], [3, 7]]) assert.ok(N.net(L({ sources: [[at[0], at[1], 'power', 'tie']]})).ok);
+
+// ---- cliffs ----
+t('cliffs: a face where a cell stands more than the threshold above a neighbour, in n w e s order', () => {
+const h = [[0, 0, 0], [0, 5, 0], [0, 0, 4]];
+const r = ok(S.cliffs({ heights: h, threshold: 3}));
+assert.deepStrictEqual(r.faces, [
+{ at: [1, 1], toward: 'n', drop: 5}, { at: [1, 1], toward: 'w', drop: 5},
+{ at: [1, 1], toward: 'e', drop: 5}, { at: [1, 1], toward: 's', drop: 5},
+{ at: [2, 2], toward: 'n', drop: 4}, { at: [2, 2], toward: 'w', drop: 4}]);
+assert.strictEqual(r.threshold, 3);
 });
-t('every refusal by name, in order: the record, the version, the side, then each list at its index', () => {
-refused(N.net(null), 'lot-bad', null);
-refused(N.net({ v: 1, side: 8, lines: [], sources: []}), 'lot-bad', null);
-refused(N.net(L({ v: 2})), 'version', null);
-refused(N.net(L({ side: 0})), 'side-bad', null);
-refused(N.net(L({ side: 4097})), 'side-bad', null);
-refused(N.net(L({ side: 2.5})), 'side-bad', null);
-refused(N.net(L({ lines: 'x'})), 'lines-bad', null);
-refused(N.net(L({ lines: [[0, 0, 'gas']]})), 'line-bad', 0);
-refused(N.net(L({ lines: [[0, 0, 'power'], [0, 8, 'power']]})), 'line-bad', 1);
-refused(N.net(L({ lines: [[0, 0, 'power'], [0, -1, 'power']]})), 'line-bad', 1);
-refused(N.net(L({ lines: [[0, 0, 'power'], [0, 0, 'water'], [0, 0, 'power']]})), 'line-twice', 2);
-refused(N.net(L({ sources: [[0, 0, 'power']]})), 'source-bad', 0);
-refused(N.net(L({ sources: [[0, 0, 'power', 'tie'], [0, 0, 'power', 'generator']]})), 'source-twice', 1);
-refused(N.net(L({ buildings: [['a', []]]})), 'building-bad', 0);
-refused(N.net(L({ buildings: [['', [[0, 0]]]]})), 'building-bad', 0);
-refused(N.net(L({ buildings: [['a', [[0, 0]]], ['a', [[5, 5]]]]})), 'building-twice', 1);
-refused(N.net(L({ buildings: [['a', [[0, 0], [0, 0]]]]})), 'cell-twice', 0);
-refused(N.net(L({ buildings: [['a', [[0, 0], [0, 1]]], ['b', [[0, 1]]]]})), 'buildings-overlap', 1);
-refused(N.net(L({ buildings: [['a', [[0, 8]]]]})), 'building-bad', 0);
-// v1.2 (D10): a building is one piece by its cells' shared edges, as massing-store sets every building down (its
-// split law, D2); two cells meeting only at a corner are two pieces. The overlap is judged first.
-refused(N.net(L({ buildings: [['odd', [[3, 0], [3, 4]]], ['mid', [[2, 4]]]]})), 'building-split', 0);
-refused(N.net(L({ buildings: [['a', [[1, 1]]], ['b', [[2, 2], [3, 3]]]]})), 'building-split', 1);
-refused(N.net(L({ buildings: [['a', [[0, 0], [0, 1]]], ['b', [[0, 1], [5, 5]]]]})), 'buildings-overlap', 1);
-assert.ok(N.net(L({ buildings: [['ell', [[1, 1], [1, 2], [2, 1]]]]})).ok);
-// order: the version before the side, the side before the lists, lines before sources before buildings
-refused(N.net(L({ v: 2, side: 0})), 'version', null);
-refused(N.net(L({ side: 0, lines: 'x'})), 'side-bad', null);
-refused(N.net(L({ lines: 'x', sources: 'x'})), 'lines-bad', null);
-refused(N.net(L({ sources: 'x', buildings: 'x'})), 'sources-bad', null);
-refused(N.net(L({ buildings: 'x'})), 'buildings-bad', null);
+t('cliffs: a step equal to the threshold is no cliff; the grid\'s edge is not a step', () => {
+assert.deepStrictEqual(ok(S.cliffs({ heights: [[3, 0]], threshold: 3})).faces, []);
+assert.deepStrictEqual(ok(S.cliffs({ heights: [[4, 0]], threshold: 3})).faces, [{ at: [0, 0], toward: 'e', drop: 4}]);
+assert.deepStrictEqual(ok(S.cliffs({ heights: [[9]], threshold: 1})).faces, []);
+assert.deepStrictEqual(ok(S.cliffs({ heights: [[-5, 0]], threshold: 3})).faces, [{ at: [0, 1], toward: 'w', drop: 5}]);
 });
-t('v1.1: each input line names its network and each input building its group, aligned to the caller\'s own lists', () => {
-// the lens paints from these, never re-floods (Blueprint D9)
-const lot = L({ lines: [[5, 5, 'communications'], [3, 1, 'power'], [0, 0, 'water'], [3, 0, 'power'], [0, 1, 'water'], [3, 2, 'power']],
-sources: [[3, 0, 'power', 'tie']], buildings: [['shed', [[6, 6]]], ['b', [[3, 5]]], ['a', [[3, 3], [3, 4]]]]});
-const r = N.net(lot);
-assert.deepStrictEqual(r.networks.map((n) => [n.service, n.first, n.cells]), [['power', [3, 0], 3], ['water', [0, 0], 2], ['communications', [5, 5], 1]]);
-assert.deepStrictEqual(r.line_network, [2, 0, 1, 0, 1, 0]);
-assert.deepStrictEqual(r.groups.map((g) => g.buildings), [['a', 'b'], ['shed']]);
-assert.deepStrictEqual(r.building_group, [1, 0, 0]);
-const empty = N.net(L({}));
-assert.deepStrictEqual([empty.line_network, empty.building_group], [[], []]);
+
+// ---- refusals ----
+t('brush refusals by law', () => {
+refused(S.brush(null), 'shape');
+refused(S.brush(Object.assign(B(), { x: 1})), 'shape');
+refused(S.brush(B({ seed: -1})), 'seed');
+refused(S.brush(B({ seed: 2 ** 32})), 'seed');
+refused(S.brush(B({ side: 0})), 'side');
+refused(S.brush(B({ side: 641})), 'side');
+refused(S.brush(B({ stroke: [[64, 0]]})), 'stroke');
+refused(S.brush(B({ stroke: [[1.5, 0]]})), 'stroke');
+refused(S.brush(B({ density: 1001})), 'density');
+refused(S.brush(B({ avoid: [[0]]})), 'avoid');
 });
-t('decimal spellings of whole numbers are whole numbers; any other number is not', () => {
-assert.ok(N.net(L({ side: 8.0, lines: [[1.0, 2, 'power']]})).ok);
-refused(N.net(L({ lines: [[1.5, 2, 'power']]})), 'line-bad', 0);
-refused(N.net(L({ lines: [[NaN, 2, 'power']]})), 'line-bad', 0);
+t('erratics and cliffs refusals by law', () => {
+refused(S.erratics(E({ count: 65})), 'count');
+refused(S.erratics(Object.assign(E(), { stroke: []})), 'shape');
+refused(S.cliffs({ heights: [[0, 0], [0]], threshold: 3}), 'heights');
+refused(S.cliffs({ heights: [], threshold: 3}), 'heights');
+refused(S.cliffs({ heights: [[2 ** 21]], threshold: 3}), 'heights');
+refused(S.cliffs({ heights: [[0]], threshold: 0}), 'threshold');
 });
-t('the reader runs none of the caller\'s code: a getter, a symbol key, a hidden key, a revoked Proxy', () => {
-let n = 0;
-const g = L({}); Object.defineProperty(g, 'side', { enumerable: true, get: () => { n++; return 8;}});
-refused(N.net(g), 'side-bad', null);
-assert.strictEqual(n, 0);
-const s = L({}); s[Symbol('x')] = 1;
-refused(N.net(s), 'lot-bad', null);
-const h = L({}); Object.defineProperty(h, 'extra', { enumerable: false, value: 1});
-refused(N.net(h), 'lot-bad', null);
-const p = Proxy.revocable([], {}); p.revoke();
-refused(N.net(L({ lines: p.proxy})), 'lines-bad', null);
-const arr = [[0, 0, 'power']]; Object.defineProperty(arr, 0, { get: () => { n++; return [0, 0, 'power'];}});
-refused(N.net(L({ lines: arr})), 'lines-bad', null);
-assert.strictEqual(n, 0);
+
+// ---- the readers' promises, the api, the CLI ----
+t('a getter is no value and never runs', () => {
+let ran = 0;
+const o = B(); Object.defineProperty(o, 'density', { enumerable: true, get() { ran++; return 5;}});
+refused(S.brush(o), 'density');
+assert.strictEqual(ran, 0);
 });
-t('the answer is the same for any order of the input lists, apart from the source indices it names', () => {
-const a = L({ lines: [...row(3, 0, 2, 'power'),...row(5, 0, 7, 'water')], sources: [[3, 0, 'power', 'tie'], [5, 7, 'water', 'tie']],
-buildings: [HOUSE, ['b', [[4, 4]]], ['c', [[6, 1]]]]});
-const b = L({ lines: a.lines.slice().reverse(), sources: a.sources.slice(), buildings: a.buildings.slice().reverse()});
-const ra = N.net(a), rb = N.net(b);
-const rest = (r) => N.canonical({ side: r.side, groups: r.groups, networks: r.networks});
-assert.strictEqual(rest(ra), rest(rb));
-// v1.1: the aligned lists follow the caller's order, and only that
-assert.deepStrictEqual(rb.line_network, ra.line_network.slice().reverse());
-assert.deepStrictEqual(rb.building_group, ra.building_group.slice().reverse());
-assert.deepStrictEqual(N.net(a).groups.map((g) => [g.buildings, g.served.power, g.served.water]),
-[[['b', 'house'], [0], [1]], [['c'], [], [1]]]);
+t('the api is frozen; canonical refuses what is not plain', () => {
+assert.ok(Object.isFrozen(S));
+assert.strictEqual(S.canonical({ a: NaN}), null);
+assert.strictEqual(S.CAME_FROM, 'north-west');
 });
-t('purity: same input, same bytes; the module reads nothing and keeps no state', () => {
-const lot = L({ lines: row(3, 0, 2, 'power'), sources: [[3, 0, 'power', 'tie']], buildings: [HOUSE]});
-assert.strictEqual(N.canonical(N.net(lot)), N.canonical(N.net(lot)));
-const src = fs.readFileSync(path.join(__dirname, 'served-net.js'), 'utf8');
-// the module half, without the house's full-write block (the CLI's writer, which alone may load fs)
-const fw = ['>', '>> gift-block full-write'].join(''), wf = ['<', '<< gift-block full-write'].join(''); // never a marker line
-const cut = (t) => { const i = t.indexOf(fw), j = t.indexOf(wf); return i < 0 || j < i? t: t.slice(0, i) + t.slice(j);};
-const mod = cut(src.split("'use strict';")[1].split('// ---- CLI')[0]);
-assert.ok(mod.includes('function net(') &&!/require\(|Date\b|Math\.random|performance\./.test(mod));
-});
-t('a lot at the lattice\'s own bound with a long line answers, and no line list spreads into a call', () => {
-const lines = []; for (let c = 0; c < 4096; c++) lines.push([0, c, 'power']); for (let r = 1; r < 4096; r++) lines.push([r, 4095, 'power']);
-const r = N.net({ v: 1, side: 4096, lines, sources: [[0, 0, 'power', 'tie']], buildings: [['far', [[4095, 4094]]]]});
-assert.deepStrictEqual([r.networks[0].cells, r.groups[0].served.power], [8191, [0]]);
-});
-t('the exports and the alphabets are frozen, and the edge says what it does not do', () => {
-assert.ok(Object.isFrozen(N) && Object.isFrozen(N.SERVICES) && Object.isFrozen(N.KINDS) && Object.values(N.KINDS).every(Object.isFrozen));
-assert.ok(/does NOT draw lines \(the line tool does\), site a source or check its setbacks/.test(N.EDGE));
-assert.strictEqual(N.VERSION, 'v1.2');
-});
-t('the CLI: answered on stdout, refused with one JSON line on stderr, usage on no verb', () => {
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'served-net-'));
-const f = path.join(dir, 'lot.json');
-const lot = L({ lines: row(3, 0, 2, 'power'), sources: [[3, 0, 'power', 'tie']], buildings: [HOUSE]});
-fs.writeFileSync(f, JSON.stringify(lot));
-const run = (args) => spawnSync(process.execPath, [path.join(__dirname, 'served-net.js'),...args], { encoding: 'utf8'});
-let r = run(['net', f]);
-assert.deepStrictEqual([r.status, r.stdout], [0, N.canonical(N.net(lot)) + '\n']);
-fs.writeFileSync(f, JSON.stringify(L({ side: 0})));
-r = run(['net', f]);
-assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).reason], [3, '', 'side-bad']);
-r = run(['net', path.join(dir, 'missing.json')]);
-assert.deepStrictEqual([r.status, JSON.parse(r.stderr).reason], [3, 'unreadable']);
+t('the CLI: brush, erratics and cliffs; exit 3 refusals; exit 2 usage', () => {
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-'));
+const run = (a) => spawnSync(process.execPath, [path.join(__dirname, 'scatter-brush.js')].concat(a), { encoding: 'utf8'});
+const f = path.join(dir, 'c.json');
+fs.writeFileSync(f, JSON.stringify(B({ stroke: rect(0, 0, 3, 3)})));
+let r = run(['brush', f]);
+assert.strictEqual(r.status, 0, r.stderr);
+assert.deepStrictEqual(JSON.parse(r.stdout).cells, 16);
+fs.writeFileSync(f, JSON.stringify(E()));
+assert.strictEqual(run(['erratics', f]).status, 0);
+fs.writeFileSync(f, JSON.stringify({ heights: [[0]], threshold: 0}));
+r = run(['cliffs', f]);
+assert.strictEqual(r.status, 3);
+assert.strictEqual(JSON.parse(r.stderr.trim()).law, 'threshold');
 assert.strictEqual(run([]).status, 2);
-assert.strictEqual(run(['net']).status, 2);
+assert.strictEqual(run(['plant', f]).status, 2);
 r = run(['--help']);
-assert.ok(r.status === 0 && r.stdout.includes(N.EDGE));
+assert.ok(r.status === 0 && r.stdout.includes(S.EDGE));
 fs.rmSync(dir, { recursive: true});
 });
 t('in a browser it attaches to window.ForestGifts', () => {
-const src = fs.readFileSync(path.join(__dirname, 'served-net.js'), 'utf8').replace(/^#![^\n]*\n/, '');
+const src = fs.readFileSync(path.join(__dirname, 'scatter-brush.js'), 'utf8').replace(/^#![^\n]*\n/, '');
 const win = {};
 new Function('window', 'module', 'require', src)(win, undefined, undefined);
-assert.strictEqual(typeof win.ForestGifts['served-net'].net, 'function');
+assert.strictEqual(typeof win.ForestGifts['scatter-brush'].brush, 'function');
 });
 
-process.stdout.write('test_served-net: ' + pass + ' passed, ' + fail + ' failed\n');
+process.stdout.write('test_scatter-brush: ' + pass + ' passed, ' + fail + ' failed\n');
 process.exitCode = fail? 1: 0;
 
 Take the whole folder →
 MIT
 JavaScript, zero dependencies, deterministic
-
----
-
-# Sha256 — a Loop MMT gift
-https://loopmmt.com/gifts/sha256/
-[coverage: optional · branch: gifts]
-
-Sync Hash That Matches Your Backend hash ← all gifts
-
-Sha256
-
-A dependency-free, synchronous SHA-256 (hex out) that returns the same 64-char digest as your Node backend's crypto.createHash for the same string — so a browser can mirror a server-side integrity check without turning the verify path async. The load-bearing rule: it hashes the UTF-8 bytes, so multibyte input (names, emoji) stays byte-identical instead of diverging silently.
-
-The honest edge
-
-It's a hash, not an HMAC and not encryption — it proves two inputs match, keeps no secret, and is not a password KDF. A from-scratch port for portability, not a hardened crypto library: where a vetted native lib is available and async is fine, prefer it.
-
-Run it
-
-node sha256.js "a string"
-test_sha256.js (24/24, drift-checked vs node crypto)
-Node, no dependencies
-
-The code — every file that ships
-
-sha256.js 195 lines on GitHub →
-#!/usr/bin/env node
-/* sha256.js — a dependency-free, synchronous SHA-256 (hex out) that is
-byte-identical to your backend's hash for the same string.
-
-WHY THIS EXISTS. The usual browser answer, crypto.subtle.digest, is
-ASYNCHRONOUS — it returns a Promise, so the moment you need a hash inside an
-otherwise-synchronous verify path (parse an envelope, check an integrity
-field, decide tamper/no-tamper), it forces that whole path to go async and
-ripple through everything that calls it. This is a small, pure, sync
-FIPS-180-4 SHA-256 that returns the SAME 64-char hex as Node's
-crypto.createHash('sha256').update(String(x)).digest('hex') — so a browser
-can mirror a Node integrity check without turning the call site async.
-
-THE ONE FIDELITY RULE (the whole reason to trust it). Node hashes the UTF-8
-BYTES of String(input). This encodes with the same UTF-8 byte stream, so the
-digest is identical — including for multibyte characters (accented names,
-emoji, non-Latin scripts). Never hash char codes: multibyte input would
-diverge silently and a tamper check would read a FALSE verdict. The test
-battery carries a multibyte vector precisely to catch that, checked against
-Node's own crypto as the oracle.
-
-Pure function of its input. No dependencies. Same code runs in a browser
-(attach sha256Hex to your namespace) or on Node (this CLI / require()).
-
-USAGE
-node sha256.js "the string to hash" # hash an argument
-echo -n "the string" | node sha256.js # hash stdin (exact bytes, no newline added)
-node sha256.js --help
-
-Released under MIT. Its edge is printed in the README: this is a HASH, not
-an HMAC and not encryption — it proves two inputs match, it does not keep a
-secret and it is not a password-storage KDF.
-*/
-"use strict";
-
-// SHA-256 round constants — FIPS 180-4 §4.2.2 (first 32 bits of the fractional
-// parts of the cube roots of the first 64 primes).
-var K = [
-0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-];
-
-function rotr(x, n) { return (x >>> n) | (x << (32 - n));}
-
-// Encode a JS string to its UTF-8 bytes — the SAME bytes Node's
-//.update(String(s)) hashes. TextEncoder is present in every modern browser and
-// in Node; the manual fallback (surrogate-pair aware) produces the same stream.
-function utf8Bytes(str) {
-if (typeof TextEncoder!== "undefined") {
-return new TextEncoder().encode(str);
-}
-var out = [], i, c, lo;
-for (i = 0; i < str.length; i++) {
-c = str.charCodeAt(i);
-if (c < 0x80) { out.push(c);}
-else if (c < 0x800) { out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));}
-else if (c >= 0xd800 && c <= 0xdbff) { // high surrogate
-lo = str.charCodeAt(++i);
-c = 0x10000 + ((c & 0x3ff) << 10) + (lo & 0x3ff);
-out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
-} else { out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));}
-}
-return out;
-}
-
-function toHex8(x) {
-var h = (x >>> 0).toString(16);
-return "00000000".slice(h.length) + h;
-}
-
-// sha256Hex(input) -> 64-char lowercase hex, byte-identical to Node's
-// crypto.createHash('sha256').update(String(input)).digest('hex').
-function sha256Hex(input) {
-return hexOf(digestWords(utf8Bytes(String(input))));
-}
-
-// sha256Bytes(bytes) -> the 32-byte digest (Uint8Array) of RAW bytes (a Uint8Array or an array of 0..255), byte-identical
-// to Node's crypto.createHash('sha256').update(Buffer.from(bytes)).digest(). For hashing binary input -- a previous
-// digest joined to new bytes, say -- that no JS string can carry (a string is hashed as its UTF-8, so a raw byte >= 0x80
-// cannot round-trip through one). Added S28.0232 (loop21-rebuild: a browser host's synchronous hash chain).
-function sha256Bytes(bytes) {
-var w = digestWords(bytes), out = new Uint8Array(32), i;
-for (i = 0; i < 8; i++) {
-out[i * 4] = (w[i] >>> 24) & 0xff; out[i * 4 + 1] = (w[i] >>> 16) & 0xff;
-out[i * 4 + 2] = (w[i] >>> 8) & 0xff; out[i * 4 + 3] = w[i] & 0xff;
-}
-return out;
-}
-
-function hexOf(w) { return toHex8(w[0]) + toHex8(w[1]) + toHex8(w[2]) + toHex8(w[3]) + toHex8(w[4]) + toHex8(w[5]) + toHex8(w[6]) + toHex8(w[7]);}
-
-// The compression over a byte sequence -> the eight 32-bit words of the digest (FIPS 180-4 §6.2).
-function digestWords(bytes) {
-var len = bytes.length;
-
-// Padding: append 0x80, then 0x00s, then the 64-bit big-endian bit length,
-// rounding up to a multiple of 64 bytes.
-var bitLenHi = Math.floor(len / 0x20000000); // high 32 bits of (len*8)
-var bitLenLo = (len * 8) >>> 0; // low 32 bits of (len*8)
-var withOne = len + 1;
-var padded = (withOne + 8 + 63) & ~63;
-var msg = new Uint8Array(padded);
-var i;
-for (i = 0; i < len; i++) msg[i] = bytes[i];
-msg[len] = 0x80;
-msg[padded - 8] = (bitLenHi >>> 24) & 0xff;
-msg[padded - 7] = (bitLenHi >>> 16) & 0xff;
-msg[padded - 6] = (bitLenHi >>> 8) & 0xff;
-msg[padded - 5] = bitLenHi & 0xff;
-msg[padded - 4] = (bitLenLo >>> 24) & 0xff;
-msg[padded - 3] = (bitLenLo >>> 16) & 0xff;
-msg[padded - 2] = (bitLenLo >>> 8) & 0xff;
-msg[padded - 1] = bitLenLo & 0xff;
-
-var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a,
-h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-
-var w = new Array(64), t, blk;
-for (blk = 0; blk < padded; blk += 64) {
-for (t = 0; t < 16; t++) {
-w[t] = (msg[blk + t * 4] << 24) | (msg[blk + t * 4 + 1] << 16) |
-(msg[blk + t * 4 + 2] << 8) | (msg[blk + t * 4 + 3]);
-}
-for (t = 16; t < 64; t++) {
-var s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
-var s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
-w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
-}
-var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, hh = h7;
-for (t = 0; t < 64; t++) {
-var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-var ch = (e & f) ^ (~e & g);
-var temp1 = (hh + S1 + ch + K[t] + w[t]) >>> 0;
-var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-var maj = (a & b) ^ (a & c) ^ (b & c);
-var temp2 = (S0 + maj) >>> 0;
-hh = g; g = f; f = e; e = (d + temp1) >>> 0;
-d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
-}
-h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + hh) >>> 0;
-}
-
-return [h0, h1, h2, h3, h4, h5, h6, h7];
-}
-
-// Browser: attach to a namespace. Node/require: export. CLI: run below.
-if (typeof window!== "undefined") {
-window.ForestGifts = window.ForestGifts || {};
-window.ForestGifts.sha256Hex = sha256Hex;
-window.ForestGifts.sha256Bytes = sha256Bytes;
-}
-if (typeof module!== "undefined" && module.exports) {
-module.exports = { sha256Hex: sha256Hex, sha256Bytes: sha256Bytes};
-}
-
-// ---- CLI (runs only when invoked directly, never on require) ----------------
-function main(argv) {
-var args = argv.slice(2);
-if (args.indexOf("--help")!== -1 || args.indexOf("-h")!== -1) {
-process.stdout.write(
-"sha256.js — dependency-free sync SHA-256, hex out (byte-identical to Node crypto).\n\n" +
-" node sha256.js \"a string\" hash the argument\n" +
-" echo -n \"a string\" | node sha256.js hash stdin (exact bytes, no newline added)\n" +
-" node sha256.js --help\n\n" +
-"Edge: this is a hash, not an HMAC and not encryption. It proves two inputs\n" +
-"match; it keeps no secret and is not a password KDF.\n"
-);
-return 0;
-}
-if (args.length > 0) {
-process.stdout.write(sha256Hex(args[0]) + "\n");
-return 0;
-}
-// stdin: hash the exact bytes received (no trailing newline added).
-var chunks = [];
-process.stdin.on("data", function (d) { chunks.push(d);});
-process.stdin.on("end", function () {
-var buf = Buffer.concat(chunks);
-// Hash the exact received bytes: decode as UTF-8 back to the string whose
-// UTF-8 bytes are these bytes (round-trips for valid UTF-8 input).
-process.stdout.write(sha256Hex(buf.toString("utf8")) + "\n");
-});
-return 0;
-}
-
-if (typeof require!== "undefined" && require.main === module) {
-process.exitCode = main(process.argv);
-}
-
-test_sha256.js 73 lines on GitHub →
-#!/usr/bin/env node
-/* test_sha256.js — proves sha256Hex is byte-identical to Node's own crypto.
-
-The oracle is Node's crypto.createHash('sha256'): for every vector we compute
-the digest BOTH ways and require they match. That is the honest proof — not
-"it matches a hardcoded string I typed" but "it matches the reference
-implementation for the same bytes", including the multibyte case that is the
-whole point of the fidelity rule. Also checks the two canonical FIPS-180-4
-vectors as fixed anchors, and mutation-bites the core so a no-op test can't
-pass green. Exit 0 = all pass; exit 1 = a failure (loud). stdlib only. */
-"use strict";
-var crypto = require("crypto");
-var sha256Hex = require("./sha256.js").sha256Hex;
-
-var pass = 0, fail = 0;
-function check(name, got, want) {
-if (got === want) { pass++;}
-else { fail++; console.error("FAIL " + name + "\n got: " + got + "\n want: " + want);}
-}
-function nodeHash(s) {
-return crypto.createHash("sha256").update(String(s), "utf8").digest("hex");
-}
-
-// 1. Canonical FIPS-180-4 anchors (fixed, independent of Node).
-check("empty string", sha256Hex(""),
-"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-check("abc", sha256Hex("abc"),
-"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-
-// 2. Drift-check against Node crypto over a vector battery (the real proof).
-var vectors = [
-"",
-"abc",
-"a",
-"The quick brown fox jumps over the lazy dog",
-"The quick brown fox jumps over the lazy dog.", // one-byte change -> avalanche
-"0123456789",
-"x".repeat(55), // one byte under a block boundary
-"x".repeat(56), // padding crosses into a new block
-"x".repeat(63),
-"x".repeat(64), // exact block
-"x".repeat(65),
-"x".repeat(1000), // multi-block
-"café", // multibyte: é is 2 UTF-8 bytes
-"naïve façade Zürich", // several multibyte
-"日本語テスト", // CJK, 3 bytes each
-"🦌", // the deer glyph — 4-byte surrogate pair
-"order:🦌×3 café", // mixed ASCII + multibyte + emoji
-"line1\nline2\ttabbed", // control chars
-];
-for (var i = 0; i < vectors.length; i++) {
-var v = vectors[i];
-var label = v.length > 24? (v.slice(0, 21) + "..."): v;
-check("drift[" + i + "] '" + label + "'", sha256Hex(v), nodeHash(v));
-}
-
-// 3. Determinism — same input twice, same digest.
-check("deterministic", sha256Hex("repeat me"), sha256Hex("repeat me"));
-
-// 4. Non-vacuity / mutation bite: a WRONG expected value MUST be caught.
-// (If the harness were a no-op, this "should fail" case would slip through.)
-var deliberatelyWrong = "0000000000000000000000000000000000000000000000000000000000000000";
-var mutationCaught = (sha256Hex("abc")!== deliberatelyWrong);
-if (mutationCaught) { pass++;}
-else { fail++; console.error("FAIL mutation-bite: core did not distinguish a wrong digest");}
-
-// 5. String coercion parity with Node (numbers, etc. -> String()).
-check("number coercion 42", sha256Hex(42), nodeHash(42));
-check("boolean coercion", sha256Hex(true), nodeHash(true));
-
-console.log("\nsha256: " + pass + " passed, " + fail + " failed" +
-" (" + vectors.length + " drift vectors vs node crypto, incl. multibyte + emoji)");
-process.exit(fail === 0? 0: 1);
-
-test_sha256_bytes.js 34 lines on GitHub →
-#!/usr/bin/env node
-/* test_sha256_bytes.js — the raw-bytes entry point (sha256Bytes, added S28.0232), held to Node's crypto as the oracle.
-Every byte value; every length across the padding boundaries (0..200: 55/56/63/64/119/120 are where SHA-256's padding
-changes shape); seeded random binary; a digest joined to new bytes (the hash-chain use); and sha256Hex unchanged by the
-refactor (it is now sha256Bytes over the UTF-8 of its input). Run: node test_sha256_bytes.js */
-"use strict";
-var crypto = require("crypto");
-var G = require("./sha256.js");
-var pass = 0, fail = 0;
-function eq(name, got, want) { if (got === want) pass++; else { fail++; console.log("FAIL " + name + "\n got " + got + "\n want " + want);}}
-var hex = function (u8) { return Buffer.from(u8).toString("hex");};
-var oracle = function (bytes) { return crypto.createHash("sha256").update(Buffer.from(bytes)).digest("hex");};
-var all = []; for (var b = 0; b < 256; b++) all.push(b);
-eq("all 256 byte values", hex(G.sha256Bytes(Uint8Array.from(all))), oracle(all));
-for (var n = 0; n <= 200; n++) {
-var x = []; for (var i = 0; i < n; i++) x.push((i * 131 + 7) & 0xff);
-eq("length " + n, hex(G.sha256Bytes(Uint8Array.from(x))), oracle(x));
-}
-var s = 0x2545f491;
-for (var k = 0; k < 50; k++) {
-var len = (s >>> 3) % 1000, r = [];
-for (var j = 0; j < len; j++) { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; r.push(s & 0xff);}
-eq("seeded binary " + k, hex(G.sha256Bytes(Uint8Array.from(r))), oracle(r));
-}
-eq("a plain array of 0..255 is accepted as bytes", hex(G.sha256Bytes([0, 255, 128])), oracle([0, 255, 128]));
-var head = G.sha256Bytes(new TextEncoder().encode("genesis")), tick = new TextEncoder().encode('{"t":0}');
-var joined = new Uint8Array(head.length + tick.length); joined.set(head, 0); joined.set(tick, head.length);
-eq("a digest joined to new bytes (a hash chain's step)", hex(G.sha256Bytes(joined)), oracle(joined));
-eq("the digest is 32 bytes", String(G.sha256Bytes([]).length), "32");
-["", "abc", "Zoë 😀 Lúcia", "x".repeat(1000)].forEach(function (str) {
-eq("sha256Hex unchanged: " + JSON.stringify(str).slice(0, 20), G.sha256Hex(str), crypto.createHash("sha256").update(str).digest("hex"));
-});
-console.log("\nsha256 bytes: " + pass + " passed, " + fail + " failed (oracle: node crypto)");
-process.exit(fail === 0? 0: 1);
-
-Take the whole folder →
-MIT
-Node, no dependencies
-
----
-
-# shell-scaffold — a Loop MMT gift
-https://loopmmt.com/gifts/shell-scaffold/
-[coverage: optional · branch: gifts]
-
-Scaffold Interactive Lanes into Shell Records scaffold-shells ← all gifts
-
-shell-scaffold
-
-shell-scaffold folds a recipe-spine's interactive sub-lanes into shell records — reducer bind, served flag, and UX seam. It names the seam; it never writes the UX.
-
-The honest edge
-
-Extracted verbatim from compile_recipe_spine.py::compile_spine and proven byte-identical to the compiler's inline logic on all 9 spines (roundtrip_selfhost.py 9/9, including the compiler's own Schematic). The served page documents the fold; the byte-truth is the Python fold + its passing selftest. A full standalone JS port is a later beat — the fold logic is what the fixed-point gate covers.
-
-Run it
-
-printf '{"spine": {"interactive_functor": {"covenant_spec": "spec.md", "sub_lanes": [{"primitive": "a.click", "covenant_subverb": "input-handling"}]}}, "served": ["input-event-router"]}' | python3 shell_scaffold.py # -> 1 shell (reducer input-event-router, served)
-smoke_test.py runs the in-module selftest: reducer bind + served flag + UX seam + spec carry, zero-lane degenerate, folds-twice-identical
-Python 3 stdlib, no dependencies (pure fold)
-
-The code — every file that ships
-
-shell_scaffold.py 160 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""shell-scaffold -- name each interactive lane's reducer + UX seam, as a standalone gift.
-
-Give it a spec's interactive functor and the set of gift slugs you've shipped,
-and for each interactive sub-lane it names the deterministic reducer gift that
-covers it, flags whether that reducer is served, and emits a UX-seam string that
-says, in plain words, "wire this reducer in -- the reducer is deterministic and
-shipped; the pointer/render/history UX around it is yours." It names the seam;
-it never writes the UX.
-
-printf '{"spine": {...}, "served": [...]}' | python3 shell_scaffold.py
-
-USAGE
-printf '<json>' | python3 shell_scaffold.py (stdin -> stdout)
-python3 shell_scaffold.py --help
-python3 shell_scaffold.py --selftest
-
-INPUT CONTRACT
-One JSON object on stdin whose keys are the fold's keyword arguments:
-spine {"interactive_functor": {"covenant_spec": <s>,
-"sub_lanes": [{"primitive": <id>,
-"covenant_subverb": <subverb>},...]}}
-served [<gift_slug>,...] (the set of slugs you've shipped)
-sublane_reducer optional {<subverb>: <reducer_slug>,...} override; omit
-it to use the built-in default map.
-
-OUTPUT
-A JSON array of shell records, one per interactive sub-lane.
-
-EDGE (printed, honest)
-It NAMES the seam and the reducer -- it does not WRITE the UX, and it does not
-check that the named reducer actually exists or is correct for the lane. The
-reducer binding comes from a fixed subverb->gift map; a lane with an unmapped
-subverb gets a null reducer and a seam that says so. It scaffolds; you build.
-
-PROVENANCE
-The fold body (and its default subverb->reducer map) is extracted verbatim
-from a recipe-compiler's shell-scaffold block. This gift wraps that pure fold
-in a stdin->stdout CLI; the wrapper adds only I/O, so the gift's determinism
-is exactly the fold's.
-
-Zero dependencies (Python 3 stdlib only), offline, deterministic.
-"""
-
-import argparse
-import json
-import sys
-
-# The interactive covenant sub-lane -> shipped reducer gift, carried here as the
-# default so the fold is self-contained; the harness passes the compiler's own
-# SUBLANE_REDUCER to keep a single source of truth (DX: no forked copy in use).
-DEFAULT_SUBLANE_REDUCER = {
-"input-handling": "input-event-router",
-"render-loop": "render-loop-harness",
-"state-mutation": "undo-stack-kernel",
-}
-
-def shell_scaffold(spine, served, sublane_reducer=None):
-"""interactive_functor.sub_lanes -> interactive_shells[] (reducer bind + seam)."""
-reducer_map = DEFAULT_SUBLANE_REDUCER if sublane_reducer is None else sublane_reducer
-shells = []
-for lane in spine.get("interactive_functor", {}).get("sub_lanes", []):
-pid = lane["primitive"]
-subverb = lane.get("covenant_subverb")
-reducer = reducer_map.get(subverb)
-shells.append({
-"primitive": pid,
-"covenant_subverb": subverb,
-"reducer_gift": reducer,
-"reducer_served": reducer in served if reducer else False,
-"ux_seam": f"YOUR JUDGMENT HERE: wire {reducer or '<no reducer gift>'} into the app's "
-f"{subverb} shell -- the reducer is deterministic and shipped; the pointer/render/"
-f"history UX around it is yours.",
-"reducer_spec": spine.get("interactive_functor", {}).get("covenant_spec"),
-})
-return shells
-
-def _die(msg, code=2):
-sys.stderr.write("shell-scaffold: " + msg + "\n")
-sys.exit(code)
-
-def _read_stdin_object():
-"""Read one JSON object from stdin -> a dict of kwargs. Crash-clean on bad
-or empty input: a nonzero exit and a one-line message, never a traceback."""
-data = sys.stdin.read()
-if not data.strip():
-_die("no input on stdin -- pipe a JSON object with keys "
-"spine, served [, sublane_reducer]", 2)
-try:
-obj = json.loads(data)
-except json.JSONDecodeError as e:
-_die("stdin is not valid JSON: %s" % e, 2)
-if not isinstance(obj, dict):
-_die("stdin JSON must be an object mapping kwargs "
-"(spine, served [, sublane_reducer]), got a %s" % type(obj).__name__, 2)
-return obj
-
-def main(argv=None):
-argv = list(sys.argv[1:] if argv is None else argv)
-if "--selftest" in argv:
-return 0 if _selftest() else 1
-
-p = argparse.ArgumentParser(
-prog="shell_scaffold.py", add_help=True,
-description="Name each interactive lane's reducer gift and UX seam. Reads a "
-"JSON object {\"spine\":..., \"served\":[...][, \"sublane_reducer\":{...}]} "
-"from stdin.",
-epilog="example: printf '{\"spine\": {\"interactive_functor\": {\"covenant_spec\": "
-"\"spec.md\", \"sub_lanes\": [{\"primitive\": \"a.click\", \"covenant_subverb\": "
-"\"input-handling\"}]}}, \"served\": [\"input-event-router\"]}' | "
-"python3 shell_scaffold.py")
-p.parse_args(argv)
-
-obj = _read_stdin_object()
-try:
-result = shell_scaffold(**obj)
-except TypeError as e:
-_die("stdin object keys must be the fold's args "
-"(spine, served [, sublane_reducer]): %s" % e, 2)
-except (KeyError, AttributeError) as e:
-_die("malformed input structure: %s" % e, 2)
-sys.stdout.write(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-return 0
-
-def _selftest():
-"""Prove: reducer bind from the closed map, served flag, seam string, spec
-carry; zero-lane app -> []; folds-twice-identical."""
-spine = {"interactive_functor": {
-"covenant_spec": "spec.md",
-"sub_lanes": [
-{"primitive": "a.click", "covenant_subverb": "input-handling"},
-{"primitive": "a.draw", "covenant_subverb": "render-loop"},
-],
-}}
-served = {"input-event-router"}
-out = shell_scaffold(spine, served)
-assert out[0]["reducer_gift"] == "input-event-router" and out[0]["reducer_served"] is True, out
-assert out[1]["reducer_gift"] == "render-loop-harness" and out[1]["reducer_served"] is False, out
-assert out[0]["ux_seam"].startswith("YOUR JUDGMENT HERE"), out
-assert out[0]["reducer_spec"] == "spec.md", out
-# folds-twice-identical
-assert shell_scaffold(spine, served) == out
-# served may arrive as a list (JSON has no sets); membership still resolves
-assert shell_scaffold(spine, ["input-event-router"]) == out
-# zero-lane (identity functor -- the compiler) -> []
-assert shell_scaffold({"interactive_functor": {"sub_lanes": []}}, served) == []
-assert shell_scaffold({}, served) == []
-print("shell-scaffold selftest: reducer bind + served flag + seam + spec; "
-"list-or-set served; zero-lane degenerate -> []; folds-twice-identical.")
-return True
-
-if __name__ == "__main__":
-sys.exit(main())
-
-smoke_test.py 23 lines on GitHub →
-#!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-"""smoke_test.py -- shell-scaffold's shipped smoke check. Runs the in-module --selftest
-battery and exits non-zero on any failure, so a stranger can prove the gift works
-in their tree with one command:
-
-python3 smoke_test.py
-"""
-import os
-import subprocess
-import sys
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-
-def main():
-r = subprocess.run([sys.executable,
-os.path.join(HERE, "shell_scaffold.py"), "--selftest"])
-sys.exit(r.returncode)
-
-if __name__ == "__main__":
-main()
-
-Take the whole folder →
-MIT
-Python 3 stdlib, no dependencies (pure fold)
 
 ---

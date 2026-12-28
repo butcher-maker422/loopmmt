@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'eaten-here follows the walk you give it; it does NOT know where an animal goes, or whether a seed comes up.';
 const HELP = 'eaten-here' + ' ' + VERSION + ' — where a thing that\'s picked up in one place gets put down, when it rides inside something that moves.' + '\n\n  node eaten-here.js at CASE.json\n\nCASE   ' + '{"hours": 2 or [least, usual, most], "lets": [the places it will let go], "meals": [[when, x, y, what], ...], "went": [[when, x, y, place], ...]}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -48,3 +49,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, ride, shadow, left, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['eaten-here'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

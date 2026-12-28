@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'next-number knows five kinds of step, which is enough for most puzzles in a newspaper and not the cruel ones; it does NOT guess, and it does NOT know if a number you put in is wrong.';
 const HELP = 'next-number' + ' ' + VERSION + ' — the next number a person could find in a sudoku as it stands, and only the steps they\'d need to find it.' + '\n\n  node next-number.js at CASE.json\n\nCASE   ' + '{"board": 81 numbers in a string, 0 or . for an empty square, "ask": "next" | "grade"}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -204,3 +205,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, KINDS, teach, tell, grade, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['next-number'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();
