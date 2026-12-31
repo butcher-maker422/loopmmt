@@ -7,7 +7,7 @@ A film in `.mkv` keeps the facts you shelve it by in its first few kilobytes: ho
 `readMatroskaHeader(bytes)` is a pure function of the bytes it is handed. Give it the whole file, or give it windows of one file (its head and its tail), and it walks the EBML tree over exactly those bytes.
 
 ```js
-const { readMatroskaHeader, readFileWindows } = require("./matroska-header.js");
+const { readMatroskaHeader, readFileWindows } = require("./matroska-header.js");   // on a page: window.ForestGifts['matroska-header']
 
 readMatroskaHeader(readFileWindows(require("fs"), "film.mkv"));
 // -> { doc_type: "matroska", duration_ns: 5400000000000, title: "The Lantern Coast",

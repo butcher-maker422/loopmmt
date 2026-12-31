@@ -70,6 +70,7 @@
    game calendar onto days of the year (the tenant does), and does NOT draw.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var EDGE = "sun-table computes the sun's height, bearing, rising, setting and day length for a latitude and a " +
   "365-day year on the lot's mean solar clock and quantizes them to integers; it does NOT know a longitude, a time " +
@@ -431,3 +432,4 @@ if (typeof require !== "undefined" && typeof module !== "undefined" && require.m
   process.exitCode = cli(process.argv.slice(2), function (s) { process.stdout.write(s); },
     function (s) { process.stderr.write(s); });
 }
+})();

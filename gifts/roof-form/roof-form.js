@@ -32,6 +32,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.3';
 const EDGE = 'roof-form works out the shape of a roof over one outline; it does NOT choose the form, place the roof on '
@@ -475,3 +476,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

@@ -13,8 +13,12 @@ const { counted } = require('./how-grown.js');   // in a browser: window.ForestG
 
 const beech = { light: [[0, 5], [60, 100]], water: [[0, 0], [50, 100], [90, 40]] };   // [how much, % of a full year]
 counted(beech, [{ n: 40, had: { light: 12, water: 50 } }]);
-// { counts: 9.6, age: 40, by: { light: 30.4 } }        nine good years' growth in forty, and the shade took the rest
+// { counts: 9.6, age: 40, by: { light: 30.4 }, unknown: 0, unmeasured: {} }        nine good years' growth in forty, and the shade took the rest
 ```
+
+**What you didn't measure, it can't count.** Leave out the water and it goes by the light, says `unmeasured: { water: 40 }`, and
+`counts` is then the most it could be. A year with nothing measured at all isn't good or bad. It goes in `unknown`. (Version 1
+called that a perfect year. Somebody outside the house asked it about a tree nobody had looked at, and told us.)
 
 Then size it with whatever you use for a tree of that kind at 9.6 years.
 

@@ -12,6 +12,7 @@
 // malformed throws MatroskaError. Clusters (the frames) are skipped by their size and never read.
 // Element IDs: RFC 9559 (Matroska), witnessed against ffprobe in test_matroska-header.js.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 class MatroskaError extends Error {
   constructor(message) { super(message); this.name = 'MatroskaError'; }
@@ -271,6 +272,7 @@ function readFileWindows(fs, file) {
 }
 
 if (typeof module !== 'undefined' && module.exports) module.exports = { readMatroskaHeader, readFileWindows, MatroskaError, HEAD_BYTES, TAIL_BYTES };
+else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['matroska-header'] = { readMatroskaHeader, MatroskaError, HEAD_BYTES, TAIL_BYTES }; }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
   const fs = require('fs'); const file = process.argv[2];
   const usage = 'usage: node matroska-header.js FILE.mkv   (prints the header facts as JSON; reads the first 4 MiB and the last 1 MiB)\n';
@@ -279,3 +281,4 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
   try { process.stdout.write(JSON.stringify(readMatroskaHeader(readFileWindows(fs, file)), null, 2) + '\n'); }
   catch (e) { process.stderr.write(`${e.name}: ${e.message}\n`); process.exit(e instanceof MatroskaError ? 3 : 1); }
 }
+})();

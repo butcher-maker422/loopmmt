@@ -75,6 +75,7 @@
    comments, and does not process escapes inside quotes. An honest, pinnable parse.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ---- the pure core ------------------------------------------------ */
 
@@ -237,3 +238,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   main(process.argv).then(function (code) { process.exitCode = code; });
 }
+})();

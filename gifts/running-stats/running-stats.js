@@ -45,6 +45,7 @@
  * browser with no require (attaches `runningStats` to window.ForestGifts). MIT.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /**
  * Fold a JSONL numeric stream into a running-statistics record.
@@ -191,3 +192,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

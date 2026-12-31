@@ -36,6 +36,7 @@
 
    MIT License. No dependencies. No network, no randomness, no clock. */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const PRINTED_EDGE = 'flow-route says where still water comes to rest on a grid of heights and which transfers took it '
   + 'there; it does not model how fast water moves, rain rates, soaking into the ground, evaporation or ice, and its '
@@ -1013,8 +1014,8 @@ function main(argv) {
   const fs = require('fs');
   if (argv[0] === '--selftest') return selftest();
   if (argv.length !== 2 || !['settle', 'trace', 'reading'].includes(argv[0])) {
-    process.stderr.write('usage: node flow-route.js settle|trace|reading CASE.json · node flow-route.js --selftest\n');
-    return 2;
+    const asked = argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h'); (asked ? process.stdout : process.stderr).write('usage: node flow-route.js settle|trace|reading CASE.json · node flow-route.js --selftest\n');
+    return asked ? 0 : 2;
   }
   try {
     let text;
@@ -1045,3 +1046,4 @@ if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['flow-route'] = api; }
 // exitCode, never process.exit(): exit() ends node before a piped stdout drains (lattice D9)
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+})();

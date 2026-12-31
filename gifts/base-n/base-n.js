@@ -63,6 +63,7 @@
 */
 
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // The one canonical alphabet: index i is the digit of value i. 0-9 then a-z.
 // Bases 2..36 use the first `base` characters of this string.
@@ -289,3 +290,4 @@ if (typeof window !== "undefined") {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

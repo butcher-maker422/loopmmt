@@ -24,6 +24,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'rule-body decides a board application from an ordinance and a reading it is given; it does NOT measure a '
@@ -427,3 +428,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'rule-body');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

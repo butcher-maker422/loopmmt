@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_where-to-fence.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./where-to-fence.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok    ' + s); } catch (e) { bad++; console.log('FAIL  ' + s + '\n      ' + String(e.message).slice(0, 300)); } };
+
+const BED = [[1, 1, 8, 9], [1, 2, 8, 8], [1, 1, 3, 3]], spot = (p) => [p.r0, p.c0, p.r1, p.c1];
+t('the first line goes where the two sides are least alike', () => { const g = G.fence({ grid: BED, pieces: 2 }); assert.deepStrictEqual(g.pieces.map(spot), [[0, 0, 3, 2], [0, 2, 3, 4]]); const { took, ...cut } = g.cuts[0]; assert.deepStrictEqual(cut, { before: 'column', at: 2, from: 0, to: 3 }); assert(took > 0.6); });
+t('and the next where that leaves the most to be had', () => { const g = G.fence({ grid: BED, pieces: 3 }); assert.deepStrictEqual(g.pieces.map(spot), [[0, 0, 3, 2], [0, 2, 2, 4], [2, 2, 3, 4]]); near(g.pieces[1].mean, 8.25); near(g.pieces[2].spread, 0); assert(g.left < 0.02); });
+t('what the lines took and what\'s left come to all of it', () => { for (const n of [1, 2, 3, 5, 12]) { const g = G.fence({ grid: BED, pieces: n }); near(g.cuts.reduce((s, x) => s + x.took, 0) + g.left, 1); } });
+t('every square\'s in one piece and only one', () => { const g = G.fence({ grid: BED, pieces: 6 }), hit = BED.map((L) => L.map(() => 0)); for (const p of g.pieces) for (let r = p.r0; r < p.r1; r++) for (let c = p.c0; c < p.c1; c++) hit[r][c]++; assert(hit.flat().every((x) => x === 1)); });
+t('ground that\'s all the same is left whole, however many you ask for', () => { const g = G.fence({ grid: [[7, 7], [7, 7]], pieces: 4 }); assert.deepStrictEqual([g.pieces.map(spot), g.cuts, g.left], [[[0, 0, 2, 2]], [], 0]); });
+t('it stops when there\'s nothing left to part', () => { const g = G.fence({ grid: [[0, 0, 5, 5]], pieces: 9 }); assert.strictEqual(g.pieces.length, 2); assert.strictEqual(g.left, 0); });
+t('no piece is thinner than you said, either way', () => { const L = [9, 0, 0, 0, 0, 0]; assert.strictEqual(G.fence({ grid: [L], pieces: 2 }).cuts[0].at, 1); assert.deepStrictEqual(G.fence({ grid: [L, L], pieces: 2, least: 2 }).cuts.map((x) => [x.before, x.at]), [['column', 2]]); assert.strictEqual(G.fence({ grid: L.map((v) => [v, v]), pieces: 2, least: 2 }).cuts[0].at, 2); assert.strictEqual(G.fence({ grid: [L], pieces: 2, least: 2 }).cuts.length, 1); });
+t('a square nobody measured is in a piece and doesn\'t count', () => { const g = G.fence({ grid: [[1, null, 9], [1, null, 9]], pieces: 2 }); assert.deepStrictEqual(g.pieces.map((p) => p.mean), [1, 9]); assert.strictEqual(g.left, 0); });
+t('ties go to a line across, and the first one', () => { assert.deepStrictEqual(G.fence({ grid: [[0, 1], [1, 2]], pieces: 2 }).cuts.map((x) => [x.before, x.at]), [['row', 1]]); assert.strictEqual(G.fence({ grid: [[5, 0, 0, 5]], pieces: 2 }).cuts[0].at, 1); });
+t('a checkerboard looks like nothing to it, as the edge says', () => { assert.strictEqual(G.fence({ grid: [[0, 1], [1, 0]], pieces: 4 }).cuts.length, 0); });
+t('high ground comes out the same as low', () => { const up = BED.map((L) => L.map((v) => v + 1e6)); assert.deepStrictEqual(G.fence({ grid: up, pieces: 4 }).pieces.map(spot), G.fence({ grid: BED, pieces: 4 }).pieces.map(spot)); });
+t('a field of 200 by 200 is quick, and yours isn\'t touched', () => { const grid = Array.from({ length: 200 }, (_, r) => Array.from({ length: 200 }, (_, c) => Math.sin(r / 17) * 5 + Math.cos(c / 23) * 4)), was = JSON.stringify(grid), t0 = Date.now(), g = G.fence({ grid, pieces: 40, least: 5 }); assert(Date.now() - t0 < 3000); assert.strictEqual(g.pieces.length, 40); assert.strictEqual(JSON.stringify(grid), was); });
+t('every law', () => { for (const [x, law] of [[null, 'case'], [{ pieces: 2 }, 'grid'], [{ grid: [], pieces: 2 }, 'grid'], [{ grid: [[]], pieces: 2 }, 'grid'], [{ grid: [[1], [1, 2]], pieces: 2 }, 'grid'], [{ grid: [['1']], pieces: 2 }, 'grid'], [{ grid: [[null]], pieces: 2 }, 'grid'], [{ grid: [[1]] }, 'pieces'], [{ grid: [[1]], pieces: 0 }, 'pieces'], [{ grid: [[1]], pieces: 1.5 }, 'pieces'], [{ grid: [[1]], pieces: 1, least: 0 }, 'least']]) assert.strictEqual(G.at(x).law, law); });
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'where-to-fence')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'where-to-fence.js'), ...a], { encoding: 'utf8' });
+  const good = {"grid": [[1, 1, 8, 9], [1, 2, 8, 8], [1, 1, 3, 3]], "pieces": 3}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+  fs.writeFileSync(f, '{"grid": [[1, 2], [3]], "pieces": 2}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'grid']);
+  fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'where-to-fence.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['where-to-fence'].fence, typeof G.fence); });
+console.log(bad ? bad + ' failed' : 'where-to-fence: all hold'); process.exit(bad ? 1 : 0);

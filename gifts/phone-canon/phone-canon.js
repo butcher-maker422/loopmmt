@@ -20,6 +20,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file read or written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.1';
 const EDGE = 'phone-canon writes a phone number in one exact form (E.164) and shows a US number as (207) 555-0134; ' +
@@ -346,3 +347,4 @@ if (typeof module !== 'undefined' && module && module.exports) {
   window.ForestGifts = window.ForestGifts || {};
   window.ForestGifts['phone-canon'] = API;
 }
+})();

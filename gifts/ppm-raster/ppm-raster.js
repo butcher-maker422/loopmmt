@@ -39,6 +39,7 @@
  *   in Node or the browser (the core is pure over plain arrays).
  */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var MAXDIM = 8192;
 
@@ -223,3 +224,4 @@ if (typeof module !== 'undefined' && module.exports) {
 if (typeof require !== 'undefined' && require.main === module) {
   main();
 }
+})();

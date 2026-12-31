@@ -78,6 +78,7 @@
    tool for the common "pull this out / walk this stream" case, not a jq replacement.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ==================================================================
    THE PARSER — filter string -> a list of STEP objects.
@@ -490,3 +491,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

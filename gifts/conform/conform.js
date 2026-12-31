@@ -31,6 +31,7 @@
  */
 
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var CEILING =
   'conform proves STRUCTURE, not TRUTH: a clean pass means every record has the ' +
@@ -174,7 +175,7 @@ function main(argv) {
   var fs = require('fs');
   var args = argv.slice(2);
   if (args.indexOf('--help') !== -1 || args.length === 0) {
-    process.stderr.write(
+    (args.length ? process.stdout : process.stderr).write(
       'conform — assert JSONL records match a declared schema (structural, fail-first).\n\n' +
       'usage:\n' +
       '  node conform.js --schema schema.json data.jsonl   # exit 0 clean, 1 on first bad record\n' +
@@ -299,3 +300,4 @@ function selftest() {
 if (typeof require !== 'undefined' && require.main === module) {
   process.exitCode = main(process.argv);   // exitCode, never exit(): a pipe drains first (owed gift-cli-exit-cuts-piped-output)
 }
+})();

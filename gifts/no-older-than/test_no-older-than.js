@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_no-older-than.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./no-older-than.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok    ' + s); } catch (e) { bad++; console.log('FAIL  ' + s + '\n      ' + String(e.message).slice(0, 300)); } };
+
+const BARN = { 'cut nails': { from: 1800, to: 1890 }, 'barbed wire': { from: 1874 }, 'Phillips screws': { from: 1936 } }, W = (clues) => G.when({ clues });
+t('when everything agrees it\'s from the last thing to come to the first thing to go', () => { const g = W({ 'cut nails': BARN['cut nails'], 'barbed wire': BARN['barbed wire'] }); assert.strictEqual(g.agree, true); assert.deepStrictEqual([g.stories[0].from, g.stories[0].to], [1874, 1890]); });
+t('it says which clue holds each end, and what it\'d be without it', () => { const s = W({ nails: { from: 1800, to: 1890 }, wire: { from: 1874 }, glass: { from: 1840, to: 1910 } }).stories[0]; assert.deepStrictEqual(s.by, { from: ['wire'], to: ['nails'] }); assert.deepStrictEqual(s.without, { from: 1840, to: 1910 }); });
+t('two clues holding one end are both named, and it takes both away', () => { const s = W({ a: { from: 5, to: 9 }, b: { from: 5, to: 20 }, c: { from: 1, to: 9 } }).stories[0]; assert.deepStrictEqual([s.by.from, s.by.to, s.without], [['a', 'b'], ['a', 'c'], { from: 1, to: 20 }]); });
+t('clues that can\'t both be right make two stories: mended since, or made of old parts', () => { const g = W(BARN); assert.strictEqual(g.agree, false); assert.deepStrictEqual(g.stories.map((s) => [s.from, s.to, s.older, s.newer]), [[1874, 1890, [], ['Phillips screws']], [1936, null, ['cut nails'], []]]); });
+t('the story more of it fits is first, whichever\'s older', () => { const g = W({ old: { from: 1, to: 2 }, a: { from: 5, to: 9 }, b: { from: 6, to: 8 } }); assert.deepStrictEqual(g.stories.map((s) => s.fits.length), [2, 1]); assert.deepStrictEqual(g.stories[0].older, ['old']); });
+t('something still made, or as old as anybody knows, leaves that end open', () => { const s = W({ a: {}, b: { from: null, to: undefined } }).stories[0]; assert.deepStrictEqual([s.from, s.to, s.by, s.fits], [null, null, { from: [], to: [] }, ['a', 'b']]); });
+t('the last year of one and the first of another is enough', () => { const g = W({ a: { to: 1890 }, b: { from: 1890 } }); assert.deepStrictEqual([g.agree, g.stories[0].from, g.stories[0].to], [true, 1890, 1890]); });
+t('three in a row that only meet their neighbors is two stories, and the middle\'s in both', () => { const g = W({ a: { from: 0, to: 4 }, b: { from: 3, to: 8 }, c: { from: 7, to: 9 } }); assert.deepStrictEqual(g.stories.map((s) => s.fits), [['a', 'b'], ['b', 'c']]); });
+t('one clue\'s a story by itself', () => { assert.deepStrictEqual(W({ stamp: { from: 1963 } }).stories, [{ from: 1963, to: null, fits: ['stamp'], by: { from: ['stamp'], to: [] }, without: { from: null, to: null }, older: [], newer: [] }]); });
+t('it needn\'t be years, and it needn\'t be after nobody', () => { const s = W({ ice: { from: -17000.5, to: -13000 }, sea: { from: -15000 } }).stories[0]; assert.deepStrictEqual([s.from, s.to], [-15000, -13000]); });
+t('the order you give them in only changes the order they\'re named', () => { const back = Object.fromEntries(Object.entries(BARN).reverse()), pin = (g) => g.stories.map((s) => [s.from, s.to]); assert.deepStrictEqual(pin(W(BARN)), pin(W(back))); });
+t('yours isn\'t touched, and a clue called constructor is only a clue', () => { const c = { clues: { constructor: { from: 1 }, b: { to: 0 } } }, was = JSON.stringify(c); assert.deepStrictEqual(G.when(c).stories.map((s) => s.fits), [['b'], ['constructor']]); assert.strictEqual(JSON.stringify(c), was); });
+t('every law', () => { for (const [x, law] of [[null, 'case'], [[], 'case'], [{}, 'clues'], [{ clues: {} }, 'clues'], [{ clues: { a: 5 } }, 'clue'], [{ clues: { a: { from: '1800' } } }, 'clue'], [{ clues: { a: { from: NaN } } }, 'clue'], [{ clues: { a: { form: 1800 } } }, 'clue'], [{ clues: { a: { from: 2, to: 1 } } }, 'backwards']]) assert.strictEqual(G.at(x).law, law); });
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'no-older-than')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'no-older-than.js'), ...a], { encoding: 'utf8' });
+  const good = {"clues": {"cut nails": {"from": 1800, "to": 1890}, "barbed wire": {"from": 1874}, "Phillips screws": {"from": 1936}}}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+  fs.writeFileSync(f, '{"clues": {"cut nails": {"from": 1890, "to": 1800}}}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'backwards']);
+  fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'no-older-than.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['no-older-than'].when, typeof G.when); });
+console.log(bad ? bad + ' failed' : 'no-older-than: all hold'); process.exit(bad ? 1 : 0);

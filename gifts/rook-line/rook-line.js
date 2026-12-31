@@ -24,6 +24,7 @@ USAGE (the Python's)
 MIT License. No dependencies, no network, no randomness, no clock.
 */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const PRINTED_EDGE = 'rook-line gives the cells of one straight line between two cell centres, stepping only along rows '
@@ -201,3 +202,4 @@ if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['rook-line'] = api; }
 // exitCode, never process.exit(): exit() ends node before a piped stdout drains (lattice D9)
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+})();

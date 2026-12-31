@@ -28,6 +28,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.2';
 const EDGE = 'intent-layer keeps what a player has drawn but not built; it does NOT build, delete or move a block, read '
@@ -408,3 +409,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

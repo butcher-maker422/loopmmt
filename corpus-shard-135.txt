@@ -1,0 +1,921 @@
+# Loop MMT — corpus shard 135/146
+
+> Bundle 135 of 146 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+
+Nodes in this shard: 3 (/gifts/timesheet/, /gifts/too-few/, /gifts/topk-fold/)
+
+---
+
+# Timesheet: Working-hours estimate from git history — a Loop MMT gift
+https://loopmmt.com/gifts/timesheet/
+[coverage: optional · branch: gifts]
+
+How Many Hours Did That Actually Take? fold ← all gifts
+
+Timesheet
+
+Working-hours estimate from git history
+
+Pipe a git log in, get an honest effort estimate out. worked(day) = sum over consecutive commits of min(gap, break-gap) — the day's span minus every gap longer than a break threshold. Floor-biased so it under-counts rather than inflates, deterministic (same input → byte-identical report), and zero-dependency: it folds a piped stdin stream, so it needs no git subprocess and no repo.
+
+The honest edge
+
+Commit timestamps BOUND work, they do not MEASURE it — a floor-biased model output (⊢), never a measured truth (⊨). It under-counts on purpose (isolated commit = 0, invisible thinking = 0). NOT a timeclock: do not bill a client to the minute or adjudicate hours with it. The --break-gap assumption is printed in every report.
+
+Run it
+
+git log --format='%H %at %s' | node timesheet.js
+test_timesheet.js (20/20, hand-computed arithmetic oracle + overnight-gap floor-bias tripwire)
+Node, no dependencies
+
+How far it's been tried
+
+In use
+
+It passes 20 tests of its own. The person who wrote it wrote those too.
+
+Its answers were held against 46 kept outside it.
+
+Nobody's tried it on every small case yet, so take what it says as well tested and not as proved.
+
+One of our own programs uses it.
+
+What's been found wrong with it
+
+29 December 2026. Handed a file or an option it has no use for, it passed over it and said all's well. It says so now, and stops.
+
+The code — every file that ships
+
+timesheet.js 238 lines on GitHub →
+#!/usr/bin/env node
+/*
+* timesheet — a floor-biased time-worked report folded from git commit timestamps.
+* MIT · zero-dependency · standalone gift stripped from Loop MMT's The Timesheet.
+*
+* THE PRINTED EDGE (read before trusting a number):
+* Commit timestamps BOUND work; they do NOT MEASURE it. "Hours worked" here is a
+* MODEL OUTPUT, not a measured truth:
+* worked(day) = Σ over consecutive commits of min(gap, breakGap)
+* i.e. day-span minus every inter-commit gap longer than the break threshold.
+* It is FLOOR-BIASED on purpose: a gap over the threshold counts as a break worth
+* zero, and an isolated commit contributes zero span — so it UNDER-counts real time
+* rather than inflating it. It is a derivation (⊢), never a measured truth (⊨). It
+* is NOT a timeclock: do not bill a client to the minute or adjudicate hours with it.
+* The one judgment call, --break-gap (default 30 min), is printed in every report so
+* the number always carries its own assumption.
+*
+* USAGE:
+* git log --format='%H %at %s' | node timesheet.js
+* git log --format='%H %at %s' | node timesheet.js --break-gap 45 --tz America/New_York
+* node timesheet.js --help
+*
+* INPUT: one commit per line on stdin: "<sha> <author-epoch-seconds> <subject...>".
+* %at is the AUTHOR epoch (integer seconds, timezone-independent). committer-date
+* (%ct) works too but author-date is the conventional "when the work happened".
+*
+* DETERMINISM: the output is a pure function of (input lines, --break-gap, --tz). No
+* wall-clock is read; the report stamps the commit range, not a generation time — so
+* the same input always produces byte-identical output.
+*/
+'use strict';
+(() => { // walled off, so two Gifts on one page don't meet
+
+const SEC = 1000; // this file works in SECONDS throughout; epochs are integer seconds.
+const DEFAULT_BREAK_GAP_MIN = 30;
+const DEFAULT_TZ = 'UTC';
+
+// ---- core fold (the whole gift; pure, exported for require) --------------------
+function computeTimesheet(commits, opts) {
+// commits: [{ sha, epoch (int seconds), subject}]
+// opts: { breakGapMin, tz}
+const breakGap = (opts.breakGapMin!= null? opts.breakGapMin: DEFAULT_BREAK_GAP_MIN) * 60; // seconds
+const tz = opts.tz || DEFAULT_TZ;
+
+// sort by epoch ascending (stable, deterministic)
+const cs = commits.slice().sort((a, b) => a.epoch - b.epoch || (a.sha < b.sha? -1: a.sha > b.sha? 1: 0));
+
+// bucket by calendar day IN the report timezone
+const byDay = new Map();
+for (const c of cs) {
+const day = dayKey(c.epoch, tz);
+if (!byDay.has(day)) byDay.set(day, []);
+byDay.get(day).push(c);
+}
+
+const days = [];
+for (const day of Array.from(byDay.keys()).sort()) {
+const dcs = byDay.get(day); // already epoch-ascending (built from sorted cs)
+let worked = 0, brk = 0, runs = 1;
+for (let i = 0; i + 1 < dcs.length; i++) {
+const gap = dcs[i + 1].epoch - dcs[i].epoch;
+if (gap > breakGap) { brk += gap; runs += 1;}
+else { worked += gap;}
+}
+days.push({
+date: day,
+startEpoch: dcs[0].epoch,
+endEpoch: dcs[dcs.length - 1].epoch,
+worked, breakTime: brk, runs, nCommits: dcs.length,
+});
+}
+
+const totalWorked = days.reduce((s, d) => s + d.worked, 0);
+const totalCommits = days.reduce((s, d) => s + d.nCommits, 0);
+
+return {
+days,
+totalWorked, // seconds
+totalCommits,
+nDays: days.length,
+breakGapMin: breakGap / 60,
+tz,
+firstSha: cs.length? cs[0].sha: null,
+lastSha: cs.length? cs[cs.length - 1].sha: null,
+byWeek: rollup(days, weekKey),
+byMonth: rollup(days, d => d.date.slice(0, 7)),
+};
+}
+
+function rollup(days, keyfn) {
+const buckets = new Map();
+const order = [];
+for (const d of days) {
+const k = keyfn(d);
+if (!buckets.has(k)) { buckets.set(k, { label: k, worked: 0, nCommits: 0, nDays: 0}); order.push(k);}
+const b = buckets.get(k);
+b.worked += d.worked; b.nCommits += d.nCommits; b.nDays += 1;
+}
+return order.map(k => buckets.get(k));
+}
+
+// ---- timezone-aware day + ISO-week keys, stdlib Intl only (no deps) -------------
+function dayKey(epochSec, tz) {
+// Format the epoch in the target tz as YYYY-MM-DD, deterministically.
+const d = new Date(epochSec * SEC);
+const parts = new Intl.DateTimeFormat('en-CA', {
+timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+}).formatToParts(d);
+const g = t => parts.find(p => p.type === t).value;
+return `${g('year')}-${g('month')}-${g('day')}`;
+}
+
+function weekKey(dayRec) {
+// ISO week from the day's YYYY-MM-DD (tz already applied when the day was bucketed).
+const [y, m, dd] = dayRec.date.split('-').map(Number);
+const dt = new Date(Date.UTC(y, m - 1, dd));
+const dayNum = (dt.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+dt.setUTCDate(dt.getUTCDate() - dayNum + 3); // Thursday of this week
+const firstThu = new Date(Date.UTC(dt.getUTCFullYear(), 0, 4));
+const week = 1 + Math.round(((dt - firstThu) / (7 * 24 * 3600 * SEC)));
+return `${dt.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
+}
+
+// ---- render (plain text, deterministic) ----------------------------------------
+function fmtHM(sec) {
+const t = Math.floor(sec);
+const h = Math.floor(t / 3600);
+const m = Math.floor((t % 3600) / 60);
+return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+function hours(sec) { return Math.round((sec / 3600) * 100) / 100;}
+function grp(n) { return typeof n === 'number' && Number.isInteger(n)? n.toLocaleString('en-US'): String(n);}
+
+function render(ts) {
+if (ts.nDays === 0) return 'Work Timesheet\n\nNo commits in input.\n';
+const L = [];
+L.push('Work Timesheet');
+L.push('');
+L.push(`Span: ${ts.days[0].date}.. ${ts.days[ts.nDays - 1].date} · Days worked: ${grp(ts.nDays)} · Commits: ${grp(ts.totalCommits)}`);
+L.push(`Total time (model): ${fmtHM(ts.totalWorked)} (${hours(ts.totalWorked)} h)`);
+L.push(`Timezone: ${ts.tz} · Break threshold: ${ts.breakGapMin} min · Range: ${ts.firstSha}..${ts.lastSha}`);
+L.push('');
+L.push('What this measures: time bracketed by commits, not time at the keyboard.');
+L.push('worked = day-span − every gap longer than the break threshold. Floor-biased:');
+L.push('it under-counts (isolated commit = 0, invisible thinking = 0), never inflates.');
+L.push('A derivation (⊢), not a truth (⊨). Not a timeclock.');
+L.push('');
+L.push('By month');
+for (const b of ts.byMonth) L.push(` ${b.label} · ${fmtHM(b.worked)} · ${grp(b.nDays)} day(s) · ${grp(b.nCommits)} commit(s)`);
+L.push('');
+L.push('By week');
+for (const b of ts.byWeek) L.push(` ${b.label} · ${fmtHM(b.worked)} · ${grp(b.nDays)} day(s) · ${grp(b.nCommits)} commit(s)`);
+L.push('');
+L.push('By day');
+for (const d of ts.days) L.push(` ${d.date} · ${fmtHM(d.worked)} · ${grp(d.nCommits)} commit(s) · ${d.runs} run(s)`);
+L.push('');
+return L.join('\n') + '\n';
+}
+
+// ---- parse stdin lines ----------------------------------------------------------
+function parseLines(text) {
+const commits = [];
+for (const raw of text.split('\n')) {
+const line = raw.trim();
+if (!line) continue;
+const m = line.match(/^(\S+)\s+(\d+)\s?(.*)$/);
+if (!m) continue;
+commits.push({ sha: m[1], epoch: parseInt(m[2], 10), subject: m[3] || ''});
+}
+return commits;
+}
+
+// ---- CLI ------------------------------------------------------------------------
+function parseArgs(argv) {
+const o = { breakGapMin: DEFAULT_BREAK_GAP_MIN, tz: DEFAULT_TZ, help: false};
+for (let i = 0; i < argv.length; i++) {
+const a = argv[i];
+if (a === '--help' || a === '-h') o.help = true;
+else if (a === '--break-gap') o.breakGapMin = parseInt(argv[++i], 10);
+else if (a === '--tz') o.tz = argv[++i];
+}
+return o;
+}
+
+const HELP = `timesheet — floor-biased time-worked report from git commit timestamps (MIT, zero-dep)
+
+git log --format='%H %at %s' | node timesheet.js [--break-gap MIN] [--tz ZONE]
+
+--break-gap MIN gap over MIN minutes counts as a break worth zero (default 30)
+--tz ZONE IANA timezone for day bucketing (default UTC)
+--help this text
+
+EDGE: commit timestamps BOUND work, they do not MEASURE it. This is a floor-biased
+model output (⊢), never a measured truth (⊨) — it under-counts on purpose. Not a
+timeclock; do not bill or adjudicate hours with it. The --break-gap assumption is
+printed in every report.
+`;
+
+function main() {
+const opts = parseArgs(process.argv.slice(2));
+if (opts.help) { process.stdout.write(HELP); return;}
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', d => { input += d;});
+process.stdin.on('end', () => {
+const commits = parseLines(input);
+const ts = computeTimesheet(commits, opts);
+process.stdout.write(render(ts));
+});
+}
+
+if (typeof window!== 'undefined') {
+window.LoopGifts = window.LoopGifts || {};
+window.LoopGifts.timesheet = { computeTimesheet, render, parseLines};
+}
+if (typeof module!== 'undefined' && module.exports) {
+module.exports = { computeTimesheet, render, parseLines, fmtHM, weekKey, dayKey};
+}
+/* >>> gift-block stray-arg · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* stray-arg: the first thing on a command line that nobody asked for, or null when it's all accounted for. alone: the
+options that stand by themselves. withValue: the ones that take the next word. most: how many plain words it can use
+(a file's name, a message). A command that passes over what it doesn't know carries on without it and says all's
+well: a dozen of these Gifts did, handed a file they had no use for (29 December 2026).
+Joins: every-way-in, the Gift that finds this out. */
+function strayArg(args, alone, withValue, most) {
+for (var i = 0, words = 0; i < args.length; i++) {
+var a = args[i];
+if (alone.indexOf(a)!== -1) continue;
+if (withValue.indexOf(a)!== -1) { if (++i >= args.length) return a + " with nothing after it"; continue;}
+if (/^--?[A-Za-z]/.test(a) || ++words > most) return a;
+}
+return null;
+}
+/* <<< gift-block stray-arg <<< */
+if (typeof require!== 'undefined' && require.main === module) {
+var stray = strayArg(process.argv.slice(2), ['--help', '-h'], ['--break-gap', '--tz'], 0); if (stray!== null) { process.stderr.write('timesheet: no use for ' + stray + '. --help says what it takes.\n'); process.exitCode = 2;} else main();
+}
+})();
+
+test_timesheet.js 109 lines on GitHub →
+#!/usr/bin/env node
+/*
+* test_timesheet — drift-check battery for the timesheet gift.
+* MIT · zero-dependency · stdlib-only.
+*
+* THE ORACLE RULE: the oracle here is HAND-COMPUTED ARITHMETIC. The model
+* worked(day) = Σ min(gap, breakGap) over consecutive commits
+* is simple enough that a human computes the expected number independently of the
+* implementation — a stronger out-of-band oracle than a second code path. Each
+* fixture below carries its hand-computed expected value and the arithmetic.
+*/
+'use strict';
+const { computeTimesheet} = require('./timesheet.js');
+
+let pass = 0, fail = 0;
+function eq(got, want, msg) {
+if (got === want) { pass++;}
+else { fail++; console.error(`FAIL: ${msg}\n got: ${got}\n want: ${want}`);}
+}
+function ok(cond, msg) { if (cond) pass++; else { fail++; console.error(`FAIL: ${msg}`);}}
+
+// helper: build commits at given UTC times on one day (2026-01-05, a Monday)
+const BASE = Math.floor(Date.UTC(2026, 0, 5, 0, 0, 0) / 1000); // 2026-01-05 00:00:00Z
+const at = (hh, mm) => BASE + hh * 3600 + mm * 60;
+const C = (n, epoch) => ({ sha: `sha${n}`.padEnd(7, '0'), epoch, subject: `commit ${n}`});
+
+// ---- 1. Fixed model anchors (hand-computed) -----------------------------------
+// Two commits 10 min apart, same day. gap=600s <= break(1800s) -> worked=600.
+{
+const ts = computeTimesheet([C(1, at(9, 0)), C(2, at(9, 10))], { breakGapMin: 30, tz: 'UTC'});
+eq(ts.totalWorked, 600, 'anchor A: two commits 10min apart -> worked=600s');
+eq(ts.nDays, 1, 'anchor A: one day');
+eq(ts.totalCommits, 2, 'anchor A: two commits');
+}
+// Two commits 90 min apart with break-gap 30. gap=5400s > 1800 -> break, worked=0.
+{
+const ts = computeTimesheet([C(1, at(9, 0)), C(2, at(10, 30))], { breakGapMin: 30, tz: 'UTC'});
+eq(ts.totalWorked, 0, 'anchor B: 90min gap > 30min break -> worked=0 (clamped)');
+}
+// A lone commit in a day -> worked=0 (no neighbor).
+{
+const ts = computeTimesheet([C(1, at(14, 0))], { breakGapMin: 30, tz: 'UTC'});
+eq(ts.totalWorked, 0, 'anchor C: isolated commit -> worked=0');
+eq(ts.nDays, 1, 'anchor C: still one day recorded');
+}
+// Three commits: 9:00, 9:20, 9:35 (gaps 20m, 15m; both <=30) -> worked=35m=2100s.
+{
+const ts = computeTimesheet([C(1, at(9, 0)), C(2, at(9, 20)), C(3, at(9, 35))], { breakGapMin: 30, tz: 'UTC'});
+eq(ts.totalWorked, 2100, 'anchor D: 20m+15m consecutive -> worked=2100s');
+eq(ts.days[0].runs, 1, 'anchor D: one run (no break)');
+}
+
+// ---- 2. Floor-bias tripwire (the known-bad vector) ----------------------------
+// A day with an overnight-shaped 3h gap in the middle. Naive first-to-last span
+// would count the whole ~3h20m as work; the model must clamp the 3h gap to a break.
+// Commits: 9:00, 9:10 (gap 10m -> worked 600), 12:15 (gap 3h05m=11100s > 1800 ->
+// BREAK, worked +0), 12:25 (gap 10m -> worked +600). Hand-computed worked = 1200s.
+// Naive span = 12:25 - 9:00 = 3h25m = 12300s. The gap between them is the test.
+{
+const ts = computeTimesheet(
+[C(1, at(9, 0)), C(2, at(9, 10)), C(3, at(12, 15)), C(4, at(12, 25))],
+{ breakGapMin: 30, tz: 'UTC'});
+eq(ts.totalWorked, 1200, 'TRIPWIRE: floor-biased worked=1200s (not the 12300s naive span)');
+ok(ts.totalWorked < 12300, 'TRIPWIRE: model under-counts the naive first-to-last span');
+eq(ts.days[0].runs, 2, 'TRIPWIRE: the 3h gap splits the day into 2 runs');
+}
+
+// ---- 3. Determinism: same input twice -> identical result ----------------------
+{
+const input = [C(1, at(9, 0)), C(2, at(9, 25)), C(3, at(11, 0))];
+const a = JSON.stringify(computeTimesheet(input, { breakGapMin: 30, tz: 'UTC'}));
+const b = JSON.stringify(computeTimesheet(input, { breakGapMin: 30, tz: 'UTC'}));
+eq(a, b, 'determinism: same input -> byte-identical fold');
+}
+
+// ---- 4. Break-gap sensitivity (the assumption is live) -------------------------
+// Commits 9:00 and 9:40 (gap 40m=2400s). At break-gap 30 -> break (worked 0).
+// At break-gap 45 -> within threshold (worked 2400). The number moves with --break-gap.
+{
+const input = [C(1, at(9, 0)), C(2, at(9, 40))];
+const at30 = computeTimesheet(input, { breakGapMin: 30, tz: 'UTC'});
+const at45 = computeTimesheet(input, { breakGapMin: 45, tz: 'UTC'});
+eq(at30.totalWorked, 0, 'sensitivity: 40m gap at break-gap 30 -> worked=0');
+eq(at45.totalWorked, 2400, 'sensitivity: 40m gap at break-gap 45 -> worked=2400s');
+}
+
+// ---- 5. Mutation bite: a deliberately-wrong expectation MUST be caught ----------
+// (Proves the harness is not a no-op: assert the RIGHT value is NOT the wrong one.)
+{
+const ts = computeTimesheet([C(1, at(9, 0)), C(2, at(9, 10))], { breakGapMin: 30, tz: 'UTC'});
+ok(ts.totalWorked!== 999, 'mutation-bite: harness rejects a wrong expected value (worked!== 999)');
+ok(ts.totalWorked === 600, 'mutation-bite: harness confirms the right value (worked === 600)');
+}
+
+// ---- 6. Multi-day rollup + week/month keys -------------------------------------
+{
+const day2 = BASE + 24 * 3600; // 2026-01-06
+const ts = computeTimesheet(
+[C(1, at(9, 0)), C(2, at(9, 15)), { sha: 'sha3000', epoch: day2 + 10 * 3600, subject: 'd2'},
+{ sha: 'sha4000', epoch: day2 + 10 * 3600 + 600, subject: 'd2b'}],
+{ breakGapMin: 30, tz: 'UTC'});
+eq(ts.nDays, 2, 'rollup: two distinct days');
+eq(ts.totalWorked, 900 + 600, 'rollup: day1 15m + day2 10m = 1500s total');
+eq(ts.byMonth.length, 1, 'rollup: both days in one month bucket');
+eq(ts.byMonth[0].label, '2026-01', 'rollup: month key = 2026-01');
+}
+
+console.log(`\ntimesheet drift-check: ${pass} passed, ${fail} failed`);
+process.exit(fail === 0? 0: 1);
+
+Take the whole folder →
+MIT
+Node, no dependencies
+
+---
+
+# Too Few: Confidence intervals for small groups — a Loop MMT gift
+https://loopmmt.com/gifts/too-few/
+[coverage: optional · branch: gifts]
+
+Is That Real, or Just Three Tries? ← all gifts
+
+Too Few
+
+Confidence intervals for small groups
+
+Your Tuesdays look slow. Are they, or did you only play three? Hand over the numbers in their groups and this gives each one's middle, or its share, with how far off it could be, marks the ones with too few to go by, and names a group only when it stands clear of every other. Zero dependencies, JavaScript, browser or Node.
+
+The honest edge
+
+too-few says what your numbers can bear; it does NOT say why one group is higher, and it can't mend numbers that were gathered crooked.
+
+Run it
+
+node too-few.js at case.json # each group, how sure of it you can be, and who stands apart
+test_too-few.js (14/14)
+JavaScript, zero dependencies, deterministic
+
+How far it's been tried
+
+Only tried by us so far
+
+It passes 14 tests of its own. The person who wrote it wrote those too.
+
+Its answers were held against 17 kept outside it.
+
+Nobody's tried it on every small case yet, so take what it says as well tested and not as proved.
+
+The code — every file that ships
+
+too-few.js 51 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// too-few — how sure you can be of a middle or a share, and which group really stands apart.
+//
+// node too-few.js at CASE.json CASE {"how": "middle" | "share", "few": how many is enough, "rows": [[group, number],...]}, and for a share the numbers are 0 and 1
+//
+// EDGE: too-few says what your numbers can bear; it does NOT say why one group is higher, and it can't mend numbers that were gathered crooked.
+//
+// MIT License. No dependencies. No network, no clock, no file written.
+'use strict';
+(() => { // walled off, so two Gifts on one page don't meet
+
+const VERSION = 'v1', EDGE = 'too-few says what your numbers can bear; it does NOT say why one group is higher, and it can\'t mend numbers that were gathered crooked.';
+const HELP = 'too-few' + ' ' + VERSION + ' — how sure you can be of a middle or a share, and which group really stands apart.' + '\n\n node too-few.js at CASE.json\n\nCASE ' + '{"how": "middle" | "share", "few": how many is enough, "rows": [[group, number],...]}, and for a share the numbers are 0 and 1' + '\nEXIT 0 answered as JSON on stdout · 1 refused, {"law":...} on stderr · 2 bad usage\nEDGE ' + EDGE + '\n';
+const no = (law) => ({ ok: false, law});
+
+const up = (L) => L.slice().sort((a, b) => a - b), ODDS = 0.025;
+// middle(numbers) -> {value, lo, hi, n}. Ninety-five times in a hundred the true middle is from lo to hi: counted off the numbers themselves, with nothing assumed about their shape. Five or fewer can't say, and lo and hi are null
+function middle(L) {
+const v = up(L), n = v.length, h = n >> 1, value = n? (v.length % 2? v[h]: (v[h - 1] + v[h]) / 2): null; if (n < 6) return { value, lo: null, hi: null, n};
+let k = 0, sum = 0, p = -n * Math.LN2; while (sum + Math.exp(p) <= ODDS) { sum += Math.exp(p); p += Math.log((n - k) / (k + 1)); k++;} // heads in n throws of a fair coin, a head at a time, in logs so a big n doesn't run out of digits
+return { value, lo: v[k - 1], hi: v[n - k], n};
+}
+// share(yes, n) -> {value, lo, hi, n}. Wilson's: it stays between none and all, and none out of four isn't never
+function share(yes, n) { if (!n) return { value: null, lo: null, hi: null, n}; const z = 1.959963984540054, p = yes / n, d = 1 + z * z / n, m = (p + z * z / (2 * n)) / d, e = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d; return { value: p, lo: Math.max(0, Math.min(p, m - e)), hi: Math.min(1, Math.max(p, m + e)), n};}
+// groups([[group, number],...], {how: 'middle' | 'share', few: 10}) -> {rows: [{group, value, lo, hi, n, thin}], enough, most, least}. In the order they were met
+// `most` is the group whose lowest is above every other's highest, `least` the other way, null where nobody stands clear. A thin group is shown and never counted
+function groups(list, { how = 'middle', few = 10} = {}) {
+const by = new Map(); for (const [g, x] of list) { if (!by.has(g)) by.set(g, []); by.get(g).push(x);}
+const rows = [...by].map(([group, v]) => { const s = how === 'share'? share(v.reduce((a, b) => a + b, 0), v.length): middle(v); return Object.assign({ group}, s, { thin: s.n < few || s.lo === null});});
+const solid = rows.filter((r) =>!r.thin); const clear = (is) => { const r = solid.length > 1 && solid.find((r) => solid.every((x) => x === r || is(r, x))); return r? r.group: null;};
+return { rows, enough: solid.length > 0, most: clear((r, x) => r.lo > x.hi), least: clear((r, x) => r.hi < x.lo)};
+}
+// at(case) -> {ok, rows, enough, most, least}, numbers to six places
+function at(c) {
+if (!c || typeof c!== 'object' ||!Array.isArray(c.rows) || c.rows.length > 1e6) return no('case'); const how = c.how === undefined? 'middle': c.how, few = c.few === undefined? 10: c.few; if (how!== 'middle' && how!== 'share') return no('how'); if (!Number.isInteger(few) || few < 1) return no('few');
+if (!c.rows.every((r) => Array.isArray(r) && r.length === 2 && typeof r[0] === 'string' && Number.isFinite(r[1]) && Math.abs(r[1]) <= 1e9 && (how === 'middle' || r[1] === 0 || r[1] === 1))) return no('row');
+const g = groups(c.rows, { how, few}), six = (x) => (x === null? null: Math.round(x * 1e6) / 1e6 + 0); return { ok: true, rows: g.rows.map((r) => Object.assign(r, { value: six(r.value), lo: six(r.lo), hi: six(r.hi)})), enough: g.enough, most: g.most, least: g.least};
+}
+
+function cli(argv, out, err) {
+if (argv.length === 1 && argv[0] === '--help') { out(HELP); return 0;}
+if (argv.length!== 2 || argv[0]!== 'at') { err(HELP); return 2;}
+let c; try { c = JSON.parse(require('fs').readFileSync(argv[1], 'utf8'));} catch (e) { err('{"law":"unreadable"}\n'); return 1;}
+const got = at(c); if (!got.ok) { err(JSON.stringify({ law: got.law}) + '\n'); return 1;} delete got.ok; out(JSON.stringify(got) + '\n'); return 0;
+}
+
+const api = { VERSION, EDGE, middle, share, groups, at};
+if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window!== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['too-few'] = api;}
+if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();
+
+test_too-few.js 28 lines on GitHub →
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_too-few.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./too-few.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok ' + s);} catch (e) { bad++; console.log('FAIL ' + s + '\n ' + String(e.message).slice(0, 300));}};
+
+const run = (g, L) => L.map((x) => [g, x]), upTo = (n, k = 0) => Array.from({ length: n}, (_, i) => i + 1 + k);
+t('the middle of an odd lot and an even one', () => { assert.strictEqual(G.middle([9, 1, 5]).value, 5); assert.strictEqual(G.middle([4, 1, 3, 2]).value, 2.5); assert.strictEqual(G.middle([10, 9, 100]).value, 10); assert.strictEqual(G.middle([]).value, null);});
+t('five can’t say how sure, and six can only just', () => { assert.strictEqual(G.middle(upTo(5)).lo, null); assert.deepStrictEqual([G.middle(upTo(6)).lo, G.middle(upTo(6)).hi], [1, 6]);});
+t('the known table: twenty is the 6th to the 15th, a hundred the 40th to the 61st', () => { for (const [n, lo, hi] of [[8, 1, 8], [9, 2, 8], [20, 6, 15], [30, 10, 21], [100, 40, 61]]) assert.deepStrictEqual([G.middle(upTo(n)).lo, G.middle(upTo(n)).hi], [lo, hi], String(n));});
+t('a very long list still answers', () => { const m = G.middle(upTo(5000)); assert(m.lo > 2420 && m.lo < 2440 && m.hi === 5001 - m.lo);});
+t('it holds the true middle at least 95 times in 100', () => { let seed = 7, held = 0; const roll = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647;}; for (let i = 0; i < 2000; i++) { const m = G.middle(Array.from({ length: 15}, () => roll() ** 3)); if (m.lo <= 0.125 && m.hi >= 0.125) held++;} assert(held / 2000 > 0.945, String(held));});
+t('none out of four isn’t never', () => { const s = G.share(0, 4); assert.strictEqual(s.value, 0); assert.strictEqual(s.lo, 0); near(s.hi, 0.4899, 1e-3); near(G.share(4, 4).lo, 0.5101, 1e-3);});
+t('half of a hundred is forty to sixty', () => { const s = G.share(50, 100); near(s.lo, 0.4038, 1e-3); near(s.hi, 0.5962, 1e-3);});
+t('a group stands apart only when it’s clear of all the rest', () => { const g = G.groups([...run('a', upTo(20)),...run('b', upTo(20, 100)),...run('c', upTo(20, 5))]); assert.deepStrictEqual([g.most, g.least], ['b', null]);});
+t('three tries are shown, and never named', () => { const g = G.groups([...run('a', upTo(20)),...run('b', upTo(20, 2)),...run('odd', [900, 901, 902])]); assert.strictEqual(g.most, null); assert.strictEqual(g.rows[2].thin, true); assert.strictEqual(g.enough, true); const eight = G.groups([...run('a', upTo(20)),...run('b', upTo(20, 2)),...run('odd', upTo(8, 900))]); assert.strictEqual(eight.rows[2].lo, 901); assert.strictEqual(eight.most, null);});
+t('one group stands apart from nobody', () => { const g = G.groups(run('a', upTo(20))); assert.deepStrictEqual([g.most, g.least, g.enough], [null, null, true]);});
+t('even if you ask for less, five numbers stay thin', () => assert.strictEqual(G.groups(run('a', upTo(5)), { few: 2}).rows[0].thin, true));
+t('a case is refused by name', () => { for (const [c, law] of [[null, 'case'], [{ rows: 1}, 'case'], [{ how: 'mean', rows: []}, 'how'], [{ few: 0, rows: []}, 'few'], [{ rows: [['a', 'x']]}, 'row'], [{ how: 'share', rows: [['a', 0.5]]}, 'row']]) assert.strictEqual(G.at(c).law, law);});
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync} = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'too-few')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'too-few.js'),...a], { encoding: 'utf8'});
+const good = {"how": "share", "few": 3, "rows": [["red", 1], ["red", 0], ["red", 1], ["blue", 0]]}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+fs.writeFileSync(f, '{"how": "average", "rows": []}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'how']);
+fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w}), text = require('fs').readFileSync(require('path').join(__dirname, 'too-few.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['too-few'].middle, typeof G.middle);});
+console.log(bad? bad + ' failed': 'too-few: all hold'); process.exit(bad? 1: 0);
+
+Take the whole folder →
+MIT
+JavaScript, zero dependencies, deterministic
+
+---
+
+# Topk-fold: Streaming top-k selection — a Loop MMT gift
+https://loopmmt.com/gifts/topk-fold/
+[coverage: optional · branch: gifts]
+
+The K Largest Values Over a Numeric Stream fold ← all gifts
+
+Topk-fold
+
+Streaming top-k selection
+
+topk-fold reads a stream of numbers — one JSON number per line (JSON Lines) — and folds them in ONE PASS into its k LARGEST values (or, with --min, the k smallest), with zero dependencies. It uses a BOUNDED HEAP of size k — O(n log k) time, O(k) space — so it never holds the whole stream: for top-k a min-heap that pops the smallest whenever it holds more than k, retaining the k largest. Output {count,k,top}, with top sorted largest-first (or smallest-first with --min); if fewer than k values are seen, top holds all of them and count < k — k > n is not an error. The record is a pure function of the input MULTISET, so the SAME values in ANY order fold to a BYTE-IDENTICAL record — fully order-independent, with ties at the k-th boundary resolved by value. Same stream in → byte-identical record out, in Node or a browser.
+
+The honest edge
+
+topk-fold is a one-pass bounded SELECTION {count,k,top} — NOT a full sort of the stream (it keeps only k, in O(k) space), NOT a median/percentile/quantile (it keeps no interior order statistics), and NOT a histogram or a running mean (see histogram-fold / running-stats). k > n returns all n values (not an error). The record is FULLY order-independent (byte-identical for the same multiset in any order) — ties resolved by value, e.g. [5,3,3,3] top-2 = [5,3].
+
+Run it
+
+printf '%s\n' 5 1 9 3 7 2 | node topk-fold.js --k 3 # {count,k,top}; --min (bottom-k); exit 0 ok | 2 input error
+test_topk-fold.js (69/69: frozen hand goldens (top-3 of [5,1,9,3,7,2]=[9,7,5]; bottom-3 --min=[1,2,3]) cross-checked by an INDEPENDENT full-sort-then-slice oracle — a genuinely different method than the bounded heap — across k in {1,2,3} x seven vectors and --min; k>n returns all n; ties resolved by value; BYTE-IDENTICAL order-independence (shuffled==reversed==base); numeric-honesty hard errors (NaN/1e999→Infinity/string/bad-JSON); invalid-k guards (k=0/-1/1.5/absent throw)) + out-of-band conformance conform_topk-fold.cjs (38/38 GREEN, subprocess-driven, signed 71e50bb73223f6dc, wrong-end-heap mutation bite)
+Zero dependencies, Node or browser, deterministic
+
+How far it's been tried
+
+Only tried by us so far
+
+It passes 69 tests of its own. The person who wrote it wrote those too.
+
+Its answers were held against 38 kept outside it.
+
+Nobody's tried it on every small case yet, so take what it says as well tested and not as proved.
+
+The code — every file that ships
+
+topk-fold.js 235 lines on GitHub →
+#!/usr/bin/env node
+/**
+* topk-fold — fold a JSONL numeric stream into its TOP-K values, one pass.
+*
+* WHAT
+* Reads a stream of numbers — one JSON number per line (JSON Lines) — and folds
+* them in ONE PASS into a single aggregate record:
+* { count, k, top}
+* `top` is the k LARGEST values seen, sorted DESCENDING (largest first). With
+* --min it is the k SMALLEST, sorted ASCENDING (smallest first). `count` is the
+* total number of values read; `k` is the requested size. If fewer than k values
+* are seen, `top` holds all of them (still sorted) and count < k.
+*
+* HOW
+* A BOUNDED HEAP of size k. For top-k a MIN-heap: push each value, and whenever
+* the heap holds more than k, pop the SMALLEST — so the heap always retains the k
+* largest seen. (For --min the mirror: a MAX-heap that pops the largest, retaining
+* the k smallest.) One pass, O(n log k) time and O(k) space — it never holds the
+* whole stream. At the end the heap is drained and sorted for output.
+*
+* DETERMINISM (stronger than a float summary like running-stats): the emitted
+* record is sorted, and numbers are indistinguishable under ties, so the SAME
+* values in ANY order fold to a BYTE-IDENTICAL record. topk-fold is a partial
+* order-statistic — the k largest are a fact about the multiset, not the arrival
+* order. Pure: no clock, no randomness, no files written.
+*
+* USAGE
+* node topk-fold.js --k N [--min] [FILE] # stdin if no FILE
+* printf '%s\n' 5 1 9 3 7 2 | node topk-fold.js --k 3
+* -> {"count":6,"k":3,"top":[9,7,5]}
+* printf '%s\n' 5 1 9 3 7 2 | node topk-fold.js --k 3 --min
+* -> {"count":6,"k":3,"top":[1,2,3]}
+* --k N REQUIRED; the number of extreme values to keep (integer >= 1)
+* --min keep the k SMALLEST (bottom-k) instead of the k largest
+* --help
+*
+* EXIT CODES
+* 0 success
+* 2 input error: missing/invalid --k (absent, non-integer, < 1); missing file /
+* a directory; a line that is not a finite JSON number (incl. a value that
+* overflows to +/-Infinity, e.g. 1e999) or NaN. Always a clean one-line message
+* on stderr, never a stack trace.
+*
+* EDGE (what this is NOT)
+* NOT a sort of the whole stream (keeps only k, in O(k) space), NOT a median or
+* percentile (keeps no interior order statistics), and NOT a histogram or a
+* running mean (see histogram-fold / running-stats). Ties at the k-th boundary
+* are resolved BY VALUE: with duplicates, the k slots are filled by value, so
+* [5,3,3,3] top-2 is [5,3] — the record is a multiset of values, never tagged by
+* which arrival a tied value came from.
+*
+* Zero dependencies. Node builtin `require('fs')` for file reads only; runs in a
+* browser with no require (attaches `topkFold` to window.ForestGifts). MIT.
+*/
+"use strict";
+(() => { // walled off, so two Gifts on one page don't meet
+
+/* ---- a bounded binary heap over numbers (min or max by `keepLargest`) ------
+* For top-k we keep the k LARGEST, so we evict the SMALLEST -> a MIN-heap.
+* For bottom-k (--min) we keep the k SMALLEST, so we evict the LARGEST -> a MAX-heap.
+* `worseThan(a,b)` is true when a should sit ABOVE b at the root (i.e. a is the one
+* we would evict): for a min-heap the smaller value is at the root; for a max-heap
+* the larger value is at the root. */
+function BoundedHeap(k, keepLargest) {
+this.k = k;
+this.keepLargest = keepLargest;
+this.a = [];
+}
+// root should hold the eviction candidate: min-heap when keepLargest (evict smallest),
+// max-heap when!keepLargest (evict largest).
+BoundedHeap.prototype._rootFirst = function (x, y) {
+return this.keepLargest? x < y: x > y;
+};
+BoundedHeap.prototype._swap = function (i, j) {
+var t = this.a[i]; this.a[i] = this.a[j]; this.a[j] = t;
+};
+BoundedHeap.prototype._up = function (i) {
+while (i > 0) {
+var p = (i - 1) >> 1;
+if (this._rootFirst(this.a[i], this.a[p])) { this._swap(i, p); i = p;} else break;
+}
+};
+BoundedHeap.prototype._down = function (i) {
+var n = this.a.length;
+for (;;) {
+var l = 2 * i + 1, r = 2 * i + 2, best = i;
+if (l < n && this._rootFirst(this.a[l], this.a[best])) best = l;
+if (r < n && this._rootFirst(this.a[r], this.a[best])) best = r;
+if (best === i) break;
+this._swap(i, best); i = best;
+}
+};
+BoundedHeap.prototype.offer = function (v) {
+this.a.push(v);
+this._up(this.a.length - 1);
+if (this.a.length > this.k) {
+// evict the root (the eviction candidate), keeping the desired k
+this.a[0] = this.a[this.a.length - 1];
+this.a.pop();
+if (this.a.length) this._down(0);
+}
+};
+
+/**
+* Fold a JSONL numeric stream into a top-k record.
+* @param {string} text the whole input (newline-separated JSON numbers)
+* @param {{k:number, min?:boolean}} opts k (integer >= 1); min => bottom-k
+* @returns {{count:number, k:number, top:number[]}}
+* @throws {Error} on an invalid k or a non-finite / non-number line.
+*/
+function fold(text, opts) {
+opts = opts || {};
+var k = opts.k;
+if (typeof k!== "number" ||!isFinite(k) || Math.floor(k)!== k || k < 1) {
+throw new Error("k must be an integer >= 1 (got " + k + ")");
+}
+var keepLargest =!opts.min; // default top-k keeps largest; --min keeps smallest
+var heap = new BoundedHeap(k, keepLargest);
+var count = 0;
+
+var lines = String(text).split("\n");
+for (var i = 0; i < lines.length; i++) {
+var raw = lines[i];
+if (raw.charCodeAt(raw.length - 1) === 13) raw = raw.slice(0, -1); // trim trailing \r
+if (raw.length === 0) continue; // blank line: skipped, not a value
+var v;
+try {
+v = JSON.parse(raw);
+} catch (e) {
+throw new Error("line " + (i + 1) + ": not valid JSON: " + raw);
+}
+if (typeof v!== "number") {
+throw new Error("line " + (i + 1) + ": not a number: " + raw);
+}
+if (!isFinite(v)) {
+throw new Error("line " + (i + 1) + ": not a finite number: " + raw);
+}
+count += 1;
+heap.offer(v);
+}
+
+// Drain and sort for a deterministic, order-independent output:
+// top-k -> descending (largest first)
+// bottom-k -> ascending (smallest first)
+var top = heap.a.slice();
+if (keepLargest) top.sort(function (a, b) { return b - a;});
+else top.sort(function (a, b) { return a - b;});
+
+return { count: count, k: k, top: top};
+}
+
+/* ------------------------------------------------------------------ exports */
+if (typeof module!== "undefined" && module.exports) {
+module.exports = { fold: fold};
+}
+if (typeof window!== "undefined") {
+window.ForestGifts = window.ForestGifts || {};
+window.ForestGifts.topkFold = fold;
+}
+
+/* ----------------------------------------------------------------- CLI main */
+function main(argv) {
+var args = argv.slice(2);
+var k = null;
+var min = false;
+var file = null;
+for (var i = 0; i < args.length; i++) {
+var a = args[i];
+if (a === "--help" || a === "-h") {
+process.stdout.write(
+"usage: topk-fold.js --k N [--min] [FILE]\n" +
+" --k N REQUIRED; number of extreme values to keep (integer >= 1)\n" +
+" --min keep the k SMALLEST (bottom-k) instead of the k largest\n" +
+" (no FILE) read numbers from stdin\n" +
+" FILE read numbers from a file\n" +
+" --help\n" +
+"Each non-blank line is one finite JSON number. Output is one line of compact JSON:\n" +
+' {"count":N,"k":K,"top":[..]} (top sorted largest-first, or smallest-first with --min)\n'
+);
+process.exit(0);
+} else if (a === "--min") {
+min = true;
+} else if (a === "--k") {
+var next = args[i + 1];
+if (next === undefined) { process.stderr.write("topk-fold: --k requires a value\n"); process.exit(2);}
+k = Number(next);
+i += 1;
+} else if (a.indexOf("--k=") === 0) {
+k = Number(a.slice(4));
+} else if (a.charAt(0) === "-" && a!== "-") {
+process.stderr.write("topk-fold: unknown option: " + a + "\n");
+process.exit(2);
+} else {
+if (file!== null) { process.stderr.write("topk-fold: more than one FILE given\n"); process.exit(2);}
+file = a;
+}
+}
+if (k === null) { process.stderr.write("topk-fold: --k N is required (integer >= 1)\n"); process.exit(2);}
+
+function run(text) {
+var rec;
+try {
+rec = fold(text, { k: k, min: min});
+} catch (e) {
+process.stderr.write("topk-fold: " + e.message + "\n");
+process.exit(2);
+return;
+}
+process.stdout.write(JSON.stringify(rec) + "\n");
+}
+
+if (file === null || file === "-") {
+var chunks = [];
+process.stdin.on("data", function (c) { chunks.push(c);});
+process.stdin.on("end", function () { run(Buffer.concat(chunks).toString("utf8"));});
+} else {
+var fs = require("fs");
+var text;
+try {
+var st = fs.statSync(file);
+if (st.isDirectory()) { process.stderr.write("topk-fold: is a directory: " + file + "\n"); process.exit(2); return;}
+text = fs.readFileSync(file, "utf8");
+} catch (e) {
+process.stderr.write("topk-fold: cannot read file: " + file + "\n");
+process.exit(2);
+return;
+}
+run(text);
+}
+}
+
+if (typeof require!== "undefined" && require.main === module) {
+main(process.argv);
+}
+})();
+
+test_topk-fold.js 115 lines on GitHub →
+#!/usr/bin/env node
+/* test_topk-fold.js — external battery for the topk-fold gift.
+*
+* node test_topk-fold.js -> exit 0 GREEN / non-zero RED
+*
+* Proves the gift against an INDEPENDENT full-sort-then-slice oracle (a genuinely
+* different method than the gift's one-pass bounded heap), plus frozen hand goldens,
+* BYTE-IDENTICAL order-independence (the record is a fact about the multiset, not the
+* arrival order), ties at the k-th boundary, k > n, --min (bottom-k), determinism,
+* numeric-honesty hard errors, and invalid-k guards.
+*/
+"use strict";
+var assert = require("assert");
+var fold = require("./topk-fold.js").fold;
+
+var pass = 0, fail = 0;
+function ok(name, cond) {
+try { assert.ok(cond, name); pass++;}
+catch (e) { fail++; console.error(" RED " + name);}
+}
+function throws(name, fn) {
+try { fn(); fail++; console.error(" RED " + name + " (did not throw)");}
+catch (e) { pass++;}
+}
+function J(v) { return JSON.stringify(v);}
+function jsonl(arr) { return arr.map(String).join("\n");}
+
+/* ---- independent oracle: sort the whole stream, slice k (a different method) -- */
+function oracle(vals, k, min) {
+var s = vals.slice().sort(function (a, b) { return min? a - b: b - a;});
+return { count: vals.length, k: k, top: s.slice(0, k)};
+}
+function giftRec(vals, k, min) { return fold(jsonl(vals), { k: k, min: min});}
+
+/* ---- frozen hand goldens --------------------------------------------------- */
+ok("golden top-3 of [5,1,9,3,7,2] == [9,7,5]",
+J(giftRec([5, 1, 9, 3, 7, 2], 3, false)) === J({ count: 6, k: 3, top: [9, 7, 5]}));
+ok("golden bottom-3 (--min) of [5,1,9,3,7,2] == [1,2,3]",
+J(giftRec([5, 1, 9, 3, 7, 2], 3, true)) === J({ count: 6, k: 3, top: [1, 2, 3]}));
+ok("golden top-1 of [5,1,9,3,7,2] == [9]",
+J(giftRec([5, 1, 9, 3, 7, 2], 1, false).top) === J([9]));
+ok("golden min-1 of [5,1,9,3,7,2] == [1]",
+J(giftRec([5, 1, 9, 3, 7, 2], 1, true).top) === J([1]));
+
+/* ---- agreement with the independent full-sort oracle ----------------------- */
+var vectors = [
+[5, 1, 9, 3, 7, 2],
+[-3, -1, 0, 2, 4],
+[10, 20, 30, 40, 50, 60],
+[42],
+[1.5, 2.5, 0.5, 3.5],
+[7, 7, 7, 7],
+[100, -100, 0]
+];
+[1, 2, 3].forEach(function (k) {
+vectors.forEach(function (v) {
+ok("top-" + k + " == oracle " + J(v), J(giftRec(v, k, false)) === J(oracle(v, k, false)));
+ok("min-" + k + " == oracle " + J(v), J(giftRec(v, k, true)) === J(oracle(v, k, true)));
+});
+});
+
+/* ---- k > n: all values, still sorted -------------------------------------- */
+ok("k>n top: k=10 of [3,1,2] == [3,2,1], count 3",
+J(giftRec([3, 1, 2], 10, false)) === J({ count: 3, k: 10, top: [3, 2, 1]}));
+ok("k>n min: k=10 of [3,1,2] == [1,2,3], count 3",
+J(giftRec([3, 1, 2], 10, true)) === J({ count: 3, k: 10, top: [1, 2, 3]}));
+
+/* ---- count is n even when k < n -------------------------------------------- */
+ok("count == n even when k<n", giftRec([9, 8, 7, 6, 5], 2, false).count === 5);
+
+/* ---- ties at the k-th boundary (resolved by value) ------------------------- */
+ok("ties: top-2 of [5,3,3,3] == [5,3]", J(giftRec([5, 3, 3, 3], 2, false).top) === J([5, 3]));
+ok("ties: top-2 of [5,5,5,1] == [5,5]", J(giftRec([5, 5, 5, 1], 2, false).top) === J([5, 5]));
+ok("ties: min-2 of [1,1,1,9] == [1,1]", J(giftRec([1, 1, 1, 9], 2, true).top) === J([1, 1]));
+
+/* ---- BYTE-IDENTICAL order-independence (stronger than a float summary) ------ */
+var base = [5, 1, 9, 3, 7, 2, 8, 4, 6, 0];
+var shuffled = [8, 0, 5, 9, 1, 6, 3, 2, 7, 4];
+var reversed = base.slice().reverse();
+ok("order-independent: shuffled == base (byte-identical)",
+J(giftRec(base, 4, false)) === J(giftRec(shuffled, 4, false)));
+ok("order-independent: reversed == base (byte-identical)",
+J(giftRec(base, 4, false)) === J(giftRec(reversed, 4, false)));
+ok("order-independent --min: shuffled == base (byte-identical)",
+J(giftRec(base, 4, true)) === J(giftRec(shuffled, 4, true)));
+
+/* ---- determinism: folds twice identical ------------------------------------ */
+ok("folds twice identical", J(giftRec(base, 5, false)) === J(giftRec(base, 5, false)));
+
+/* ---- empty stream ---------------------------------------------------------- */
+ok("empty stream -> {count:0,k:3,top:[]}",
+J(fold("", { k: 3})) === J({ count: 0, k: 3, top: []}));
+
+/* ---- blank lines skipped, CRLF trimmed ------------------------------------- */
+ok("blank lines skipped", J(fold("5\n\n1\n\n9\n", { k: 2}).top) === J([9, 5]));
+ok("CRLF trimmed", J(fold("5\r\n1\r\n9\r\n", { k: 2}).top) === J([9, 5]));
+
+/* ---- numeric honesty: hard errors ------------------------------------------ */
+throws("NaN -> throw", function () { fold("1\nNaN\n2", { k: 2});});
+throws("1e999 (Infinity) -> throw", function () { fold("1\n1e999\n2", { k: 2});});
+throws("string -> throw", function () { fold('1\n"x"\n2', { k: 2});});
+throws("bad JSON -> throw", function () { fold("1\nabc\n2", { k: 2});});
+
+/* ---- invalid k guards ------------------------------------------------------ */
+throws("k=0 -> throw", function () { fold("1\n2\n3", { k: 0});});
+throws("k=-1 -> throw", function () { fold("1\n2\n3", { k: -1});});
+throws("k=1.5 -> throw", function () { fold("1\n2\n3", { k: 1.5});});
+throws("k absent -> throw", function () { fold("1\n2\n3", {});});
+
+/* ---- negatives + mixed correctness ----------------------------------------- */
+ok("negatives top-2 of [-5,-1,-9,-3] == [-1,-3]", J(giftRec([-5, -1, -9, -3], 2, false).top) === J([-1, -3]));
+ok("negatives min-2 of [-5,-1,-9,-3] == [-9,-5]", J(giftRec([-5, -1, -9, -3], 2, true).top) === J([-9, -5]));
+
+console.log((fail === 0? "GREEN": "RED") + ": " + pass + " assertions passed, " + fail + " failed [test_topk-fold]");
+process.exit(fail === 0? 0: 1);
+
+Take the whole folder →
+MIT
+Zero dependencies, Node or browser, deterministic
+
+---

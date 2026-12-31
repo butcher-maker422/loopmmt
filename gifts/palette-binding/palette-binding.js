@@ -23,6 +23,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.3';
 const EDGE = 'palette-binding says which colour each surface of a building wears and what that colour honestly is; it '
@@ -286,3 +287,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

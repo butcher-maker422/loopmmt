@@ -25,6 +25,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.8';
 const EDGE = 'place-pack loads a place\'s rules as data and checks a lot against its district\'s numbers; it does NOT '
@@ -823,3 +824,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

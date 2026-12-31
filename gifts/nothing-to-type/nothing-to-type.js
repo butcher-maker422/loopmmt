@@ -17,6 +17,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness. The one file it's given is read, and nothing is written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'nothing-to-type lists every place on one HTML page where a person could type, choose, hand over a file or be asked for a secret, and everything on it that could add such a place later; it does NOT open the links, frames, scripts or style sheets the page names, run anything, judge what the words ask for, or say that a page is honest.';
@@ -299,3 +300,4 @@ if (typeof module !== 'undefined' && module && module.exports) {
   window.ForestGifts = window.ForestGifts || {};
   window.ForestGifts['nothing-to-type'] = API;
 }
+})();

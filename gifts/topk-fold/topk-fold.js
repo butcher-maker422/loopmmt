@@ -53,6 +53,7 @@
  * browser with no require (attaches `topkFold` to window.ForestGifts). MIT.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ---- a bounded binary heap over numbers (min or max by `keepLargest`) ------
  * For top-k we keep the k LARGEST, so we evict the SMALLEST -> a MIN-heap.
@@ -231,3 +232,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

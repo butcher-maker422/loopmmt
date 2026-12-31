@@ -10,6 +10,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written. Only plus, minus, times, divide and square root, so the same case gives the same answer on every machine.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', MOST = 10000, FAR = 1e9;
 const EDGE = 'dock-swell says how big, and never where: it does NOT draw, move neighbors out of the way, or know what a thing looks like, so big ones can cover each other.';
@@ -51,3 +52,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, swell, sizes, settle };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['dock-swell'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

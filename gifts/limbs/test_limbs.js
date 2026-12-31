@@ -1,0 +1,30 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_limbs.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./limbs.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok    ' + s); } catch (e) { bad++; console.log('FAIL  ' + s + '\n      ' + String(e.message).slice(0, 300)); } };
+
+const L = (o) => G.limbs(Object.assign({ from: [0, 0, 0], way: [4, 0, 0], thick: 0.2 }, o)), off = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]), kids = (ps, i) => ps.filter((p) => p.of === i);
+t('at every fork, what leaves and what goes on are together as big as what came in', () => { for (const power of [1.8, 2, 3]) { const ps = L({ power, orders: 3 }).pieces; ps.forEach((p, i) => { const k = kids(ps, i); if (p.thick[1] > 0) { assert.strictEqual(k.length, 2); near(k.reduce((s, q) => s + q.thick[0] ** power, 0), p.thick[1] ** power, 1e-9); } else assert.strictEqual(k.length, 0); }); } });
+t('nothing reaches farther than the limb is long', () => { for (const s of [1, 2, 3, 4]) for (const o of [{}, { flat: true }, { loose: 1, seed: s }, { shorter: 1, spread: 5, loose: 0.5, seed: s, lift: 0.3 }]) assert(L(Object.assign({ orders: 3 }, o)).pieces.every((p) => off(p.b, [0, 0, 0]) <= 4 + 1e-9)); });
+t('every piece starts where the one it grew from stops', () => { const ps = L({ orders: 3, loose: 0.6, lift: 0.1 }).pieces; ps.forEach((p, i) => { if (i) { assert(p.of < i && p.of >= 0); assert(off(p.a, ps[p.of].b) < 1e-12); } }); });
+t('four sides, two times over: 5 pieces, then 4 times 5, then 16', () => { const ps = L().pieces, n = [0, 1, 2].map((o) => ps.filter((p) => p.order === o).length); assert.deepStrictEqual(n, [5, 20, 16]); assert.deepStrictEqual(L({ orders: 0 }).pieces.length, 1); });
+t('a flat one is level, and goes left and right by turns', () => { const ps = L({ flat: true, bend: 0 }).pieces; assert(ps.every((p) => Math.abs(p.b[1]) < 1e-12)); const s = ps.filter((p) => p.order === 1 && ps[p.of].order === 0).map((p) => Math.sign(p.b[2] - p.a[2])); assert.deepStrictEqual(s.map((v) => v * s[0]), [1, -1, 1, -1]); });
+t('one that is not flat goes all the way round', () => { const ps = L({ bend: 0, sides: 6, orders: 1 }).pieces.filter((p) => p.order === 1); assert(ps.some((p) => p.b[1] > 0.1) && ps.some((p) => p.b[1] < -0.1) && ps.some((p) => p.b[2] > 0.1) && ps.some((p) => p.b[2] < -0.1)); });
+t('it is clear for as far as you say before the first', () => { near(L({ bare: 0.5 }).pieces[0].b[0], 4 * (0.5 + 0.5 / 5), 1e-12); near(L({ bare: 0 }).pieces[0].b[0], 0.8, 1e-12); });
+t('with some lift its end is higher, and with less than none it hangs', () => { const end = (lift) => L({ lift, orders: 1, flat: true }).pieces[4].b[1]; assert(end(0.2) > 0.5 && end(-0.2) < -0.5 && Math.abs(end(0)) < 1e-12); });
+t('it leans away from what just left', () => { const a = L({ flat: true, orders: 1, sides: 1 }).pieces; assert(Math.sign(a[1].b[2]) === -Math.sign(a[2].b[2])); });
+t('too thin to fork, it does not', () => { assert.strictEqual(L({ least: 0.21 }).pieces.length, 1); assert.strictEqual(L({ least: 0.2 }).pieces.filter((p) => p.order === 2).length, 0); });
+t('it stops at the most you will have, the big ones first, and says so', () => { const g = L({ orders: 6, most: 60 }); assert(g.cut && g.pieces.length <= 60 && g.pieces.length > 50); const o = g.pieces.map((p) => p.order); assert.deepStrictEqual(o, o.slice().sort((a, b) => a - b)); assert(!L().cut); });
+t('the same seed is the same limb and another is another, and a tight one has no dice in it', () => { const j = (o) => JSON.stringify(L(o)); assert.strictEqual(j({ loose: 1, seed: 7 }), j({ loose: 1, seed: 7 })); assert.notStrictEqual(j({ loose: 1, seed: 7 }), j({ loose: 1, seed: 8 })); assert.strictEqual(j({ seed: 7 }), j({ seed: 8 })); });
+t('straight up works too, and what you hand it is not touched', () => { const g = Object.freeze({ from: Object.freeze([1, 2, 3]), way: Object.freeze([0, 5, 0]), thick: 1 }); assert(G.limbs(g).pieces.every((p) => [...p.a, ...p.b, ...p.thick].every(Number.isFinite))); });
+t('what it cannot use, it says which', () => { const b = { from: [0, 0, 0], way: [1, 0, 0], thick: 1 }; for (const [k, v, law] of [['from', [0, 0], 'from'], ['way', [0, 0, 0], 'way'], ['thick', 0, 'thick'], ['share', 1, 'share'], ['shorter', 1.2, 'shorter'], ['sides', 1.5, 'sides'], ['flat', 1, 'flat'], ['most', 0, 'most'], ['leaves', 3, 'unknown']]) assert.strictEqual(G.at(Object.assign({}, b, { [k]: v })).law, law); });
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'limbs')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'limbs.js'), ...a], { encoding: 'utf8' });
+  const good = {"from": [0, 0, 0], "way": [4, 0, 0], "thick": 0.2, "sides": 2, "orders": 1, "flat": true}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+  fs.writeFileSync(f, '{"from": [0, 0, 0], "way": [0, 0, 0], "thick": 1}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'way']);
+  fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'limbs.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['limbs'].limbs, typeof G.limbs); });
+console.log(bad ? bad + ' failed' : 'limbs: all hold'); process.exit(bad ? 1 : 0);

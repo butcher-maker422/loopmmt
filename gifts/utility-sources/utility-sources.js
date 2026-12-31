@@ -21,6 +21,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.1';
 const EDGE = 'utility-sources says whether each source on a lot is sited by a pack\'s rules and which targets break '
@@ -606,3 +607,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'utility-sources');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

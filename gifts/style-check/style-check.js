@@ -23,6 +23,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.3';
 const EDGE = 'style-check says whether a style pack loads and covers a building; it does NOT draw a tile, choose a style '
@@ -481,3 +482,4 @@ function cli() {
   process.exitCode = argv[0] === 'check' && !r.coverage.complete ? 1 : 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

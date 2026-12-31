@@ -56,6 +56,7 @@
  * Runs identically in Node and in a browser (no DOM, no deps). MIT.
  */
 
+(() => {      // walled off, so two Gifts on one page don't meet
 var CEILING =
   'ceiling: contract checks STRUCTURE (which fields, which types), not MEANING.\n' +
   '  A structurally-valid record with nonsense values passes — "age":-3 is a valid\n' +
@@ -330,3 +331,4 @@ if (typeof module !== 'undefined' && module.exports) {
   window.ForestGifts = window.ForestGifts || {};
   window.ForestGifts.contract = API;
 }
+})();

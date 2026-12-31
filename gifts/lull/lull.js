@@ -42,6 +42,7 @@
    what a consumed waking touch would have done.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var EDGE = "lull decides resting and waking from a typed event stream and logical ticks; it does NOT draw " +
   "anything, does NOT read a clock or schedule a timer, does NOT validate the stream's order or schema " +
@@ -227,3 +228,4 @@ function cli() {
   });
 }
 if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) cli();
+})();

@@ -24,6 +24,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.2';
 const EDGE = 'massing-store holds a building\'s shape in its own frame; it does NOT place it in a lot, judge what holds '
@@ -329,3 +330,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

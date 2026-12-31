@@ -47,6 +47,7 @@
  * browser with no require (attaches `lifeFold` to window.ForestGifts). MIT.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 function key(x, y) { return x + "," + y; }
 
@@ -194,3 +195,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

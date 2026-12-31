@@ -29,6 +29,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.3';
 const EDGE = 'lattice-lookup names the class at each corner and checks a pack covers them; it does NOT draw a tile, '
@@ -347,3 +348,4 @@ function cli() {
   process.exitCode = argv[0] === 'check' && !r.complete ? 1 : 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

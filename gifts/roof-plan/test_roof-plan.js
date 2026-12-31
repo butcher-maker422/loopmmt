@@ -284,7 +284,7 @@ t('the exports and sentences are frozen, and the edge says what it does not do',
 t('browser attach', () => {
   const vm = require('vm');
   const ctx = { window: {} };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'roof-plan.js'), 'utf8').split('// ---- CLI')[0], ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'roof-plan.js'), 'utf8').replace(/^#!.*/, ''), ctx);
   assert.strictEqual(ctx.window.ForestGifts['roof-plan'].plan(HOUSE(), S('gable')).regions.length, 2);
 });
 

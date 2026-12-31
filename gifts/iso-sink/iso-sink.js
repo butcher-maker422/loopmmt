@@ -41,6 +41,7 @@
    Zero dependencies. MIT. Node or browser.
 */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 1;
 const HX = 8, HY = 4, VZ = 8;                       // half-width, half-height of a top, height of a block, in px
@@ -226,7 +227,7 @@ function main(argv) {
     const a = argv[i];
     if (a === '--faces') continue;
     if (a === '--turn' || a === '--cut' || a === '--window') { i++; continue; }
-    process.stdout.write(HELP + '\n'); return 2;
+    process.stderr.write(HELP + '\n'); return 2;
   }
   if (val('--turn') !== undefined) opts.turn = num(val('--turn'));
   if (val('--cut') !== undefined) opts.cut = num(val('--cut'));
@@ -247,3 +248,4 @@ function main(argv) {
 
 // exitCode, never process.exit(): exit() ends node before a piped stdout drains (lattice D9)
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+})();

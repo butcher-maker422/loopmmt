@@ -67,6 +67,7 @@
  * browser with no require. MIT.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ------------------------------------------------------------------ *
  * SHA-256 core — vendored from the `sha256` gift (FIPS 180-4),        *
@@ -349,3 +350,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

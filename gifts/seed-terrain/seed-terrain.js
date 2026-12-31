@@ -52,6 +52,7 @@
    file.
 */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 1;
 const SIZES = { small: 0, medium: 1, large: 2, huge: 3 };
@@ -304,7 +305,7 @@ function main(argv) {
   const say = (s) => process.stdout.write(s + '\n');
   const refuse = (res) => { process.stderr.write(JSON.stringify(res) + '\n'); return 3; };
   const cmd = argv[0];
-  if (!cmd || cmd === '--help' || cmd === '-h') { say(HELP); return cmd ? 0 : 2; }
+  if (cmd === '--help' || cmd === '-h') { say(HELP); return 0; }
   const flag = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
   const num = (name) => {
     const t = flag(name);
@@ -340,10 +341,11 @@ function main(argv) {
     return emit('{"side":' + g.side + ',"zMin":' + g.zMin + ',"zMax":' + g.zMax + ',"ground":' +
       JSON.stringify(g.ground) + '}');
   }
-  say(HELP); return 2;
+  process.stderr.write(HELP + '\n'); return 2;
 }
 
 // exitCode, never process.exit(): exit() ends node before a piped stdout drains, cutting a large grid at 64 KiB
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
   process.exitCode = main(process.argv.slice(2));
 }
+})();

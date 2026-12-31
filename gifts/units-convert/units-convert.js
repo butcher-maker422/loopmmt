@@ -47,6 +47,7 @@
  *   figures — it returns the full-precision double and leaves rounding to you.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 function blank() { return { ok: false, value: null, from: "", to: "", dimension: "" }; }
 
@@ -171,3 +172,4 @@ function main(argv) {
 if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

@@ -11,6 +11,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness but the seed's, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = "murmuration flies a flock whose shape nobody wrote, each bird minding the few nearest it; it does NOT draw it, know a hawk, a tree or the wind, or keep the flock's long side where it was through a turn, as real starlings do.";
@@ -323,3 +324,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'murmuration');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

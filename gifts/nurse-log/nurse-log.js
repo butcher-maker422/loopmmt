@@ -12,6 +12,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'nurse-log makes up the top of one rotting log, the same every time for the same key and years; it does NOT know how fast a log rots (left is yours), draw a picture, or say what grew on a real one.';
@@ -253,3 +254,4 @@ function cli() {
   fullWrite(argv[0] === 'show' ? show(r) : canonical(r) + '\n', 1, 'nurse-log');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

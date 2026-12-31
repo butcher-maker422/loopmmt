@@ -69,6 +69,7 @@
    doubles). Division by an interval containing zero is refused, not split.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var OPS = { "+": true, "-": true, "*": true, "/": true };
 
@@ -236,3 +237,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

@@ -72,6 +72,7 @@
    are depth 1.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ==================================================================
    THE PURE CORE — walk(provider, opts) -> [entry, ...]
@@ -298,3 +299,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

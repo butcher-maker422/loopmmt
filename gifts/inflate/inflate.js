@@ -13,6 +13,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'inflate opens what zlib, gzip and zip pack, and checks its sum where it carries one; it does NOT pack anything, open bzip2, xz, zstd or brotli, use a preset dictionary, or find where the packed bytes begin.';
@@ -284,3 +285,4 @@ function cli() {
   try { for (let o = 0; o < r.out.length;) o += fs.writeSync(1, r.out, o, r.out.length - o); } catch (e) { if (e.code !== 'EPIPE') { process.stderr.write('inflate: cannot write the whole output (' + e.code + ')\n'); process.exitCode = 5; } }
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

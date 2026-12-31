@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'used-to-it knows how strong a thing was and when; it does NOT know whether it was dangerous.';
 const HELP = 'used-to-it' + ' ' + VERSION + ' — whether something is still worth jumping at, after everything like it that came before.' + '\n\n  node used-to-it.js at CASE.json\n\nCASE   ' + '{"ear": {"line": 60, "span": 20, "fades": 10}, "came": [[when, how strong], ...]}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -48,3 +49,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, hear, KEEPS, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['used-to-it'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

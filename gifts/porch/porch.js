@@ -32,6 +32,7 @@
    Zero dependencies. MIT. Node or browser. No clock, no randomness, no network.
 */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 1;
 const FRONTS = Object.freeze({ s: 0, e: 1, n: 2, w: 3 });        // the front drawn as the near-left face
@@ -248,3 +249,4 @@ function cli() {
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts.porch = api; }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

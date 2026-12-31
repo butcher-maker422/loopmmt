@@ -12,6 +12,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'copse says which kind each place is, so that kinds stand in groups; it does NOT choose the places, set how many of each kind there are exactly, keep two kinds apart, or know what any kind is.';
@@ -237,3 +238,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'copse');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

@@ -45,6 +45,7 @@
 */
 
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // The one charset rule: a branch name is a non-empty token of [A-Za-z0-9._-].
 // (The callsign-safe alphabet — reuse the charset rule, do not re-invent it.)
@@ -235,3 +236,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

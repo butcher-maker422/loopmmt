@@ -11,6 +11,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'eclipse says which shapes of a painted picture nobody can see, because shapes painted later cover them whole; it does NOT know what is see-through, what a hand can still reach, or what shows when the picture turns, and a renderer that softens or rounds edges can show a hair of what it names hidden.';
@@ -300,3 +301,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'eclipse');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

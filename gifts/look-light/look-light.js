@@ -40,6 +40,7 @@
 
    MIT License. No dependencies. No network, no clock, no randomness. */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.2';
 const EDGE = 'look-light relights an iso-picture by the sun\'s position; it does NOT draw the lattice (iso-sink does), '
@@ -238,7 +239,7 @@ function main(argv) {
   if (argv[0] === '--selftest') return selftest();
   const i = argv.indexOf('--turn'), j = argv.indexOf('--sun'), q = argv.indexOf('--normals'), m = argv.indexOf('--emissive');
   if (argv[0] !== 'light' || argv.length !== 6 + (q < 0 ? 0 : 2) + (m < 0 ? 0 : 2) || i < 0 || j < 0) {
-    process.stderr.write('usage: node look-light.js light PICTURE.svg --turn K --sun ALT,AZ [--normals NORMALS.json] [--emissive EMISSIVE.json] · --selftest\n'); return 2;
+    const asked = argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h'); (asked ? process.stdout : process.stderr).write('usage: node look-light.js light PICTURE.svg --turn K --sun ALT,AZ [--normals NORMALS.json] [--emissive EMISSIVE.json] · --selftest\n'); return asked ? 0 : 2;
   }
   let normals, emissive;
   if (q >= 0) {
@@ -263,3 +264,4 @@ const api = { VERSION, EDGE, SIN, NORMAL_UNIT, light, facing, level, levelOf, si
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['look-light'] = api; }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+})();

@@ -36,6 +36,7 @@
  * PORTABILITY: pure JS on plain arrays/strings — identical in Node and the browser.
  */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // ---- palettes (the ONLY source of color; no free-form color input) --------------
 // Named, closed sets. A series at index i is painted PALETTES[name][i % len].
@@ -314,3 +315,4 @@ if (typeof module !== 'undefined' && module.exports) {
 if (typeof require !== 'undefined' && require.main === module) {
   main();
 }
+})();

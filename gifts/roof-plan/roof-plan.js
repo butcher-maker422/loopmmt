@@ -20,6 +20,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.3';
 const EDGE = 'roof-plan splits a building\'s top into roof regions and writes each one\'s roof-form request; it does NOT '
@@ -417,3 +418,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

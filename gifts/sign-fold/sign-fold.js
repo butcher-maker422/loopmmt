@@ -15,6 +15,7 @@
  * License: MIT. SPDX-License-Identifier: MIT
  */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // ---- core (pure) ----------------------------------------------------------
 
@@ -142,3 +143,4 @@ if (typeof module !== 'undefined' && module.exports) {
   window.ForestGifts = window.ForestGifts || {};
   window.ForestGifts.signFold = { fold: fold, signOf: signOf, computeRecord: computeRecord };
 }
+})();

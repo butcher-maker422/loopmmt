@@ -1,0 +1,1479 @@
+# Loop MMT — corpus shard 134/146
+
+> Bundle 134 of 146 in the excavation shard set. The authoritative tree is https://loopmmt.com/corpus-manifest.json; the shard index is https://loopmmt.com/corpus-shards.json. Read every shard (or account for each skipped node by coverage class) to complete a full excavation. See The Reckoning for the coverage-ledger and final-report contract.
+
+Nodes in this shard: 3 (/gifts/the-oracle/, /gifts/timekeeper/, /gifts/timeline/)
+
+---
+
+# The Oracle: Seeded, reproducible A/B assignment — a Loop MMT gift
+https://loopmmt.com/gifts/the-oracle/
+[coverage: optional · branch: gifts]
+
+Which Prompt Variant Did Run #4173 Get? Make It a Fact You Can Recompute. decide ← all gifts
+
+The Oracle
+
+Seeded, reproducible A/B assignment
+
+A reproducible seeded-decision engine for prompt A/B. Name your variants, commit a seed at a moment, and it deterministically picks one -- writing a replayable receipt so the exact same pick can be re-derived on any machine, forever. The pick is reversal-indexed (the shape borrowed from the dwell gift): the seed and moment define a phase, and the chosen variant is a pure function of that phase (pick = (phase*k)//n, default n=k), integer-exact with no float and no randomness. Every cast emits a receipt (the variant list plus the two integers that made the pick); replay re-derives the pick from the receipt alone, and a --ledger collects a batch of assignments into one replayable file. Waiting a full lap is free -- the winding number is discarded, so an extra lap never changes the pick. Python stdlib only, offline, deterministic.
+
+The honest edge
+
+the-oracle makes an assignment reproducible and auditable; it does not make it fair, uniform, or unbiased -- a chosen (seed, moment, n) can skew which variant wins, and reproducing a skewed pick reproduces the skew. It does not run your prompts, call any model, score a variant, or tell you which is better. It decides which variant, reproducibly; it does not decide whether the experiment was sound. Reproducible, not random.
+
+Run it
+
+python3 the-oracle.py pick --seed 7 --moment 19 --variants A,B,C && python3 the-oracle.py cast --seed 7 --moment 19 --variants A,B --ledger runs.jsonl
+test_the-oracle.py (16/16, mutation-bitten independent reference oracle: reproducible pick, free-hold lap-invariant, replay round-trip, ledger append, the four guard refusals) + --selftest (14/14: deterministic core, byte-identical receipt across runs)
+Python stdlib only, deterministic
+
+How far it's been tried
+
+In use
+
+It passes 16 tests of its own. The person who wrote it wrote those too.
+
+Nobody's tried it on every small case yet, so take what it says as well tested and not as proved.
+
+One of our own programs uses it.
+
+The code — every file that ships
+
+the-oracle.py 309 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""the-oracle.py -- a reproducible seeded-decision engine for prompt A/B (and A/B/C/...).
+
+You are testing prompt variants and you want the assignment to be a FACT you can
+reproduce, not a hidden coin-flip that quietly contaminates the experiment. the-oracle
+turns a decision into an audit record: you name your variants, you commit a seed at a
+moment, and it deterministically picks one -- writing a replayable receipt so the exact
+same pick can be re-derived on any machine, forever.
+
+The pick is reversal-indexed, the shape borrowed from `dwell` (the pure router gift):
+the seed and the moment define a phase, and the variant is a pure function of that phase.
+
+phase(seed, moment, n) = (moment - seed) mod n # in [0, n)
+pick_index(seed, moment, n, k) = (phase * k) // n # in [0, k), one of k variants
+
+There is no separate randomness step. Given (seed, moment, n, k) the chosen variant is
+determined -- integer-exact, no float, byte-replayable. A `Ballot` records a decision as
+the variant list plus the two integers that produced it, and `replay(ballot)` recomputes
+the pick from them, so a decision is an audit record you re-derive, never an opinion you
+have to trust. Every decision also carries a run/trace id and lands in a JSONL ledger, so
+a batch of A/B assignments is a replayable receipt file.
+
+HONEST CEILING. the-oracle makes an assignment REPRODUCIBLE and AUDITABLE; it does not
+make it fair, uniform, or unbiased -- a chosen (seed, moment, n) can skew which variant
+wins, and reproducing a skewed pick reproduces the skew. It does not run your prompts,
+call any model, score a variant, or tell you which variant is better. It decides WHICH
+variant, reproducibly; it does not decide whether the experiment was sound. Reproducible,
+not random.
+
+python3 the-oracle.py pick --seed 7 --moment 19 --variants A,B,C # -> the chosen variant
+python3 the-oracle.py cast --seed 7 --moment 19 --variants A,B --trace RUN # -> pick + ledger receipt
+python3 the-oracle.py replay --ballot ballot.json # -> re-derive a recorded pick
+python3 the-oracle.py --selftest # deterministic core, byte-identical
+python3 the-oracle.py --help
+
+Python 3 stdlib only, no dependencies, offline, deterministic core.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from typing import List, NamedTuple
+
+__all__ = ["phase", "winding", "pick_index", "Ballot", "cast", "replay", "OracleError"]
+
+_LEDGER_DEFAULT = "the-oracle-ledger.jsonl"
+
+class OracleError(ValueError):
+"""A malformed oracle call -- bad resolution, empty variant list, or moment before seed."""
+
+def _validate(seed: int, moment: int, n: int, k: int) -> None:
+for name, val in (("seed", seed), ("moment", moment), ("n", n), ("k", k)):
+if not isinstance(val, int) or isinstance(val, bool):
+raise OracleError(f"{name} must be a plain int, got {val!r}")
+if n < 1:
+raise OracleError(f"n (loop resolution) must be >= 1, got {n}")
+if k < 1:
+raise OracleError(f"k (variant count) must be >= 1, got {k}")
+if k > n:
+# You cannot quantize a loop of n ticks into more than n distinguishable picks.
+raise OracleError(f"k must be <= n (k<=n is a wall), got k={k} n={n}")
+if moment < seed:
+# Seed is committed first; the moment of decision follows it on a monotone clock.
+raise OracleError(f"moment ({moment}) must be >= seed ({seed})")
+
+def phase(seed: int, moment: int, n: int) -> int:
+"""Where on the loop the decision sits, in [0, n). Winding (full laps) is folded out."""
+_validate(seed, moment, n, k=1)
+return (moment - seed) % n
+
+def winding(seed: int, moment: int, n: int) -> int:
+"""
+How many full laps passed between seed and moment -- the coordinate the pick discards.
+Read-only: the pick never depends on it, so waiting a full lap changes nothing (free-hold).
+"""
+_validate(seed, moment, n, k=1)
+return (moment - seed) // n
+
+def pick_index(seed: int, moment: int, n: int, k: int) -> int:
+"""
+The engine. Returns the chosen variant index in [0, k), a pure function of the phase.
+Integer-exact, total, byte-replayable. Adding a full lap (n) to the moment is a no-op.
+"""
+_validate(seed, moment, n, k)
+return ((moment - seed) % n * k) // n
+
+class Ballot(NamedTuple):
+"""An audit record of one decision: the variant list plus the two integers that made it."""
+variants: List[str]
+seed: int
+moment: int
+n: int
+
+def _resolution(n: int, k: int) -> int:
+"""Default loop resolution. If the caller gave an explicit n we honor it (a coarser loop
+lets you dial finer moments before the pick moves). The default is n=k -- the finest
+useful resolution, where each unit of `moment` advances the pick by exactly one variant
+(pick = (moment-seed) mod k) and free-hold still holds (adding k to the moment is a no-op)."""
+return n if n is not None else k
+
+def cast(variants: List[str], seed: int, moment: int, n: int = None) -> dict:
+"""
+Decide which variant, reproducibly, and return a full receipt dict (a Ballot + the pick).
+`n` defaults to k*12 so the phase has room; the pick is exact regardless of n's value.
+"""
+if not variants:
+raise OracleError("variants must be a non-empty list")
+if len(set(variants))!= len(variants):
+raise OracleError(f"variants must be distinct, got {variants!r}")
+k = len(variants)
+nn = _resolution(n, k)
+idx = pick_index(seed, moment, nn, k)
+return {
+"variants": list(variants),
+"seed": seed,
+"moment": moment,
+"n": nn,
+"k": k,
+"phase": phase(seed, moment, nn),
+"winding": winding(seed, moment, nn),
+"pick_index": idx,
+"pick": variants[idx],
+}
+
+def replay(ballot: dict) -> str:
+"""
+Recompute the variant a recorded ballot produced, from the ballot alone. Because the
+engine is pure, replay(ballot) == the pick that produced it -- an audit record you
+re-derive, never an opinion to trust.
+"""
+variants = ballot["variants"]
+k = len(variants)
+idx = pick_index(int(ballot["seed"]), int(ballot["moment"]), int(ballot["n"]), k)
+return variants[idx]
+
+def _append_ledger(path: str, record: dict) -> None:
+"""Append one decision as a sorted-keys compact JSON line -- byte-stable across runs."""
+with open(path, "a", encoding="utf-8") as fh:
+fh.write(json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
+
+# ---- CLI ---------------------------------------------------------------------------------------------
+def _parse_variants(s: str) -> List[str]:
+parts = [p.strip() for p in s.split(",")]
+parts = [p for p in parts if p!= ""]
+if not parts:
+raise OracleError("--variants must list at least one non-empty label, comma-separated")
+return parts
+
+def _cmd_pick(args) -> int:
+r = cast(_parse_variants(args.variants), args.seed, args.moment, args.n)
+print(r["pick"])
+return 0
+
+def _cmd_cast(args) -> int:
+r = cast(_parse_variants(args.variants), args.seed, args.moment, args.n)
+record = {"trace": args.trace, **r}
+if args.ledger:
+_append_ledger(args.ledger, record)
+# human line to stdout, receipt shape to the ledger
+sys.stderr.write(
+f"[the-oracle] trace={args.trace} phase={r['phase']} pick_index={r['pick_index']} "
+f"-> {r['pick']} (ledger: {args.ledger or 'none'})\n"
+)
+print(json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+return 0
+
+def _cmd_replay(args) -> int:
+with open(args.ballot, encoding="utf-8") as fh:
+ballot = json.load(fh)
+print(replay(ballot))
+return 0
+
+def _cmd_demo(args) -> int:
+variants = ["A", "B", "C"]
+print(f"variants={variants}, seed=7")
+print("moment | phase winding -> pick")
+for moment in range(7, 7 + 13):
+r = cast(variants, 7, moment, None)
+print(f"{moment:6d} | {r['phase']:5d} {r['winding']:7d} -> {r['pick']}")
+return 0
+
+def _selftest() -> int:
+checks = []
+
+def ck(name, cond):
+checks.append((name, bool(cond)))
+
+# 1. pure + total: same inputs -> same pick, always
+ck("deterministic", pick_index(7, 19, 12, 3) == pick_index(7, 19, 12, 3))
+# 2. free-hold: adding a full lap (n) to moment never changes the pick
+ck("free-hold", pick_index(7, 19, 12, 3) == pick_index(7, 19 + 12, 12, 3))
+# 3. pick in range [0, k)
+ck("in-range", all(0 <= pick_index(3, m, 12, 4) < 4 for m in range(3, 40)))
+# 4. phase in [0, n)
+ck("phase-range", all(0 <= phase(0, m, 10) < 10 for m in range(0, 30)))
+# 5. replay reproduces cast
+r = cast(["A", "B", "C"], 7, 19, None)
+ck("replay-matches", replay(r) == r["pick"])
+# 6. k==1 always picks the sole variant
+ck("k1", cast(["only"], 5, 99, None)["pick"] == "only")
+# 7. integer-exact boundary: (phase*k)//n is floor at a segment edge
+ck("floor-boundary", pick_index(0, 4, 12, 3) == (4 * 3) // 12)
+# 8. distinct-variant guard
+try:
+cast(["A", "A"], 0, 0, None); ck("distinct-guard", False)
+except OracleError:
+ck("distinct-guard", True)
+# 9. moment<seed refused
+try:
+pick_index(10, 3, 12, 2); ck("moment-order-guard", False)
+except OracleError:
+ck("moment-order-guard", True)
+# 10. k>n refused
+try:
+pick_index(0, 0, 3, 4); ck("k-le-n-wall", False)
+except OracleError:
+ck("k-le-n-wall", True)
+# 11. bool rejected as int (True is not a plain int here)
+try:
+pick_index(True, 0, 12, 2); ck("no-bool", False)
+except OracleError:
+ck("no-bool", True)
+# 12. byte-identical receipt across two casts (deterministic serialization)
+a = json.dumps(cast(["A", "B"], 1, 5, None), sort_keys=True, separators=(",", ":"))
+b = json.dumps(cast(["A", "B"], 1, 5, None), sort_keys=True, separators=(",", ":"))
+ck("byte-identical-receipt", a == b)
+# 13. winding discarded from routing but readable
+ck("winding-readable", winding(0, 25, 12) == 2 and pick_index(0, 25, 12, 3) == pick_index(0, 1, 12, 3))
+# 14. empty variants refused
+try:
+cast([], 0, 0, None); ck("empty-guard", False)
+except OracleError:
+ck("empty-guard", True)
+
+passed = sum(1 for _, ok in checks if ok)
+failed = len(checks) - passed
+for name, ok in checks:
+if not ok:
+print(f" FAIL: {name}")
+tag = "GREEN" if failed == 0 else "RED"
+print(f"{tag}: {passed} checks passed, {failed} failed [the-oracle]")
+return 0 if failed == 0 else 1
+
+def main(argv=None) -> int:
+argv = list(sys.argv[1:] if argv is None else argv)
+if "--selftest" in argv:
+return _selftest()
+p = argparse.ArgumentParser(
+prog="the-oracle.py",
+description="a reproducible seeded-decision engine for prompt A/B (reversal-indexed pick)",
+)
+sub = p.add_subparsers(dest="cmd")
+
+pp = sub.add_parser("pick", help="print the chosen variant")
+pp.add_argument("--seed", type=int, required=True)
+pp.add_argument("--moment", type=int, required=True)
+pp.add_argument("--variants", required=True, help="comma-separated labels, e.g. A,B,C")
+pp.add_argument("--n", type=int, default=None, help="loop resolution (default k*12)")
+pp.set_defaults(fn=_cmd_pick)
+
+pc = sub.add_parser("cast", help="pick + emit a replayable receipt (optionally to a ledger)")
+pc.add_argument("--seed", type=int, required=True)
+pc.add_argument("--moment", type=int, required=True)
+pc.add_argument("--variants", required=True)
+pc.add_argument("--n", type=int, default=None)
+pc.add_argument("--trace", default="RUN", help="a run/trace id stamped on the receipt")
+pc.add_argument("--ledger", default=None, help="append the receipt to this JSONL ledger")
+pc.set_defaults(fn=_cmd_cast)
+
+pr = sub.add_parser("replay", help="re-derive a recorded pick from a ballot json")
+pr.add_argument("--ballot", required=True, help="a receipt json (from cast)")
+pr.set_defaults(fn=_cmd_replay)
+
+pd = sub.add_parser("demo", help="a small decision table")
+pd.set_defaults(fn=_cmd_demo)
+
+args = p.parse_args(argv)
+if not getattr(args, "fn", None):
+p.print_help()
+return 0
+try:
+return args.fn(args)
+except OracleError as e:
+sys.stderr.write(f"the-oracle: {e}\n")
+return 2
+
+if __name__ == "__main__":
+raise SystemExit(main())
+
+test_the-oracle.py 122 lines on GitHub →
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""test_the-oracle.py -- independent mutation-bitten oracle for the-oracle gift.
+
+Invokes the tool as a SUBPROCESS (never imports it), so each check bites a load-bearing
+behavior: deleting the behavior from the tool makes a check fail. The reference picks are
+recomputed here from first principles ((moment-seed) mod k for the default n=k), so this
+file is an independent oracle, not an echo of the implementation.
+"""
+import json
+import subprocess
+import sys
+import os
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "the-oracle.py")
+
+_checks = []
+
+def ck(name, cond):
+_checks.append((name, bool(cond)))
+
+def run(args, expect_exit=0):
+r = subprocess.run([sys.executable, TOOL] + args, capture_output=True, text=True)
+if r.returncode!= expect_exit:
+return None, r
+return r.stdout.strip(), r
+
+def ref_pick(variants, seed, moment):
+"""Independent reference: default resolution n=k, pick = (moment-seed) mod k."""
+k = len(variants)
+return variants[((moment - seed) % k * k) // k]
+
+# 1. pick prints the chosen variant, matching the independent reference
+for seed, moment, variants in [(7, 19, ["A", "B", "C"]), (0, 5, ["x", "y"]), (3, 3, ["only-a", "b", "c", "d"])]:
+out, r = run(["pick", "--seed", str(seed), "--moment", str(moment),
+"--variants", ",".join(variants)])
+ck(f"pick {seed},{moment},{variants}", out == ref_pick(variants, seed, moment))
+
+# 2. free-hold: adding a full lap (k) to the moment yields the same pick
+out_a, _ = run(["pick", "--seed", "1", "--moment", "4", "--variants", "A,B,C"])
+out_b, _ = run(["pick", "--seed", "1", "--moment", "7", "--variants", "A,B,C"]) # 7 = 4 + k(3)
+ck("free-hold (lap invariant)", out_a is not None and out_a == out_b)
+
+# 3. determinism: same call twice -> identical output
+o1, _ = run(["pick", "--seed", "9", "--moment", "31", "--variants", "P,Q,R,S"])
+o2, _ = run(["pick", "--seed", "9", "--moment", "31", "--variants", "P,Q,R,S"])
+ck("determinism", o1 is not None and o1 == o2)
+
+# 4. cast emits a valid JSON receipt on stdout, and it round-trips through replay
+out, r = run(["cast", "--seed", "7", "--moment", "20", "--variants", "A,B,C", "--trace", "T1"])
+receipt = None
+try:
+receipt = json.loads(out)
+except Exception:
+receipt = None
+ck("cast emits json receipt", receipt is not None and receipt.get("pick") == ref_pick(["A", "B", "C"], 7, 20))
+ck("cast stamps trace", receipt is not None and receipt.get("trace") == "T1")
+
+# 5. cast receipt is byte-identical across runs (deterministic serialization)
+c1, _ = run(["cast", "--seed", "2", "--moment", "6", "--variants", "A,B"])
+c2, _ = run(["cast", "--seed", "2", "--moment", "6", "--variants", "A,B"])
+ck("cast byte-identical", c1 is not None and c1 == c2)
+
+# 6. replay re-derives the recorded pick from a ballot file alone
+if receipt is not None:
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+json.dump(receipt, fh)
+ballot_path = fh.name
+out, r = run(["replay", "--ballot", ballot_path])
+ck("replay reproduces cast", out == receipt["pick"])
+os.unlink(ballot_path)
+else:
+ck("replay reproduces cast", False)
+
+# 7. ledger receives an appended receipt line when --ledger is given
+with tempfile.TemporaryDirectory() as td:
+ledger = os.path.join(td, "led.jsonl")
+run(["cast", "--seed", "1", "--moment", "5", "--variants", "A,B", "--trace", "L1", "--ledger", ledger])
+run(["cast", "--seed", "1", "--moment", "6", "--variants", "A,B", "--trace", "L2", "--ledger", ledger])
+lines = [l for l in open(ledger).read().splitlines() if l.strip()]
+ck("ledger appends per cast", len(lines) == 2)
+ck("ledger lines are json", all(json.loads(l).get("trace") in ("L1", "L2") for l in lines))
+
+# 8. moment < seed is refused with exit 2 (the monotone-clock guard)
+out, r = run(["pick", "--seed", "10", "--moment", "3", "--variants", "A,B"], expect_exit=2)
+ck("moment<seed refused (exit 2)", r.returncode == 2 and "moment" in r.stderr)
+
+# 9. distinct-variant guard: duplicate labels refused
+out, r = run(["pick", "--seed", "0", "--moment", "0", "--variants", "A,A"], expect_exit=2)
+ck("duplicate variants refused", r.returncode == 2)
+
+# 10. --selftest runs and reports GREEN
+out, r = run(["--selftest"])
+ck("selftest green", r.returncode == 0 and "GREEN" in r.stdout)
+
+# 11. empty variants refused
+out, r = run(["pick", "--seed", "0", "--moment", "0", "--variants", ",,"], expect_exit=2)
+ck("empty variants refused", r.returncode == 2)
+
+# 12. pick is always in the variant set (property over a range)
+allin = True
+for m in range(5, 25):
+o, _ = run(["pick", "--seed", "5", "--moment", str(m), "--variants", "A,B,C,D"])
+if o not in ("A", "B", "C", "D"):
+allin = False
+break
+ck("pick always in set", allin)
+
+passed = sum(1 for _, ok in _checks if ok)
+failed = len(_checks) - passed
+for name, ok in _checks:
+if not ok:
+print(f" FAIL: {name}")
+tag = "GREEN" if failed == 0 else "RED"
+print(f"{tag}: {passed} assertions passed, {failed} failed [test_the-oracle]")
+sys.exit(0 if failed == 0 else 1)
+
+Take the whole folder →
+MIT
+Python stdlib only, deterministic
+
+---
+
+# Timekeeper: Clock types with pause conditions — a Loop MMT gift
+https://loopmmt.com/gifts/timekeeper/
+[coverage: optional · branch: gifts]
+
+The Clock Stops When You Do. count ← all gifts
+
+Timekeeper
+
+Clock types with pause conditions
+
+Whose time is it, and what stops it? Say a count is one person's, shared, a made world's, the day outside or a machine's, and what stops it follows: yours stops while you're paused, away, under another window or asleep with the lid shut, and a match two people are in never stops because one of them stepped out. Stops are a set, so closing Settings doesn't end a pause. Any speed, in whole numbers, so small steps never drift from big ones. No clock read: you supply the ticks, and the same log gives the same answer every time. Built for a play clock, a time-on-task counter, a match, a made world's days. Zero dependencies, JavaScript, browser or Node.
+
+The honest edge
+
+timekeeper counts elapsed ticks from a typed event stream and says what stopped the count; it does NOT read a clock or schedule a timer, does NOT decide whether anybody is there (you tell it), does NOT draw or format a time, and does NOT keep a history of the stops.
+
+Run it
+
+node timekeeper.js --whose person --slept 10 --at 200 < events.jsonl
+test_timekeeper.js (31/31: every kind against every reason, two reasons at once, a match one of two walks away from, speeds and the parts of a tick, sleep at the limit and one short of it, a saved count picked back up, eighteen hostile events and eight bad configs refused by name with the state untouched, 100,000 events at five fields, byte-identical replay, the README's own example, the command line and its exits, the browser attach) + kill sheet 17/17 + an independent second implementation on 2,000 made logs
+JavaScript, zero dependencies, deterministic, whole numbers
+
+How far it's been tried
+
+Only tried by us so far
+
+It passes 31 tests of its own. The person who wrote it wrote those too.
+
+Nobody's tried it on every small case yet, so take what it says as well tested and not as proved.
+
+The code — every file that ships
+
+timekeeper.js 213 lines on GitHub →
+#!/usr/bin/env node
+/* timekeeper.js — a dependency-free, deterministic reducer that counts elapsed time and knows what stops it.
+
+WHY THIS EXISTS. Every app that shows how long you've been at something writes the same code and gets the same things
+wrong: the count runs under an open settings window, runs in a locked phone, starts again when you close a window over a
+paused game, adds nine hours to a laptop shut overnight, and stops for two people because one of them stepped away.
+
+THE RULES (the whole contract).
+* A count belongs to somebody. Say whose: person, shared, world, day or machine. What stops it follows from that.
+* Stops are a set. Each is a reason, and it runs again only when every one of them is gone.
+* A reason that doesn't stop this kind is heard and changes nothing, so an app can report all it notices.
+* With sleptTicks set, a gap that long between two events means the machine was asleep, and the gap isn't counted.
+* Time is a tick you supply. Nothing here reads a clock or sets a timer.
+
+THE INPUT. The typed stream input-event-router emits ({seq, t, type, payload}). Four types: stop and go with
+payload.why, pace with payload.percent, and beat (nothing happened, and we're awake).
+
+USAGE
+node timekeeper.js [--whose KIND] [--slept N] [--start T] [--at T] < events.jsonl
+node timekeeper.js --kinds
+node timekeeper.js --help
+
+Released under MIT. Its edge, printed in the README and --help: this counts elapsed ticks from a typed event stream and
+says what stopped the count; it does NOT read a clock or schedule a timer, does NOT decide whether anybody is there (you
+tell it), does NOT draw or format a time, and does NOT keep a history of the stops.
+*/
+"use strict";
+(function () {
+
+var EDGE = "timekeeper counts elapsed ticks from a typed event stream and says what stopped the count; it does NOT read a " +
+"clock or schedule a timer, does NOT decide whether anybody is there (you tell it), does NOT draw or format a time, and " +
+"does NOT keep a history of the stops.";
+
+var WHOSE = {
+person: { counts: "time somebody spends on something", stops: ["paused", "away", "covered", "busy", "quiet", "asleep"]},
+shared: { counts: "time two or more people are in together", stops: ["agreed"]},
+world: { counts: "time in a made place", stops: ["paused", "away", "covered", "busy", "asleep"]},
+day: { counts: "the day outside", stops: []},
+machine: { counts: "a wait, a save or a heartbeat nobody is shown", stops: []}
+};
+var REASONS = ["paused", "away", "covered", "busy", "quiet", "asleep", "agreed"];
+var TYPES = ["stop", "go", "pace", "beat"];
+var DEFAULT_CONFIG = { whose: "person", sleptTicks: null};
+var MOST = Number.MAX_SAFE_INTEGER || 9007199254740991;
+
+function isInt(v) { return typeof v === "number" && isFinite(v) && Math.floor(v) === v;}
+function isPlainObject(v) { return v!== null && typeof v === "object" &&!Array.isArray(v);}
+function known(whose) { return typeof whose === "string" && Object.prototype.hasOwnProperty.call(WHOSE, whose);}
+function heard(whose, why) { return WHOSE[whose].stops.indexOf(why)!== -1;}
+
+/* checkConfig(cfg) -> { ok: true, cfg} | { ok: false, reason} */
+function checkConfig(cfg) {
+var c = cfg === undefined? DEFAULT_CONFIG: cfg;
+if (!isPlainObject(c)) return { ok: false, reason: "config-not-object"};
+var w = c.whose === undefined? DEFAULT_CONFIG.whose: c.whose;
+if (!known(w)) return { ok: false, reason: "whose-not-known"};
+var s = c.sleptTicks === undefined? DEFAULT_CONFIG.sleptTicks: c.sleptTicks;
+if (s!== null &&!(isInt(s) && s >= 1)) return { ok: false, reason: "slept-not-positive-int"};
+return { ok: true, cfg: { whose: w, sleptTicks: s}};
+}
+
+/* runs(whose, reasons) -> boolean: does this kind of count run while these are so? For an app that keeps its own record.
+A reason that isn't one of ours ("" for "nothing's stopping it") stops nothing. An unknown kind throws: it's a typing slip. */
+function runs(whose, reasons) {
+if (!known(whose)) throw new Error("Whose time is it? One of " + Object.keys(WHOSE).join(", ") + ", not " + String(whose));
+return!(reasons || []).some(function (r) { return heard(whose, r);});
+}
+
+/* state0(startTick, before) — the first state. Five fields, never a history.
+ran: hundredths of a tick counted; last: the last tick seen; percent: the speed (100 is ordinary); held: the reasons
+stopping it now; count: events folded. `before` is whole ticks already counted, for picking a saved count back up.
+A start that isn't a whole number throws: answering 0 would quietly lose somebody's time. */
+function state0(startTick, before) {
+var s = startTick === undefined? 0: startTick, b = before === undefined? 0: before;
+if (!isInt(s) || s < 0) throw new Error("The start is a whole number of ticks, not " + String(startTick));
+if (!isInt(b) || b < 0 || b * 100 > MOST) throw new Error("The time already counted is a whole number of ticks, not " + String(before));
+return { ran: b * 100, last: s, percent: 100, held: [], count: 0};
+}
+
+/* The count at tick t, in hundredths: the one place a span is added up. */
+function upTo(state, t, cfg) {
+var span = t - state.last;
+if (state.held.length > 0) return state.ran;
+if (cfg.sleptTicks!== null && span >= cfg.sleptTicks && heard(cfg.whose, "asleep")) return state.ran;
+return state.ran + span * state.percent;
+}
+
+function whole(ran) { return Math.floor(ran / 100);}
+
+function lookAt(state, t, cfg) {
+if (!isInt(t) || t < 0) return { reject: "tick-not-int"};
+if (t < state.last) return { reject: "tick-decrease"};
+var ran = upTo(state, t, cfg);
+return ran <= MOST? { ran: ran, reject: null}: { reject: "past-counting"};
+}
+
+/* read(state, t, cfg) -> { ran, running, held, reject}: the count at tick t, with no event at t. */
+function read(state, t, cfg) {
+var c = checkConfig(cfg);
+var now = c.ok? lookAt(state, t, c.cfg): { reject: c.reason};
+if (now.reject) return { ran: null, running: null, held: null, reject: now.reject};
+return { ran: whole(now.ran), running: state.held.length === 0, held: state.held.slice(), reject: null};
+}
+
+function refuse(state, reason) { return { state: state, emit: null, reject: { reason: reason}};}
+
+/* step(state, event, cfg) -> { state, emit, reject}
+The pure reducer. emit = { t, type, ran, running, held}. A refused event leaves the state exactly as it was. */
+function step(state, event, cfg) {
+var c = checkConfig(cfg);
+if (!c.ok) return refuse(state, c.reason);
+if (!isPlainObject(event)) return refuse(state, "event-not-object");
+if (TYPES.indexOf(event.type) === -1) return refuse(state, "type-not-known");
+var p = isPlainObject(event.payload)? event.payload: {};
+if ((event.type === "stop" || event.type === "go") && REASONS.indexOf(p.why) === -1) return refuse(state, "why-not-known");
+if (event.type === "pace" &&!(isInt(p.percent) && p.percent >= 0 && p.percent <= 10000)) return refuse(state, "percent-not-known");
+var now = lookAt(state, event.t, c.cfg);
+if (now.reject) return refuse(state, now.reject);
+var held = state.held;
+if (event.type === "stop" && heard(c.cfg.whose, p.why) && held.indexOf(p.why) === -1) held = held.concat([p.why]);
+if (event.type === "go") held = held.filter(function (r) { return r!== p.why;});
+var next = { ran: now.ran, last: event.t, percent: event.type === "pace"? p.percent: state.percent,
+held: held.slice(), count: state.count + 1};
+return { state: next, reject: null,
+emit: { t: event.t, type: event.type, ran: whole(next.ran), running: held.length === 0, held: held.slice()}};
+}
+
+/* foldLog(events, cfg, startTick, before) -> { state, emits, reject} — in order, halting at the first refusal. */
+function foldLog(events, cfg, startTick, before) {
+var s = state0(startTick, before);
+var emits = [];
+for (var i = 0; i < events.length; i++) {
+var r = step(s, events[i], cfg);
+if (r.reject) return { state: s, emits: emits, reject: { index: i, reason: r.reject.reason}};
+s = r.state;
+emits.push(r.emit);
+}
+return { state: s, emits: emits, reject: null};
+}
+
+/* render(state) -> a deterministic one-line text frame (the headless surface). */
+function render(state) {
+return "timekeeper ran=" + whole(state.ran) + " held=" + (state.held.length? state.held.join(","): "-") +
+" percent=" + state.percent + " last=" + state.last + " count=" + state.count;
+}
+
+var api = { step: step, read: read, runs: runs, foldLog: foldLog, render: render, state0: state0, checkConfig: checkConfig,
+WHOSE: WHOSE, REASONS: REASONS, TYPES: TYPES, DEFAULT_CONFIG: DEFAULT_CONFIG, EDGE: EDGE};
+
+if (typeof module!== "undefined" && module.exports) module.exports = api;
+if (typeof window!== "undefined") {
+window.ForestGifts = window.ForestGifts || {};
+window.ForestGifts.timekeeper = api;
+}
+
+/* The CLI: fold a JSONL stream from stdin; print each emit, the final render and, with --at, the count at T. It sets
+process.exitCode and returns; ending the process early cuts a long fold off in a pipe. */
+function cli() {
+var argv = process.argv.slice(2);
+var HELP = "usage: node timekeeper.js [--whose KIND] [--slept N] [--start T] [--at T] < events.jsonl\n" +
+" folds a typed event stream (input-event-router's output: one {seq,t,type,payload} per line)\n" +
+" types: stop and go with payload.why, pace with payload.percent, beat\n" +
+" --whose KIND whose time it is: " + Object.keys(WHOSE).join(", ") + " (default: person)\n" +
+" --slept N a gap of N ticks between events means the machine was asleep (default: off)\n" +
+" --start T the tick the count starts from (default: 0)\n" +
+" --at T after the fold, print the count at tick T\n" +
+" --kinds print each kind and what stops it\n" +
+" prints one JSON emit per event, then the render\n" +
+" exit 0 folded, 3 an event was refused, 2 usage or a refused config\n" +
+"edge: " + EDGE + "\n";
+function say(line) { process.stdout.write(line + "\n");}
+function usage(why) { process.stderr.write(why + "\n" + HELP); process.exitCode = 2;}
+var cfg = {}, start = 0, atT = null;
+for (var i = 0; i < argv.length; i++) {
+var a = argv[i];
+if (a === "--help" || a === "-h") { process.stdout.write(HELP); return;}
+if (a === "--kinds") {
+Object.keys(WHOSE).forEach(function (k) { say(k + ": " + WHOSE[k].counts + ". Stopped by: " + (WHOSE[k].stops.join(", ") || "nothing"));});
+return;
+}
+if (["--whose", "--slept", "--start", "--at"].indexOf(a) === -1) return usage("unknown flag " + a);
+var v = argv[++i];
+if (v === undefined) return usage(a + " needs a value");
+if (a === "--whose") { cfg.whose = v; continue;}
+if (!/^[0-9]+$/.test(v)) return usage(a + " needs a whole number");
+if (a === "--slept") cfg.sleptTicks = Number(v); else if (a === "--start") start = Number(v); else atT = Number(v);
+}
+var c = checkConfig(cfg);
+if (!c.ok) return usage("refused config: " + c.reason);
+var text = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", function (d) { text += d;});
+process.stdin.on("end", function () {
+var lines = text.split("\n").filter(function (l) { return l.trim().length > 0;});
+var state = state0(start);
+for (var n = 0; n < lines.length; n++) {
+var event = null;
+try { event = JSON.parse(lines[n]);} catch (e) { say("refused " + n + " not-json"); process.exitCode = 3; return;}
+var r = step(state, event, c.cfg);
+if (r.reject) { say("refused " + n + " " + r.reject.reason); process.exitCode = 3; return;}
+state = r.state;
+say(JSON.stringify(r.emit));
+}
+say(render(state));
+if (atT === null) return;
+var m = read(state, atT, c.cfg);
+if (m.reject) { say("refused at " + m.reject); process.exitCode = 3; return;}
+say("at " + atT + " ran=" + m.ran + " running=" + (m.running? "yes": "no") + " held=" + (m.held.length? m.held.join(","): "-"));
+});
+}
+if (typeof require!== "undefined" && typeof module!== "undefined" && require.main === module) cli();
+
+})();
+
+test_timekeeper.js 165 lines on GitHub →
+/* test_timekeeper.js — the battery. Every expected number was worked by hand from Blueprint B3.1, never read off the gift.
+Run: node test_timekeeper.js */
+"use strict";
+var assert = require("assert"), child = require("child_process"), path = require("path"), fs = require("fs");
+var FILE = path.join(__dirname, "timekeeper.js"), T = require(FILE);
+var passed = 0, failed = 0;
+function test(name, fn) { try { fn(); passed++;} catch (e) { failed++; process.stdout.write("FAIL " + name + "\n " + (e && e.message) + "\n");}}
+function ev(t, type, arg) { return { t: t, type: type, payload: type === "pace"? { percent: arg}: arg? { why: arg}: {}};}
+function ran(events, cfg, at, start, before) { return T.read(T.foldLog(events, cfg, start, before).state, at, cfg).ran;}
+var PERSON = { whose: "person"};
+
+// ---- 1. whose time it is ------------------------------------------------------------------------------------------
+test("each kind and every reason that stops it, said out in full", function () {
+var said = {}; Object.keys(T.WHOSE).forEach(function (k) { said[k] = T.WHOSE[k].stops.join(" ");});
+assert.deepStrictEqual(said, { person: "paused away covered busy quiet asleep", shared: "agreed", world: "paused away covered busy asleep", day: "", machine: ""});
+assert.deepStrictEqual(T.REASONS, ["paused", "away", "covered", "busy", "quiet", "asleep", "agreed"]);
+});
+test("every kind against every reason: runs(), and the count after ten ticks of it, say the same", function () {
+Object.keys(T.WHOSE).forEach(function (k) { T.REASONS.forEach(function (r) {
+var stopsIt = T.WHOSE[k].stops.indexOf(r) >= 0;
+assert.strictEqual(T.runs(k, [r]),!stopsIt, k + " " + r);
+assert.strictEqual(ran([ev(10, "stop", r)], { whose: k}, 20), stopsIt? 10: 20, k + " " + r);
+});});
+});
+test("runs(): nothing stopping it, no reasons at all, and one of several", function () {
+assert.strictEqual(T.runs("person", [""]), true); assert.strictEqual(T.runs("person"), true); assert.strictEqual(T.runs("person", []), true);
+assert.strictEqual(T.runs("person", ["agreed", "busy"]), false); assert.strictEqual(T.runs("shared", ["away", "busy"]), true);
+});
+test("runs(): a kind that isn't one of the five throws and says the five", function () {
+["mine", "constructor", "__proto__", undefined, 3].forEach(function (k) { assert.throws(function () { T.runs(k, []);}, /person, shared, world, day, machine/);});
+});
+
+// ---- 2. stops are a set --------------------------------------------------------------------------------------------
+test("closing Settings doesn't end their pause", function () {
+var log = [ev(10, "stop", "paused"), ev(20, "stop", "busy"), ev(30, "go", "busy")];
+assert.strictEqual(ran(log, PERSON, 90), 10);
+assert.strictEqual(ran(log.concat([ev(100, "go", "paused")]), PERSON, 105), 15);
+});
+test("the same reason twice is one reason, and a go for one that isn't there changes nothing", function () {
+var s = T.foldLog([ev(1, "stop", "away"), ev(2, "stop", "away")], PERSON).state; assert.deepStrictEqual(s.held, ["away"]);
+assert.strictEqual(ran([ev(1, "stop", "away"), ev(2, "stop", "away"), ev(3, "go", "away")], PERSON, 10), 8);
+assert.strictEqual(ran([ev(5, "go", "busy")], PERSON, 10), 10);
+});
+test("a match two people are in doesn't stop for one of them", function () {
+assert.strictEqual(ran([ev(10, "stop", "away"), ev(20, "stop", "paused"), ev(30, "stop", "covered")], { whose: "shared"}, 50), 50);
+assert.strictEqual(ran([ev(10, "stop", "agreed")], { whose: "shared"}, 50), 10);
+});
+
+// ---- 3. speed -------------------------------------------------------------------------------------------------------
+test("a new speed counts from now on, never what's been counted", function () { assert.strictEqual(ran([ev(10, "pace", 300)], { whose: "world"}, 20), 40);});
+test("parts of a tick are kept, and shown rounded down", function () {
+var log = [ev(0, "pace", 33)]; assert.strictEqual(ran(log, PERSON, 3), 0); assert.strictEqual(ran(log, PERSON, 4), 1); assert.strictEqual(ran(log, PERSON, 100), 33);
+for (var i = 1; i <= 100; i++) log.push(ev(i, "beat")); assert.strictEqual(T.foldLog(log, PERSON).state.ran, 3300, "a hundred small steps is one big one");
+});
+test("no speed, and the fastest", function () { assert.strictEqual(ran([ev(5, "pace", 0)], PERSON, 500), 5); assert.strictEqual(ran([ev(0, "pace", 10000)], PERSON, 7), 700);});
+
+// ---- 4. asleep --------------------------------------------------------------------------------------------------------
+test("a gap as long as sleptTicks isn't counted; one short of it is", function () {
+var c = { whose: "person", sleptTicks: 10};
+assert.strictEqual(ran([ev(5, "beat"), ev(14, "beat")], c, 14), 14); assert.strictEqual(ran([ev(5, "beat"), ev(15, "beat")], c, 15), 5);
+assert.strictEqual(ran([ev(5, "beat"), ev(15, "beat")], c, 16), 6, "and it goes on after");
+});
+test("read() judges sleep the way the next event will", function () {
+var c = { whose: "person", sleptTicks: 10}, s = T.foldLog([ev(5, "beat")], c).state;
+[6, 14, 15, 99].forEach(function (t) { assert.strictEqual(T.read(s, t, c).ran, Math.floor(T.step(s, ev(t, "beat"), c).state.ran / 100), "at " + t);});
+});
+test("a shared count, the day and a machine's wait go on through a sleep; without sleptTicks everything does", function () {
+["shared", "day", "machine"].forEach(function (k) { assert.strictEqual(ran([ev(5, "beat"), ev(500, "beat")], { whose: k, sleptTicks: 10}, 500), 500);});
+assert.strictEqual(ran([ev(5, "beat"), ev(500, "beat")], PERSON, 500), 500);
+});
+
+// ---- 5. picking a count back up ----------------------------------------------------------------------------------------
+test("start and before", function () { assert.strictEqual(ran([ev(110, "beat")], PERSON, 120, 100, 50), 70); assert.deepStrictEqual(T.state0(), { ran: 0, last: 0, percent: 100, held: [], count: 0});});
+test("a start or a before that isn't a whole number throws, and never quietly answers 0", function () {
+[-1, 1.5, NaN, Infinity, "5", null].forEach(function (v) { assert.throws(function () { T.state0(v);}, /whole number/); assert.throws(function () { T.state0(0, v);}, /whole number/);});
+assert.throws(function () { T.state0(0, 9007199254740991);}, /whole number/);
+});
+
+// ---- 6. what it refuses -------------------------------------------------------------------------------------------------
+test("each hostile event is refused by name and moves nothing", function () {
+var s = T.foldLog([ev(5, "stop", "busy")], PERSON).state, was = JSON.stringify(s);
+[[null, "event-not-object"], [[], "event-not-object"], ["stop", "event-not-object"], [{ t: 6}, "type-not-known"], [{ t: 6, type: "constructor"}, "type-not-known"],
+[ev(4, "beat"), "tick-decrease"], [ev(-1, "beat"), "tick-not-int"], [ev(6.5, "beat"), "tick-not-int"], [ev("6", "beat"), "tick-not-int"], [ev(NaN, "beat"), "tick-not-int"],
+[ev(6, "stop"), "why-not-known"], [ev(6, "go", "Busy"), "why-not-known"], [{ t: 6, type: "stop", payload: { why: ["busy"]}}, "why-not-known"], [{ t: 6, type: "stop", payload: "busy"}, "why-not-known"],
+[ev(6, "pace"), "percent-not-known"], [ev(6, "pace", 10001), "percent-not-known"], [ev(6, "pace", -1), "percent-not-known"], [ev(6, "pace", "100"), "percent-not-known"]
+].forEach(function (p) { var r = T.step(s, p[0], PERSON); assert.strictEqual(r.reject && r.reject.reason, p[1], JSON.stringify(p[0])); assert.strictEqual(r.state, s); assert.strictEqual(r.emit, null);});
+assert.strictEqual(JSON.stringify(s), was);
+});
+test("past what a whole number can hold, it says so, in step and in read", function () {
+var s = T.state0(0), far = 9007199254740991; assert.strictEqual(T.step(s, ev(far, "beat"), PERSON).reject.reason, "past-counting"); assert.strictEqual(T.read(s, far, PERSON).reject, "past-counting");
+assert.strictEqual(T.read(s, 90071992547409, PERSON).ran, 90071992547409);
+});
+test("each bad config is refused by name, by checkConfig, step and read", function () {
+[[null, "config-not-object"], [[], "config-not-object"], [{ whose: "mine"}, "whose-not-known"], [{ whose: "constructor"}, "whose-not-known"], [{ whose: null}, "whose-not-known"],
+[{ sleptTicks: 0}, "slept-not-positive-int"], [{ sleptTicks: 1.5}, "slept-not-positive-int"], [{ sleptTicks: "9"}, "slept-not-positive-int"]
+].forEach(function (p) { assert.strictEqual(T.checkConfig(p[0]).reason, p[1]); assert.strictEqual(T.step(T.state0(), ev(1, "beat"), p[0]).reject.reason, p[1]); assert.strictEqual(T.read(T.state0(), 1, p[0]).reject, p[1]);});
+assert.deepStrictEqual(T.checkConfig().cfg, { whose: "person", sleptTicks: null}); assert.deepStrictEqual(T.checkConfig({}).cfg, T.DEFAULT_CONFIG);
+});
+test("a log halts at its first refusal and keeps what came before", function () {
+var r = T.foldLog([ev(5, "beat"), ev(3, "beat"), ev(9, "beat")], PERSON); assert.deepStrictEqual(r.reject, { index: 1, reason: "tick-decrease"}); assert.strictEqual(r.emits.length, 1); assert.strictEqual(r.state.last, 5);
+});
+
+// ---- 7. what it hands back ------------------------------------------------------------------------------------------------
+test("the emit and the reading, whole", function () {
+var r = T.step(T.state0(), ev(7, "stop", "covered"), PERSON); assert.deepStrictEqual(r.emit, { t: 7, type: "stop", ran: 7, running: false, held: ["covered"]});
+assert.deepStrictEqual(T.read(r.state, 9, PERSON), { ran: 7, running: false, held: ["covered"], reject: null});
+});
+test("nothing handed back is a way into the state", function () {
+var r = T.step(T.state0(), ev(7, "stop", "covered"), PERSON); r.emit.held.push("x"); T.read(r.state, 9, PERSON).held.push("y"); assert.deepStrictEqual(r.state.held, ["covered"]);
+var next = T.step(r.state, ev(8, "beat"), PERSON).state; next.held.push("z"); assert.deepStrictEqual(r.state.held, ["covered"]);
+});
+test("a hundred thousand events, still five fields", function () {
+var s = T.state0(), c = { whose: "person", sleptTicks: 50};
+for (var i = 1; i <= 100000; i++) s = T.step(s, ev(i, T.TYPES[i % 2], T.REASONS[i % 7]), c).state;
+assert.deepStrictEqual(Object.keys(s).sort(), ["count", "held", "last", "percent", "ran"]); assert.strictEqual(s.count, 100000); assert.ok(s.held.length <= 6);
+});
+test("replay: the same log, byte for byte, every time (the canonicalizer self-test)", function () {
+var log = [ev(3, "stop", "busy"), ev(9, "go", "busy"), ev(10, "pace", 150), ev(21, "stop", "quiet")], once = function () { var r = T.foldLog(log, PERSON); return JSON.stringify(r) + T.render(r.state);}, a = once();
+for (var i = 0; i < 5; i++) assert.strictEqual(once(), a);
+assert.strictEqual(T.render(T.foldLog(log, PERSON).state), "timekeeper ran=20 held=quiet percent=150 last=21 count=4");
+});
+
+// ---- 8. the command line (the AI People and headless surface) -----------------------------------------------------------------
+function cli(args, input) { return child.spawnSync("node", [FILE].concat(args), { input: input || "", maxBuffer: 1 << 26});}
+var lines = function (log) { return log.map(function (e) { return JSON.stringify(e);}).join("\n") + "\n";};
+test("it folds stdin and prints each emit, the render and the count at a tick", function () {
+var r = cli(["--whose", "person", "--slept", "50", "--start", "100", "--at", "140"], lines([ev(110, "stop", "busy"), ev(120, "go", "busy")]));
+assert.strictEqual(r.status, 0); assert.deepStrictEqual(r.stdout.toString().trim().split("\n"), ['{"t":110,"type":"stop","ran":10,"running":false,"held":["busy"]}',
+'{"t":120,"type":"go","ran":10,"running":true,"held":[]}', "timekeeper ran=10 held=- percent=100 last=120 count=2", "at 140 ran=30 running=yes held=-"]);
+});
+test("--help has the edge and every flag; --kinds has all five", function () {
+var h = cli(["--help"]).stdout.toString(); assert.ok(h.indexOf(T.EDGE)!== -1); ["--whose", "--slept", "--start", "--at", "--kinds"].forEach(function (f) { assert.ok(h.indexOf(f)!== -1, f);});
+var k = cli(["--kinds"]).stdout.toString().trim().split("\n"); assert.strictEqual(k.length, 5); assert.strictEqual(k[1], "shared: time two or more people are in together. Stopped by: agreed"); assert.ok(/nothing$/.test(k[3]));
+});
+test("a refused event exits 3, and so does a line that isn't JSON and a tick before the last", function () {
+var r = cli([], lines([ev(5, "beat"), ev(2, "beat")])); assert.strictEqual(r.status, 3); assert.ok(r.stdout.toString().indexOf("refused 1 tick-decrease")!== -1);
+assert.strictEqual(cli([], "nope\n").status, 3); assert.strictEqual(cli(["--at", "1"], lines([ev(5, "beat")])).status, 3);
+});
+test("a bad flag, a missing value, a part number and an unknown kind each exit 2 and say why", function () {
+[["--who"], ["--at"], ["--slept", "1.5"], ["--whose", "mine"], ["--slept", "0"]].forEach(function (a) { var r = cli(a); assert.strictEqual(r.status, 2, a.join(" ")); assert.ok(r.stderr.toString().length > 20);});
+});
+test("a long fold passes a pipe whole", function () {
+var log = []; for (var i = 0; i < 3000; i++) log.push(ev(i, "beat"));
+var out = child.spawnSync("sh", ["-c", "node \"" + FILE + "\" | cat"], { input: lines(log), maxBuffer: 1 << 26}).stdout.toString();
+assert.ok(out.length > 65536); assert.strictEqual(out.trim().split("\n").length, 3001);
+assert.ok(!/process\.exit\(/.test(fs.readFileSync(FILE, "utf8")), "it sets process.exitCode, never process.exit()");
+});
+test("in a browser it's window.ForestGifts.timekeeper, beside whatever Gifts are there, and leaves no other name behind", function () {
+var win = { ForestGifts: { lull: 1}}, before; before = new Function("window", "module", "require", "process", fs.readFileSync(FILE, "utf8").replace(/^#!.*/, "")); before(win, undefined, undefined, undefined);
+assert.strictEqual(win.ForestGifts.lull, 1); assert.strictEqual(win.ForestGifts.timekeeper.runs("person", ["away"]), false); assert.deepStrictEqual(Object.keys(win), ["ForestGifts"]);
+});
+test("it reads no clock, sets no timer and imports nothing", function () {
+var code = fs.readFileSync(FILE, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+[/Date\b/, /performance/, /setTimeout|setInterval|requestAnimationFrame/, /require\(/, /import\s/, /fetch|XMLHttp/, /Math\.random/].forEach(function (r) { assert.ok(!r.test(code), String(r));});
+});
+
+test("the README's example does what it says", function () {
+var code = /```js\n([\s\S]*?)```/.exec(fs.readFileSync(path.join(__dirname, "README.md"), "utf8"))[1], seen = [];
+code = code.replace(/^(T\.r[^;]*;)\s*\/\/ (.*)$/gm, function (m, call, says) { return "seen.push([" + call.slice(0, -1) + ", " + JSON.stringify(says) + "]);";});
+new Function("require", "seen", code)(function () { return T;}, seen);
+assert.strictEqual(seen.length, 2); assert.deepStrictEqual(seen[0][0], new Function("return (" + seen[0][1] + ")")()); assert.strictEqual(seen[1][0], /^true/.test(seen[1][1]));
+});
+
+process.stdout.write("timekeeper battery: " + passed + " passed, " + failed + " failed\n");
+process.exitCode = failed? 1: 0;
+
+Take the whole folder →
+MIT
+JavaScript, zero dependencies, deterministic, whole numbers
+
+---
+
+# timeline: Timeline data validator — a Loop MMT gift
+https://loopmmt.com/gifts/timeline/
+[coverage: optional · branch: gifts]
+
+Timeline Artifact Validator validate ← all gifts
+
+timeline
+
+Timeline data validator
+
+Validate a timeline artifact before you render it. Given {frame, events}, timeline runs eight decidable soundness checks on the DECLARATION — no cycle in the happened-before edges, an explicitly declared measurement scale (Stevens level), operations legal for that scale, no two events colliding on one track at one instant, and a deterministic sort key — and returns a verdict naming exactly which rule each event breaks. It catches the fault at the data, before a single pixel is drawn. A pure function: the same artifact always yields a byte-identical verdict.
+
+The honest edge
+
+it is a PRESENCE checker, not a CORRECTNESS oracle: it confirms a scale is declared and self-consistent with the ops used, never that the declared level is the right one, and it does not prove your renderer is a pure fold — that runtime property stays yours to prove.
+
+Run it
+
+node timeline.js artifact.json # or: cat artifact.json | node timeline.js
+test_timeline.js (22 checks incl. C0-C8 + determinism proof + mutation bite, all green)
+Node.js / browser, standard library only (zero dependencies)
+
+How far it's been tried
+
+In use
+
+Nobody's tried it on every small case yet, so take what it says as well tested and not as proved.
+
+One of our own programs uses it.
+
+The code — every file that ships
+
+timeline.js 392 lines on GitHub →
+// SPDX-License-Identifier: MIT
+// timeline.js — a standalone, zero-dependency validator for a timeline artifact.
+//
+// WHAT THIS IS
+// ------------
+// You have events you want to place on a timeline — a project history, a log, a
+// story, a schedule. Before you RENDER them, this checks the DECLARATION is
+// sound: no cycle in the "happened-before" edges, the axis names its scale, the
+// operations you use are legal for that scale, no two events collide on one
+// track at one instant, and the sort key is deterministic. It reads one JSON
+// object and returns a verdict. It is a pure function: the same artifact always
+// yields the same verdict.
+//
+// THE ARTIFACT (the shape it checks):
+// {
+// "frame": { "scale": "nominal"|"ordinal"|"interval"|"ratio", // REQUIRED
+// "grain": <ms|null>,
+// "topology": "S1"|null, "period": <number>, // optional circular axis
+// "foliation": { "key": <field|"t">, "dir": "asc"|"desc"}},
+// "events": [ { "id": <str>, "t": <ms int>, "parents": [<id>...],
+// "track": <str>, "kind": <str>, "duration": <ms>,
+// "label": <str>},...]
+//}
+//
+// THE CHECKS (each decidable from the declaration alone):
+// C0 well-formed.... every event is an object with an `id`.
+// C1 real-order..... parent edges form a DAG and resolve (no cycle, no dangling edge).
+// C2 scale-declared. frame.scale is an explicit Stevens level — no implicit gauge.
+// C3 stevens-legal.. ops used are legal for the level (ordering needs ordinal+;
+// a `duration` needs interval+, a difference of points).
+// C4 instant/dur.... a `duration` with no anchoring instant is a length, not a point.
+// C5 no-collision... two events on the same track at the same instant break the
+// overlay obligation (unless a non-`t` foliation orders them).
+// C6 fold-safety.... the foliation key is a real declared field (or "t"), never a
+// nondeterministic sentinel ("now"/"random"/"index"/...).
+// C7 leak-safety.... no event bakes a shared day bucket ("dayKey"/"day"/...);
+// day buckets are render-derived per frame, not authored.
+// C8 cyclic-topology a DECLARED circular axis (S1 + period) has its coordinates
+// reduced into one period (mod the period).
+//
+// THE PRINTED EDGE (what this is NOT):
+// This is a PRESENCE checker, not a CORRECTNESS oracle. C2 checks a scale is
+// DECLARED and self-consistent with the ops used — never that the declared
+// level is the RIGHT one. It does not prove your renderer is a pure fold; that
+// is a runtime property this static check cannot reach. It reports the
+// trajectory; choosing the true scale, and proving the render pure, stay yours.
+//
+// USAGE
+// node timeline.js artifact.json # lint a file
+// cat artifact.json | node timeline.js # lint stdin
+// node timeline.js --help
+// In a browser: window.ForestGifts.timelineLint(artifactObject)
+// In Node code: require('./timeline.js').timelineLint(artifactObject)
+//
+// Exit: 0 CLEAN | 3 FLAG | 2 USAGE (malformed input).
+
+'use strict';
+(() => { // walled off, so two Gifts on one page don't meet
+
+// Stevens' levels as a strict tower — each a superset of the one below.
+var STEVENS = { nominal: 0, ordinal: 1, interval: 2, ratio: 3};
+
+// Foliation keys that are NOT a real, replayable field — a sort on any of these
+// makes the render depend on WHEN it ran, breaking folds-twice-identical.
+var NONDETERMINISTIC_KEYS = {
+'now': 1, 'random': 1, 'rand': 1, 'index': 1, 'render-order': 1,
+'renderorder': 1, 'time()': 1, 'date.now': 1, 'uuid': 1, 'order-of-arrival': 1
+};
+
+// Baked day-bucket field names: a per-event day column is a frame-independent
+// bucket authored into the data — exactly the cross-frame leak the render must
+// derive per-frame instead.
+var BAKED_DAY_FIELDS = { 'daykey': 1, 'day': 1, 'datebucket': 1, 'date_bucket': 1};
+
+function finding(check, eventId, msg) {
+return { check: check, event: eventId, msg: msg};
+}
+
+function has(obj, key) {
+return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+// --- C1: axis is a real order (DAG + resolvable parents) --------------------
+function checkOrder(events, ids, findings) {
+// dangling parent
+for (var i = 0; i < events.length; i++) {
+var ev = events[i];
+var parents = ev.parents || [];
+for (var j = 0; j < parents.length; j++) {
+if (!ids[String(parents[j])]) {
+findings.push(finding('C1-real-order', ev.id,
+"parent '" + parents[j] + "' resolves to no event (dangling edge)"));
+}
+}
+}
+// cycle (iterative DFS with colouring: 0 unseen, 1 on-stack, 2 done)
+var byId = {};
+for (var k = 0; k < events.length; k++) byId[String(events[k].id)] = events[k];
+var color = {};
+
+function visit(start) {
+var stack = [{ node: start, parents: (byId[start] && byId[start].parents) || [], pos: 0}];
+color[start] = 1;
+while (stack.length) {
+var top = stack[stack.length - 1];
+var advanced = false;
+while (top.pos < top.parents.length) {
+var p = String(top.parents[top.pos]);
+top.pos++;
+if (!has(byId, p)) continue; // dangling already reported above
+var c = color[p] || 0;
+if (c === 1) {
+findings.push(finding('C1-real-order', top.node,
+"parent edge to '" + p + "' closes a cycle (axis is not a poset)"));
+continue;
+}
+if (c === 0) {
+color[p] = 1;
+stack.push({ node: p, parents: (byId[p] && byId[p].parents) || [], pos: 0});
+advanced = true;
+break;
+}
+}
+if (!advanced) {
+color[top.node] = 2;
+stack.pop();
+}
+}
+}
+
+for (var m = 0; m < events.length; m++) {
+var id = String(events[m].id);
+if ((color[id] || 0) === 0) visit(id);
+}
+}
+
+// --- C2: scale is declared (an explicit Stevens level; no implicit gauge) ---
+function checkScaleDeclared(frame, findings) {
+var scale = has(frame, 'scale')? frame.scale: null;
+if (scale === null || scale === undefined) {
+findings.push(finding('C2-scale-declared', null,
+'frame declares no scale -- an implicit gauge is forbidden'));
+return null;
+}
+if (!has(STEVENS, scale)) {
+findings.push(finding('C2-scale-declared', null,
+"frame.scale '" + scale + "' is not a Stevens level (nominal|ordinal|interval|ratio)"));
+return null;
+}
+return scale;
+}
+
+// --- C3: Stevens-legal ops for the declared level ---------------------------
+function checkStevensLegal(scale, frame, events, findings) {
+if (scale === null) return; // C2 already flagged
+var rank = STEVENS[scale];
+var fol = frame.foliation || {};
+var folKey = has(fol, 'key')? fol.key: 't';
+if (rank < STEVENS.ordinal) {
+if (folKey!== null && folKey!== undefined && folKey!== 't') {
+findings.push(finding('C3-stevens-legal', null,
+"foliation orders by '" + folKey + "' but a nominal axis has no order"));
+}
+for (var i = 0; i < events.length; i++) {
+if (events[i].parents && events[i].parents.length) {
+findings.push(finding('C3-stevens-legal', events[i].id,
+'event declares a causal order on a nominal axis'));
+}
+}
+}
+if (rank < STEVENS.interval) {
+for (var j = 0; j < events.length; j++) {
+if (has(events[j], 'duration')) {
+findings.push(finding('C3-stevens-legal', events[j].id,
+'a `duration` needs an interval+ axis (difference of points is undefined at ' + scale + ')'));
+}
+}
+}
+}
+
+// --- C4: Instant / Duration not confused ------------------------------------
+function checkInstantDuration(events, findings) {
+for (var i = 0; i < events.length; i++) {
+var ev = events[i];
+var hasDur = has(ev, 'duration');
+var hasAnchor = (ev.t!== null && ev.t!== undefined) ||
+(ev.start!== null && ev.start!== undefined);
+if (hasDur &&!hasAnchor) {
+findings.push(finding('C4-instant-duration', ev.id,
+'a `duration` with no anchoring instant is a length, not a point'));
+}
+if (ev.t_type === 'duration') {
+findings.push(finding('C4-instant-duration', ev.id,
+'`t` is typed a duration -- the axis coordinate must be an Instant'));
+}
+}
+}
+
+// --- C5: overlay tracks don't collide on a shared instant -------------------
+function checkNoCollision(frame, events, findings) {
+var fol = (frame || {}).foliation || {};
+var folKey = has(fol, 'key')? fol.key: 't';
+var resolves = folKey!== null && folKey!== undefined && String(folKey)!== 't';
+var seen = {}; // "track\x00t" -> array of {id, fv}
+for (var i = 0; i < events.length; i++) {
+var ev = events[i];
+var t = ev.t;
+if (t === null || t === undefined) continue;
+var track = has(ev, 'track')? ev.track: '_default';
+var fv = resolves? (has(ev, folKey)? ev[folKey]: undefined): null;
+var key = String(track) + '\x00' + String(t);
+var bucket = seen[key];
+if (bucket) {
+var unresolved = (!resolves) || (fv === null || fv === undefined);
+if (!unresolved) {
+for (var b = 0; b < bucket.length; b++) {
+var pv = bucket[b].fv;
+if (pv === null || pv === undefined || pv === fv) { unresolved = true; break;}
+}
+}
+if (unresolved) {
+findings.push(finding('C5-no-collision', ev.id,
+"collides with '" + bucket[0].id + "' on track '" + track + "' at instant " + t +
+' (overlay X obligation broken)'));
+}
+bucket.push({ id: ev.id, fv: fv});
+} else {
+seen[key] = [{ id: ev.id, fv: fv}];
+}
+}
+}
+
+// --- C6: fold-safety (static proxy for "render is a pure fold") -------------
+function checkFoldSafety(frame, events, findings) {
+var fol = frame.foliation || {};
+var key = has(fol, 'key')? fol.key: 't';
+if (key === null || key === undefined) return;
+if (NONDETERMINISTIC_KEYS[String(key).trim().toLowerCase()]) {
+findings.push(finding('C6-fold-safety', null,
+"foliation key '" + key + "' is nondeterministic -- breaks folds-twice-identical (the Ink Law)"));
+return;
+}
+if (key!== 't') {
+var carried = false;
+for (var i = 0; i < events.length; i++) {
+if (has(events[i], key)) { carried = true; break;}
+}
+if (!carried) {
+findings.push(finding('C6-fold-safety', null,
+"foliation key '" + key + "' is carried by no event (the declared sort would silently fall back to `t`)"));
+}
+}
+}
+
+// --- C7: leak-safety (static proxy for "no cross-frame day-leak") -----------
+function checkLeakSafety(events, findings) {
+for (var i = 0; i < events.length; i++) {
+var ev = events[i];
+var keys = Object.keys(ev);
+for (var j = 0; j < keys.length; j++) {
+if (BAKED_DAY_FIELDS[String(keys[j]).trim().toLowerCase()]) {
+findings.push(finding('C7-leak-safety', ev.id,
+"event bakes a day bucket ('" + keys[j] + "') -- day buckets are render-derived per-frame, not authored (cross-frame leak)"));
+break;
+}
+}
+}
+}
+
+// --- C8: cyclic-topology (a DECLARED circular axis is reduced mod period) ---
+function checkCyclicTopology(frame, events, findings) {
+var topo = has(frame, 'topology')? frame.topology: null;
+if (topo === null || topo === undefined) return;
+if (topo!== 'S1') {
+findings.push(finding('C8-cyclic-topology', null,
+"frame.topology '" + topo + "' is not a recognized axis topology (S1 = a periodic circle)"));
+return;
+}
+var period = frame.period;
+if (typeof period!== 'number' || period <= 0 || period!== period) {
+findings.push(finding('C8-cyclic-topology', null,
+'an S1 topology needs a positive numeric `period` (the wrap modulus, e.g. 1440 minutes)'));
+return;
+}
+for (var i = 0; i < events.length; i++) {
+var t = events[i].t;
+if (t === null || t === undefined) continue;
+if (!(t >= 0 && t < period)) {
+findings.push(finding('C8-cyclic-topology', events[i].id,
+'instant ' + t + ' is not reduced into [0,' + period + ') -- a circular coordinate must be taken mod the period'));
+}
+}
+}
+
+// --- the lint ---------------------------------------------------------------
+function timelineLint(artifact) {
+if (artifact === null || typeof artifact!== 'object' || Array.isArray(artifact)) {
+return { verdict: 'USAGE', error: 'artifact is not a JSON object'};
+}
+var frame = artifact.frame;
+var events = artifact.events;
+if (frame === null || typeof frame!== 'object' || Array.isArray(frame) ||!Array.isArray(events)) {
+return { verdict: 'USAGE', error: 'artifact needs a `frame` object and an `events` list'};
+}
+
+var findings = [];
+var valid = [];
+for (var i = 0; i < events.length; i++) {
+var ev = events[i];
+if (ev === null || typeof ev!== 'object' || Array.isArray(ev) ||
+ev.id === null || ev.id === undefined) {
+findings.push(finding('C0-well-formed', 'index ' + i, 'event is not an object with an `id`'));
+} else {
+valid.push(ev);
+}
+}
+var ids = {};
+for (var v = 0; v < valid.length; v++) ids[String(valid[v].id)] = 1;
+
+var scale = checkScaleDeclared(frame, findings);
+checkOrder(valid, ids, findings);
+checkStevensLegal(scale, frame, valid, findings);
+checkInstantDuration(valid, findings);
+checkNoCollision(frame, valid, findings);
+checkFoldSafety(frame, valid, findings);
+checkLeakSafety(valid, findings);
+checkCyclicTopology(frame, valid, findings);
+
+var checksRun = ['C0-well-formed', 'C1-real-order', 'C2-scale-declared',
+'C3-stevens-legal', 'C4-instant-duration', 'C5-no-collision',
+'C6-fold-safety', 'C7-leak-safety', 'C8-cyclic-topology'];
+return {
+verdict: findings.length? 'FLAG': 'CLEAN',
+checks: checksRun,
+findings: findings,
+runtime_owned_by_renderer: ['render-is-a-pure-fold', 'no-cross-frame-day-leak']
+};
+}
+
+var HELP = [
+'timeline.js — validate a timeline artifact before you render it.',
+'',
+'Usage:',
+' node timeline.js artifact.json lint a file',
+' cat artifact.json | node timeline.js lint stdin',
+' node timeline.js --help',
+'',
+'Reads one JSON object {frame, events}; prints a verdict; exits',
+' 0 CLEAN · 3 FLAG · 2 USAGE.',
+'',
+'Edge: this is a PRESENCE checker, not a CORRECTNESS oracle. It confirms a',
+'scale is declared and self-consistent with the ops used — never that the',
+'declared level is the right one, and it does not prove your renderer is pure.'
+].join('\n');
+
+// --- surfaces: browser attach, Node require, Node CLI -----------------------
+if (typeof window!== 'undefined') {
+window.ForestGifts = window.ForestGifts || {};
+window.ForestGifts.timelineLint = timelineLint;
+}
+
+if (typeof module!== 'undefined' && module.exports) {
+module.exports = { timelineLint: timelineLint};
+}
+
+if (typeof require!== 'undefined' && typeof module!== 'undefined' && require.main === module) {
+var argv = process.argv.slice(2);
+if (argv.indexOf('--help')!== -1 || argv.indexOf('-h')!== -1) {
+process.stdout.write(HELP + '\n');
+process.exit(0);
+}
+var readInput = function (cb) {
+if (argv[0]) {
+try { cb(require('fs').readFileSync(argv[0], 'utf8'));}
+catch (e) { process.stdout.write(JSON.stringify({ verdict: 'USAGE', error: String(e.message || e)}) + '\n'); process.exit(2);}
+} else {
+var chunks = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', function (d) { chunks += d;});
+process.stdin.on('end', function () { cb(chunks);});
+}
+};
+readInput(function (raw) {
+var artifact;
+try { artifact = JSON.parse(raw);}
+catch (e) { process.stdout.write(JSON.stringify({ verdict: 'USAGE', error: String(e.message || e)}) + '\n'); process.exit(2);}
+var out = timelineLint(artifact);
+process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+process.exit(out.verdict === 'USAGE'? 2: (out.verdict === 'FLAG'? 3: 0));
+});
+}
+})();
+
+test_timeline.js 165 lines on GitHub →
+// SPDX-License-Identifier: MIT
+// test_timeline.js — self-test + determinism proof for the timeline gift.
+//
+// node test_timeline.js
+//
+// Exit 0 = all pass. Exit 3 = a check failed. This is the gift's canonicalizer
+// self-test (Gift-Works B7): the determinism assertion IS the proof the render
+// is a pure fold — same artifact in, byte-identical verdict out.
+
+'use strict';
+
+var timelineLint = require('./timeline.js').timelineLint;
+
+var failures = 0;
+function ok(name, cond) {
+if (!cond) { console.error('FAIL: ' + name); failures++;}
+else { console.log('pass: ' + name);}
+}
+
+// helper: does the verdict contain a finding of the given check code?
+function hasCheck(v, code) {
+if (!v.findings) return false;
+for (var i = 0; i < v.findings.length; i++) {
+if (String(v.findings[i].check).indexOf(code) === 0) return true;
+}
+return false;
+}
+
+// --- a known-GOOD artifact: passes clean --------------------------------------
+var GOOD = {
+frame: { scale: 'interval', grain: null, foliation: { key: 't', dir: 'asc'}},
+events: [
+{ id: 'a', t: 0, track: 'main', label: 'start'},
+{ id: 'b', t: 100, parents: ['a'], track: 'main', duration: 50, label: 'work'},
+{ id: 'c', t: 200, parents: ['b'], track: 'main', label: 'end'}
+]
+};
+ok('C-good CLEAN verdict', timelineLint(GOOD).verdict === 'CLEAN');
+
+// --- C0: an event that is not an object with an id ----------------------------
+ok('C0 fires on a junk event', hasCheck(
+timelineLint({ frame: { scale: 'ordinal'}, events: [{ id: 'a', t: 0}, 42]}), 'C0'));
+
+// --- C1: a cycle in the parent edges (real defect: circular happened-before) --
+ok('C1 fires on a cycle', hasCheck(timelineLint({
+frame: { scale: 'ordinal'},
+events: [
+{ id: 'a', t: 0, parents: ['b']},
+{ id: 'b', t: 1, parents: ['a']}
+]
+}), 'C1'));
+// C1: a dangling parent edge
+ok('C1 fires on a dangling edge', hasCheck(timelineLint({
+frame: { scale: 'ordinal'},
+events: [{ id: 'a', t: 0, parents: ['ghost']}]
+}), 'C1'));
+
+// --- C2: no scale declared (implicit gauge) -----------------------------------
+ok('C2 fires on undeclared scale', hasCheck(timelineLint({
+frame: { grain: null},
+events: [{ id: 'a', t: 0}]
+}), 'C2'));
+// C2: a non-Stevens scale string
+ok('C2 fires on a bogus scale', hasCheck(timelineLint({
+frame: { scale: 'vibes'},
+events: [{ id: 'a', t: 0}]
+}), 'C2'));
+
+// --- C3: a causal order declared on a nominal (unordered) axis -----------------
+ok('C3 fires on order over a nominal axis', hasCheck(timelineLint({
+frame: { scale: 'nominal'},
+events: [{ id: 'a', t: 0}, { id: 'b', t: 1, parents: ['a']}]
+}), 'C3'));
+// C3: a duration on an ordinal axis (difference of points undefined below interval)
+ok('C3 fires on duration below interval', hasCheck(timelineLint({
+frame: { scale: 'ordinal'},
+events: [{ id: 'a', t: 0, duration: 10}]
+}), 'C3'));
+
+// --- C4: a duration with no anchoring instant ---------------------------------
+ok('C4 fires on unanchored duration', hasCheck(timelineLint({
+frame: { scale: 'interval'},
+events: [{ id: 'a', duration: 30}]
+}), 'C4'));
+
+// --- C5: two events, same track, same instant, no resolving foliation ---------
+ok('C5 fires on a same-track same-instant collision', hasCheck(timelineLint({
+frame: { scale: 'interval', foliation: { key: 't'}},
+events: [
+{ id: 'a', t: 100, track: 'main'},
+{ id: 'b', t: 100, track: 'main'}
+]
+}), 'C5'));
+// C5: the same collision RESOLVED by a non-t foliation is CLEAN for C5
+ok('C5 clear when a seq foliation resolves the pair',!hasCheck(timelineLint({
+frame: { scale: 'interval', foliation: { key: 'seq'}},
+events: [
+{ id: 'a', t: 100, track: 'main', seq: 1},
+{ id: 'b', t: 100, track: 'main', seq: 2}
+]
+}), 'C5'));
+
+// --- C6: a nondeterministic foliation key -------------------------------------
+ok('C6 fires on a nondeterministic key', hasCheck(timelineLint({
+frame: { scale: 'ordinal', foliation: { key: 'random'}},
+events: [{ id: 'a', t: 0}]
+}), 'C6'));
+// C6: a foliation key carried by no event (silent fallback to t)
+ok('C6 fires on a key no event carries', hasCheck(timelineLint({
+frame: { scale: 'ordinal', foliation: { key: 'seq'}},
+events: [{ id: 'a', t: 0}]
+}), 'C6'));
+
+// --- C7: a baked day bucket ---------------------------------------------------
+ok('C7 fires on a baked dayKey', hasCheck(timelineLint({
+frame: { scale: 'interval'},
+events: [{ id: 'a', t: 0, dayKey: '2026-08-31'}]
+}), 'C7'));
+
+// --- C8: a circular axis with an unreduced coordinate -------------------------
+ok('C8 fires on an unreduced circular coord', hasCheck(timelineLint({
+frame: { scale: 'interval', topology: 'S1', period: 1440},
+events: [{ id: 'a', t: 1500}]
+}), 'C8'));
+// C8: a valid circular axis is CLEAN
+ok('C8 clear on a reduced circular coord', timelineLint({
+frame: { scale: 'interval', topology: 'S1', period: 1440},
+events: [{ id: 'a', t: 30}, { id: 'b', t: 720}]
+}).verdict === 'CLEAN');
+
+// --- USAGE verdicts -----------------------------------------------------------
+ok('USAGE on a non-object', timelineLint(42).verdict === 'USAGE');
+ok('USAGE on a missing frame', timelineLint({ events: []}).verdict === 'USAGE');
+ok('USAGE on a missing events list', timelineLint({ frame: {}}).verdict === 'USAGE');
+
+// --- DETERMINISM: the canonicalizer self-test (Gift-Works B7) -----------------
+// Same artifact -> byte-identical serialized verdict, twice. This is the proof
+// the lint is a pure fold (folds-twice-identical).
+var samples = [GOOD, {
+frame: { scale: 'interval', topology: 'S1', period: 1440, foliation: { key: 't'}},
+events: [
+{ id: 'x', t: 100, track: 'a', parents: []},
+{ id: 'y', t: 100, track: 'a', duration: 5, dayKey: 'z'},
+{ id: 'z', t: 200, parents: ['x', 'ghost']}
+]
+}];
+for (var s = 0; s < samples.length; s++) {
+var a = JSON.stringify(timelineLint(samples[s]));
+var b = JSON.stringify(timelineLint(samples[s]));
+ok('determinism: sample ' + s + ' byte-identical across two runs', a === b);
+}
+
+// --- MUTATION BITE: prove the test is non-vacuous -----------------------------
+// If the lint were a no-op returning CLEAN always, C1 (cycle) would not fire.
+// The C1 assertion above already bites that mutation; assert it explicitly here.
+ok('mutation bite: a real cycle is NOT reported CLEAN',
+timelineLint({ frame: { scale: 'ordinal'}, events: [
+{ id: 'a', parents: ['b']}, { id: 'b', parents: ['a']}]}).verdict === 'FLAG');
+
+if (failures) {
+console.error('\nTIMELINE GIFT SELFTEST FAIL: ' + failures + ' failure(s)');
+process.exit(3);
+}
+console.log('\nTIMELINE GIFT SELFTEST PASS: all checks green, determinism proven');
+process.exit(0);
+
+Take the whole folder →
+MIT
+Node.js / browser, standard library only (zero dependencies)
+
+---

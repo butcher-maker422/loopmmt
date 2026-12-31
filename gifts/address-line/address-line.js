@@ -8,6 +8,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', EDGE = 'address-line reads what the line says; it does NOT know whether the mailbox exists, or whether the letter really came from there.';
 const HELP = 'address-line' + ' ' + VERSION + ' — who a letter is from or going to, read out of the line a stranger wrote.' + '\n\n  node address-line.js at CASE.json\n\nCASE   ' + '{"lines": ["a To, Cc or From line", ...]}' + '\nEXIT   0 answered as JSON on stdout · 1 refused, {"law": ...} on stderr · 2 bad usage\nEDGE   ' + EDGE + '\n';
@@ -74,3 +75,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, splitList, addressOf, envelope, senderOf, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['address-line'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

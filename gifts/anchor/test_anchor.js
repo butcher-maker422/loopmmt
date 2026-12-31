@@ -470,7 +470,7 @@ t('the edge says what it does not do', () => assert.ok(/does NOT judge what hold
 t('browser attach', () => {
   const vm = require('vm');
   const ctx = { window: {} };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'anchor.js'), 'utf8').split('// ---- CLI')[0], ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'anchor.js'), 'utf8').replace(/^#!.*/, ''), ctx);
   assert.strictEqual(ctx.window.ForestGifts.anchor.STORY, 4);
 });
 

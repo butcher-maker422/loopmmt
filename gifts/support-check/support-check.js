@@ -27,6 +27,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.3';
 const EDGE = 'support-check finds blocks with no load path to the ground; it does NOT judge strength, span, cantilever '
@@ -321,3 +322,4 @@ function cli() {
   process.exitCode = r.supported ? 0 : 1;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

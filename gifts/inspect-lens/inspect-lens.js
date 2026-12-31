@@ -25,6 +25,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'inspect-lens reads one settled lot-day of water into the lens\'s layers and draws only what checks out; '
@@ -1239,3 +1240,4 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
     process.exitCode = 2;
   }
 }
+})();

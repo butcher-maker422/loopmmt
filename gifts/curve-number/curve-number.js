@@ -35,6 +35,7 @@
 
    MIT License. No dependencies. No network, no randomness, no clock. */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'curve-number says how deep a storm\'s runoff is from its depth and a curve number, by TR-55\'s equations with '
@@ -344,3 +345,4 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
   const rc = main(process.argv.slice(2));
   if (!process.exitCode) process.exitCode = rc; // a failed write (full-write) keeps its own code
 }
+})();

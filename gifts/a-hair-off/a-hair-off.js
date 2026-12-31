@@ -10,6 +10,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1', MOST = 100000;
 const EDGE = 'a-hair-off says how far off, and never what to leave straight: it does NOT know what a person has to read, aim at or be judged by, and that\'s yours to keep out of it.';
@@ -50,3 +51,4 @@ function cli(argv, out, err) {
 const api = { VERSION, EDGE, hair, set, tint, css, one, drift, at };
 if (typeof module === 'object' && module.exports) module.exports = api; else if (typeof window !== 'undefined') { window.ForestGifts = window.ForestGifts || {}; window.ForestGifts['a-hair-off'] = api; }
 if (typeof require === 'function' && typeof module === 'object' && require.main === module) process.exitCode = cli(process.argv.slice(2), (s) => process.stdout.write(s), (s) => process.stderr.write(s));
+})();

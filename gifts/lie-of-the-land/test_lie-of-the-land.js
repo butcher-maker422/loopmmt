@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_lie-of-the-land.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./lie-of-the-land.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok    ' + s); } catch (e) { bad++; console.log('FAIL  ' + s + '\n      ' + String(e.message).slice(0, 300)); } };
+
+const N = 32, make = (f, n) => Array.from({ length: n || N }, (_, r) => Array.from({ length: n || N }, (_, c) => f(r, c))), dice = (s) => () => { s = (s * 16807) % 2147483647; return s / 2147483647; }, flat = make(() => 7), ramp = make((r) => r / 10);
+const walk = (seed, rough) => { const d = dice(seed), waves = Array.from({ length: 40 }, (_, i) => [d() * 6.28, d() * 6.28, 0.12 * 1.12 ** i, d()]); return make((r, c) => waves.reduce((z, [turn, at, f]) => z + Math.sin((r * Math.cos(turn) + c * Math.sin(turn)) * f + at) / f ** rough / 10, 0)); };
+t('a dead flat place is nothing nine times, and isn\'t all seams', () => assert.deepStrictEqual(G.read(flat), { steep: 0, high: 0, near: 0, far: 0, sheer: 0, hollow: 0, bend: 0, seams: 1, square: 0 }));
+t('a ramp of one in ten, seen from every side', () => { const x = G.read(ramp); near(x.steep, 5); near(x.high, 3.1); near(x.near, 1); near(x.far, 1); near(x.sheer, 0.1); near(x.bend, 0); assert.strictEqual(x.hollow, 0); });
+t('heights further apart are less steep, and as high', () => { const a = G.read(walk(3, 1.5)), b = G.read(walk(3, 1.5), { step: 10 }); near(b.steep, a.steep / 10); near(b.high, a.high); });
+t('a bowl holds water to its lip and no higher, and a deeper notch lets it out', () => { const bowl = make((r, c) => (r > 9 && r < 20 && c > 9 && c < 20 ? 0 : 5)); near(G.read(bowl).hollow, 100 * 100 / (N * N)); const cut = bowl.map((r) => r.slice()); for (let c = 0; c < 10; c++) cut[15][c] = 0; assert.strictEqual(G.read(cut).hollow, 0); assert.strictEqual(G.read(bowl, { deep: 6 }).hollow, 0); });
+t('a long winding ditch that drains is dry to its far end', () => { const g = make(() => 9); let r = 30; for (let c = 1; c < 30; c += 2) { for (let k = 1; k < 31; k++) g[k][c] = 5; g[(r = r === 30 ? 1 : 30)][c + 1] = 5; } g[31][1] = 5; assert.strictEqual(G.read(g).hollow, 0); });
+t('creases in straight lines are told on', () => { const tent = make((r, c) => Math.abs((c % 8) - 4)); assert(G.read(tent).seams > 20); assert(G.read(walk(5, 1.6)).seams < 4); });
+t('rough ground is rougher than smooth', () => { const a = G.read(walk(7, 0.4)), b = G.read(walk(7, 2)); assert(a.near < b.near - 0.2, a.near + ' ' + b.near); assert(a.bend / a.high > b.bend / b.high); });
+t('ground that runs one way slantwise isn\'t even', () => { const s = make((r, c) => Math.sin((r + c) / 3)), z = make((r, c) => Math.sin((r - c) / 3)); near(G.read(s).square, G.read(z).square, 0.01); assert(Math.abs(G.read(s).square - 1) > 0.02); });
+t('two lists: the same is 0, nothing in common is 1', () => { assert.strictEqual(G.apart([1, 2, 3], [3, 2, 1]), 0); assert.strictEqual(G.apart([1, 2], [5, 6]), 1); assert.strictEqual(G.apart([1, 2, 3, 4], [3, 4]), 0.5); });
+t('yours beside real: what\'s wrong is on top, and real is told beside itself', () => { const real = [1, 2, 3, 4, 5, 6].map((s) => walk(s, 1.5)), b = G.beside([11, 12, 13].map((s) => walk(s, 1.5).map((r) => r.map((z) => z * 6))), real); assert.strictEqual(b.length, 9); assert(['steep', 'high', 'sheer', 'bend'].includes(b[0].what), b[0].what); assert.strictEqual(b[0].apart, 1); assert(b.find((x) => x.what === 'near').apart < 1); for (let i = 1; i < 9; i++) assert(b[i - 1].apart - b[i - 1].self >= b[i].apart - b[i].self); assert(b.some((x) => x.self > 0)); });
+t('real ground is measured against its own other half', () => { const A = walk(1, 1.5), B = A.map((r) => r.map((z) => z * 5)), two = G.beside([A], [A, B, A, B]); assert.strictEqual(two.find((x) => x.what === 'high').self, 1); assert.strictEqual(two.find((x) => x.what === 'high').apart, 0); });
+t('a case is refused by name', () => { for (const [c, law] of [[null, 'lands'], [{ lands: [[[1]]] }, 'land'], [{ lands: [make(() => 1, 23)] }, 'land'], [{ lands: [make((r) => (r ? 1 : NaN))] }, 'land'], [{ lands: [flat], step: 0 }, 'step'], [{ lands: [flat], deep: -1 }, 'deep'], [{ lands: [flat], real: [flat] }, 'real'], [{ lands: [], real: [flat, flat] }, 'real']]) assert.strictEqual(G.at(c).law, law); });
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'lie-of-the-land')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'lie-of-the-land.js'), ...a], { encoding: 'utf8' });
+  const good = {"lands": []}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+  fs.writeFileSync(f, '{"lands": 3}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'lands']);
+  fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'lie-of-the-land.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['lie-of-the-land'].read, typeof G.read); });
+console.log(bad ? bad + ' failed' : 'lie-of-the-land: all hold'); process.exit(bad ? 1 : 0);

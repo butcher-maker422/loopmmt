@@ -77,6 +77,7 @@
    wrong: the constraint tests a value's TYPE, never its truth.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ---- the pure core ------------------------------------------------ */
 
@@ -243,3 +244,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

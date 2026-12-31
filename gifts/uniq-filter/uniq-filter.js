@@ -85,6 +85,7 @@
    are not already adjacent.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // Canonical JSON: object keys sorted recursively, so key-order in objects does not
 // make two equal records look different. Arrays keep their order (order IS data).
@@ -257,3 +258,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

@@ -72,6 +72,7 @@
    does NOT reorder by content — the output key order is exactly the --fields order.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // Canonical JSON: object keys sorted recursively so a value serializes to the same
 // bytes regardless of how its (nested) object keys were written. Arrays keep order.
@@ -267,3 +268,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

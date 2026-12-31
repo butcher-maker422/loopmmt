@@ -73,6 +73,7 @@
    name rather than silently overwriting.
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // Canonical JSON for VALUES: object keys sorted recursively so a value serializes
 // to the same bytes regardless of its (nested) key order. Arrays keep order.
@@ -285,3 +286,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

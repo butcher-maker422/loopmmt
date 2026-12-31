@@ -13,6 +13,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'sunward counts the direct sun a face gets in a day, in minutes of full sun, from the way the face looks, the sun\'s own places and the skyline round it; it does NOT know cloud, the light of the open sky, light thrown back off the ground, or which way the trees have leaves, and its air is one clear day\'s.';
@@ -297,3 +298,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'sunward');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

@@ -39,6 +39,7 @@
    under its own declared bound — this gift deliberately keeps O(1) state.)
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // The default accepted event-type vocabulary. The vocabulary is CONFIG, not
 // frozen (covenant §2/§5 U2 — sub-lanes/types by contract, not by a fixed list):
@@ -225,6 +226,23 @@ function main(argv) {
   return 0;
 }
 
-if (typeof require !== "undefined" && require.main === module) {
-  process.exitCode = main(process.argv);
+/* >>> gift-block stray-arg · a shared block, stamped verbatim from the house's block source; edit the source, never this copy >>> */
+/* stray-arg: the first thing on a command line that nobody asked for, or null when it's all accounted for. alone: the
+   options that stand by themselves. withValue: the ones that take the next word. most: how many plain words it can use
+   (a file's name, a message). A command that passes over what it doesn't know carries on without it and says all's
+   well: a dozen of these Gifts did, handed a file they had no use for (29 December 2026).
+   Joins: every-way-in, the Gift that finds this out. */
+function strayArg(args, alone, withValue, most) {
+  for (var i = 0, words = 0; i < args.length; i++) {
+    var a = args[i];
+    if (alone.indexOf(a) !== -1) continue;
+    if (withValue.indexOf(a) !== -1) { if (++i >= args.length) return a + " with nothing after it"; continue; }
+    if (/^--?[A-Za-z]/.test(a) || ++words > most) return a;
+  }
+  return null;
 }
+/* <<< gift-block stray-arg <<< */
+if (typeof require !== "undefined" && require.main === module) {
+  var stray = strayArg(process.argv.slice(2), ['--help', '-h'], [], 0); if (stray !== null) { process.stderr.write('input-event-router: no use for ' + stray + '. --help says what it takes.\n'); process.exitCode = 2; } else process.exitCode = main(process.argv);
+}
+})();

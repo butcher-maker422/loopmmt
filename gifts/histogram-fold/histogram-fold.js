@@ -68,6 +68,7 @@
    whole stream and cost the one-pass property).
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var MAX_BINS = 10000000; // guard: a range/width so large it would exhaust memory
 
@@ -235,3 +236,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

@@ -70,6 +70,7 @@
    per-cell data (use --fill for a constant or pipe through a transform to attach real values).
 */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* ==================================================================
    THE PURE CORE — grid(opts) -> [cell, ...]
@@ -243,3 +244,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   process.exitCode = main(process.argv);
 }
+})();

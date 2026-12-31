@@ -279,7 +279,7 @@ t('canonical serializes a plain value without running the caller\'s code, and an
 t('browser attach', () => {
   const vm = require('vm');
   const ctx = { window: {} };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'lattice-lookup.js'), 'utf8').split('// ---- CLI')[0], ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'lattice-lookup.js'), 'utf8').replace(/^#!.*/, ''), ctx);
   assert.strictEqual(ctx.window.ForestGifts['lattice-lookup'].classes().length, 22);
 });
 

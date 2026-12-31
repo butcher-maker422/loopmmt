@@ -47,6 +47,7 @@
    crypto; the module functions never hash, read a clock, or touch a file.
 */
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 1;
 const STORY = 4;                       // blocks per story, every axis
@@ -408,3 +409,4 @@ function main(argv) {
 
 // exitCode, never process.exit(): exit() ends node before a piped stdout drains, cutting a large lattice at 64 KiB
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) process.exitCode = main(process.argv.slice(2));
+})();

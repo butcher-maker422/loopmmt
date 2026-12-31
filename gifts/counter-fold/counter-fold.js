@@ -53,6 +53,7 @@
  * browser with no require (attaches `counterFold` to window.ForestGifts). MIT.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 /* one +1 ripple-carry step over a Set of bit indices -> a new Set of bit indices */
 function step(bits) {
@@ -181,3 +182,4 @@ function main(argv) {
 if (typeof require !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

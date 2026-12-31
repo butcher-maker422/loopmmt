@@ -23,6 +23,7 @@
 // Blueprint: the doc-info Blueprint (v1.2). Browser: window.LoopGifts.readDocInfo.
 // CLI: node doc-info.js FILE   (sorted-key JSON; exit 0, 3 on a DocInfoError, 2 on usage or a file over 256 MiB)
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var LIMITS = { decoded: 8 * 1024 * 1024, objects: 4096, tokens: 1000000, depth: 32, revisions: 64, string: 65536, file: 256 * 1024 * 1024 };
 var FIELDS = ['creator', 'last_modified_by', 'pages', 'title'];
@@ -853,3 +854,4 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
     throw e;
   }
 }
+})();

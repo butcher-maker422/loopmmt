@@ -372,7 +372,7 @@ t('v1.2: the CLI face verb prints the canonical answer, or refuses with exit 3',
 t('browser attach', () => {
   const vm = require('vm');
   const ctx = { window: {} };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'use-map.js'), 'utf8').split('// ---- CLI')[0], ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'use-map.js'), 'utf8').replace(/^#!.*/, ''), ctx);
   assert.strictEqual(ctx.window.ForestGifts['use-map'].map(CAPE(), S('s')).door.centre, 12);
 });
 

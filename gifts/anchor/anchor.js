@@ -36,6 +36,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1.5';
 const EDGE = 'anchor maps a building onto a lot and says what that does to the ground; it does NOT judge what holds the '
@@ -509,3 +510,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

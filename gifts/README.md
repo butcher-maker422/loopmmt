@@ -1,9 +1,9 @@
 # Gifts
 
-**Two hundred and two small tools, given away. Take them.**
+**Two hundred and thirty-three small tools, given away. Take them.**
 
 Most of what Loop MMT built is shared here to *read* and *run* — the apps under their
-copyleft license, the corpus under its non-commercial one. These two hundred and two are different.
+copyleft license, the corpus under its non-commercial one. These two hundred and thirty-three are different.
 They're standalone, they carry no methodology, and they're released under the **MIT
 license** — the most permissive one there is. Use them in anything, including something
 you sell. No attribution required, though it's always kind.
@@ -217,7 +217,7 @@ can audit after the fact instead of guessing what fired. Dependency-free JavaScr
 
 ## License
 
-All two hundred and two are **MIT** (see each folder's `LICENSE`, and `../LICENSE-gifts`). That's the
+All two hundred and thirty-three are **MIT** (see each folder's `LICENSE`, and `../LICENSE-gifts`). That's the
 whole point — they're yours.
 
 *Loop MMT™ · © 2026 Shea Gunther · New Gloucester, Maine*

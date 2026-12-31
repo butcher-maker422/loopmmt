@@ -16,6 +16,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'public-address says whether an IP address is out on the public internet; it does NOT look up a name, open a connection, or know what your own network calls private.';
@@ -147,3 +148,4 @@ function cli() {
   fullWrite(all.map((r) => JSON.stringify(r)).join('\n') + '\n', 5, 'public-address');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

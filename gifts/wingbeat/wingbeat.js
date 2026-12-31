@@ -10,6 +10,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'wingbeat works out how a bird flies along from its weight and its wings; it does NOT draw it, steer it, know the wind, a hummingbird or a duck in a hurry, or say how hard one gets going (push is yours).';
@@ -220,3 +221,4 @@ function cli() {
   fullWrite(canonical(r) + '\n', 1, 'wingbeat');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

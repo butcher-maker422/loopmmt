@@ -61,6 +61,7 @@
  *   on the host runtime's Intl time-zone database for its correctness.
  */
 "use strict";
+(() => {      // walled off, so two Gifts on one page don't meet
 
 var BLANK_FLOATING = { ok: false, kind: "floating", dayKey: "", time: "", wallClock: "", zone: null };
 
@@ -243,3 +244,4 @@ function main(argv) {
 if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
   main(process.argv);
 }
+})();

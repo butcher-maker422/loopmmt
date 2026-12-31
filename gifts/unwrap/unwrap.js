@@ -13,6 +13,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'unwrap gives every reading of a file it knows how to reach, and names each part it could not open; it does NOT unlock anything, read pictures or sound, put back together a text somebody cut up on purpose, or say what any of it means.';
@@ -543,3 +544,4 @@ function cli() {
   fullWrite(lines.join('\n') + '\n', 5, 'unwrap');
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

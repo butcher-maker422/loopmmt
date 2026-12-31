@@ -1,0 +1,27 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// node test_gives-it-back.js: exit 0 all hold, 1 one doesn't
+'use strict';
+const assert = require('assert'), G = require('./gives-it-back.js'); let bad = 0; const near = (a, b, e) => assert(Math.abs(a - b) <= (e || 1e-9), a + ' is not ' + b);
+const t = (s, f) => { try { f(); console.log('ok    ' + s); } catch (e) { bad++; console.log('FAIL  ' + s + '\n      ' + String(e.message).slice(0, 300)); } };
+
+const O = { slow: [30, 30, 45, 45, 60], quick: 18, frames: 24, wait: 4, longest: 64 }, look = (k, ms, n = 1, most) => { let moved = 0; for (let i = 0; i < n * 24; i++) moved += k.tell(typeof ms === 'function' ? ms(k.step) : ms, most); return moved; };
+t('slow, it leaves things out a step at a time and no farther than there is', () => { const k = G.keepUp(O); assert.strictEqual(look(k, 400), 1); assert.strictEqual(k.step, 1); look(k, 400, 20); assert.strictEqual(k.step, 5); });
+t('and when it\'s quick again you get every bit of it back', () => { const k = G.keepUp(O); look(k, 400, 9); look(k, 16, 200); assert.strictEqual(k.step, 0); });
+t('hiccups are only hiccups: eleven bad ones in every twenty-four change nothing', () => { const k = G.keepUp(O); for (let i = 0; i < 24 * 50; i++) k.tell(i % 24 < 11 ? 400 : 16); assert.strictEqual(k.step, 0); });
+t('between slow and quick it stays put, and quick looks have to come in a row', () => { const k = G.keepUp(O); look(k, 90, 2); look(k, 22, 300); assert.strictEqual(k.step, 2); for (let i = 0; i < 9; i++) { look(k, 16, 3); look(k, 22); } assert.strictEqual(k.step, 2); look(k, 16, 4); assert.strictEqual(k.step, 1); });
+t('right at the limit isn\'t over it', () => { const k = G.keepUp(O); look(k, 30, 9); assert.strictEqual(k.step, 0); });
+t('a machine that can do step 5 and not step 4 settles down, and one that gets better is trusted again', () => { const k = G.keepUp(O), late = []; for (let n = 1; n <= 4000; n++) if (look(k, (s) => (s >= 5 ? 16 : 70)) && n > 2000) late.push(n); assert(late.length <= 70, String(late.length)); assert(k.wait >= 32 && k.step >= 4, k.wait + ' ' + k.step); look(k, 16, 6000); assert.deepStrictEqual([k.step, k.wait], [0, 4]); });
+t('told to leave out no more than so much just now, it doesn\'t', () => { const k = G.keepUp(O); look(k, 400, 9, 3); assert.strictEqual(k.step, 3); look(k, 400); assert.strictEqual(k.step, 4); look(k, 22, 5, 1); assert.strictEqual(k.step, 4); });
+t('rest forgets the pictures and keeps the step', () => { const k = G.keepUp(O); look(k, 400); for (let i = 0; i < 23; i++) k.tell(400); k.rest(); k.tell(400); assert.strictEqual(k.step, 1); });
+t('from a list of times it says the same as it would have live', () => { const times = Array.from({ length: 24 * 40 }, (_, i) => (Math.floor(i / 240) % 2 ? 50 : 15)), k = G.keepUp(O), g = G.at({ ...O, times }); let n = 0; times.forEach((v) => { n += k.tell(v); }); assert.deepStrictEqual([g.step, g.wait, g.changes, g.steps.length], [k.step, k.wait, n, 40]); });
+t('left alone, it looks at 24 at a time, waits 4 good looks and never more than 64', () => { const times = [...Array(48).fill(99), ...Array(24 * 8).fill(9)], g = G.at({ slow: [30, 30], quick: 18, times }); assert.deepStrictEqual(g.steps, [1, 2, 2, 2, 2, 1, 1, 1, 1, 0]); });
+t('every law', () => { const c = { slow: [30], quick: 18, times: [] }; for (const [x, law] of [[null, 'case'], [{ ...c, slow: [] }, 'slow'], [{ ...c, slow: ['x'] }, 'slow'], [{ ...c, quick: 30 }, 'quick'], [{ ...c, frames: 0 }, 'frames'], [{ ...c, wait: 0 }, 'wait'], [{ ...c, wait: 5, longest: 4 }, 'longest'], [{ ...c, times: [-1] }, 'times'], [{ ...c, times: 5 }, 'times']]) assert.strictEqual(G.at(x).law, law); assert.throws(() => G.keepUp({ slow: [30], quick: 18 }).tell('x'), /times/); assert.throws(() => G.keepUp(), /slow/); });
+t('the command answers a case, says which law a bad one broke, and helps', () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process'), f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gives-it-back')), 'c.json'), run = (...a) => spawnSync('node', [path.join(__dirname, 'gives-it-back.js'), ...a], { encoding: 'utf8' });
+  const good = {"slow": [30, 45], "quick": 18, "frames": 3, "wait": 2, "longest": 8, "times": [16, 50, 50, 16, 16, 16, 16, 16, 16]}, want = G.at(good); delete want.ok; fs.writeFileSync(f, JSON.stringify(good)); let r = run('at', f); assert.strictEqual(r.status, 0, r.stderr); assert.deepStrictEqual(JSON.parse(r.stdout), JSON.parse(JSON.stringify(want)));
+  fs.writeFileSync(f, '{"slow": [30], "quick": 40, "times": []}'); r = run('at', f); assert.deepStrictEqual([r.status, r.stdout, JSON.parse(r.stderr).law], [1, '', 'quick']);
+  fs.writeFileSync(f, '{'); assert.strictEqual(JSON.parse(run('at', f).stderr).law, 'unreadable'); assert.strictEqual(run().status, 2); assert(run('--help').stdout.includes(G.EDGE));
+});
+t('it joins a page without a loader, beside others made the same way', () => { const w = {}, vm = require('vm'), page = vm.createContext({ window: w }), text = require('fs').readFileSync(require('path').join(__dirname, 'gives-it-back.js'), 'utf8').replace(/^#!.*/, ''); vm.runInContext(text, page); vm.runInContext(text, page); assert.strictEqual(typeof w.ForestGifts['gives-it-back'].keepUp, typeof G.keepUp); });
+console.log(bad ? bad + ' failed' : 'gives-it-back: all hold'); process.exit(bad ? 1 : 0);

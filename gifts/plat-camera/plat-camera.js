@@ -20,6 +20,7 @@
 //
 // MIT License. No dependencies. No network, no clock, no randomness, no file written but --out.
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 const VERSION = 'v1';
 const EDGE = 'plat-camera turns iso-sink\'s picture into a stamped PNG and carries the stamp it is given; it does NOT '
@@ -337,3 +338,4 @@ function cli() {
   process.exitCode = 0;
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) cli();
+})();

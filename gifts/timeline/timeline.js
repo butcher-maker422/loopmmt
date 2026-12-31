@@ -55,6 +55,7 @@
 // Exit: 0 CLEAN | 3 FLAG | 2 USAGE (malformed input).
 
 'use strict';
+(() => {      // walled off, so two Gifts on one page don't meet
 
 // Stevens' levels as a strict tower — each a superset of the one below.
 var STEVENS = { nominal: 0, ordinal: 1, interval: 2, ratio: 3 };
@@ -388,3 +389,4 @@ if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.m
     process.exit(out.verdict === 'USAGE' ? 2 : (out.verdict === 'FLAG' ? 3 : 0));
   });
 }
+})();
